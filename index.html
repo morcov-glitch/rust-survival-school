@@ -15349,6 +15349,898 @@ try{window.sk2MedicExternal=true}catch(e){}
 // narrow windows: lift the vitals panel above the minimap so it never covers the hotbar
 try{const st=document.createElement('style');st.textContent='@media (max-width:1060px){#vitals{left:10px!important;bottom:232px!important}}';document.head.appendChild(st)}catch(e){}
 
+/* ================= STORY: CO-OP CAMPAIGN, SAFE ZONES AND DIALOGUE ================= */
+// "The Lamplight Frequency": an original three-act co-op campaign (wave-3 module "story").
+// · Host-authoritative. The host (or solo player) owns SY.st (mission, step, step data, flags/choices, secured zones, side jobs,
+//   journal) and runs every objective check, spawn and reward in 'worldTick'. Clients send actions ('sy_a': use, talk, run,
+//   vote, side job, rest, start) and receive the state ('sy_s': on change, every 5 s and on 'sy_req' when they join), dialogue
+//   starts and decisions ('sy_d' / 'sy_dc' / vote tally 'sy_vt'), runtime positions for the escort NPC and the boss ('sy_rt'),
+//   rewards ('sy_rw', applied once per character to everyone present) and presentation events ('sy_fx').
+// · Safe zones: Lamplight Roof (Ironvale rooftop), Dock Nine (Saltreach Yards), Cobb Farm and Pike Hollow Chapel. Each is
+//   secured by a mission; then safeZone(x,z) includes it (wrapped, so infected/NPC targeting, PvP and the bases module respect
+//   it), hostiles inside are pushed out, its UV lamps feed uvSources() (Night Stalkers keep out), its bed is a respawn point
+//   and its stash is a per-character locker shared by every zone. NPCs are static friendly rigs (makeRig + animateRig).
+// · UI (no pausing): dialogue panel (portrait, typed text, numbered choices: host decides, clients vote), radio messages,
+//   intro, chapter cards, mission-complete cards, journal (L), boss bar. Objectives/waypoints go through HUD.setQuest /
+//   HUD.setWaypoint when the hud module exists, else a small tracker panel + screen marker; zones and the waypoint are also
+//   drawn on the minimap / big map, and a light beam marks the waypoint in the world (no scene lights are added).
+// · Saves: world.ext.story (campaign, host) and ch.ext.story (stash, claimed rewards, seen intro/radio, found zones).
+// Public: SY, SY_ZONES, syZoneAt(x,z), syStart(). Network kinds: sy_s sy_d sy_dc sy_vt sy_rt sy_rw sy_fx (host->all),
+//   sy_a sy_req (client->host).
+const SY={built:false,L:null,st:null,me:null,npc:{},props:{},inter:[],interT:0,dlg:null,dq:[],pendDec:{},tally:null,chan:null,run:null,
+ rt:{sq:[],wave:[],boss:null,esc:null,beginT:0,dirty:0,beat:0,sendT:0,away:0,chk:0,ant:0},rc:{esc:null,b:null},el:{},
+ aimE:null,aimLbl:'',trkT:0,trkKey:'',wpKey:'',wp:null,zIn:null,zT:0,reqT:0,cards:[],card:null,intro:null,uvOut:[],uvT:-1,
+ portraits:{},planks:[],plankG:null,rings:[],beam:null,err:0,jTab:'m',hostLeft:0};
+const SY_ZONES=[];
+const syHost=()=>NET.role!=='client';
+const syE=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function syNewSt(){return{v:1,on:0,mi:0,si:0,sd:{},fl:{},zn:{},lit:{},sq:{},log:[],ev:[],met:{},end:'',fin:0,seq:0}}
+function syNewMe(){return{intro:0,cl:{},stash:{},found:{},heard:{},playT:0,track:''}}
+SY.st=syNewSt();SY.me=syNewMe();
+
+/* ---- characters ---- */
+const SY_CH={
+ wren:{n:'Wren Adair',r:'Lamplight radio · Ironvale',c:'#7fc8ff',bg:'#1d2c3a',look:{skin:'#e2b896',shirt:'#6a4a7a',pants:'#33343a',hair:'#b4532e',backpack:'#4a5a6a',build:{h:.95,w:.92}},
+  bio:'Nineteen. Taught herself radio from her grandfather\'s manuals and has kept the Lamplight frequency on the air every night since the quarantine.',
+  idle:["If the static gets bad, tap the handset twice. Old habit.","Tamsin pretends she doesn't sleep. She sleeps. She snores, actually.","Every night I read the list of names on the air. It's getting shorter. I'd like it to stop doing that.","You're quieter than the other Sleepers I've talked to. I mean that as a compliment."]},
+ tamsin:{n:'Tamsin Oduya',r:'Lamplighters · keeper of the lamps',c:'#d8b24a',bg:'#3a2f17',look:{skin:'#6e4a33',shirt:'#3f5b6b',pants:'#2e2e33',hat:'#d9b23a',hair:'#1a1614',build:{h:1.04,w:1.06}},
+  bio:'Former Ironvale city electrician. When the grid failed she kept twelve people alive on a roof with car batteries and stubbornness.',
+  idle:["UV is the only thing the Stalkers respect. Keep a torch charged and a spare battery on you.","The planks between the roofs? My idea. The broken ankles? Also my idea.","If the lamps flicker, it's the generator. If they go out, it's the end of the world. Again.","Rest if you need it. The bed's yours, and the stash talks to every friendly camp we know."]},
+ bram:{n:'Bram Kessler',r:'Dock Nine foreman · Saltreach',c:'#e08a4a',bg:'#3a2414',look:{skin:'#c79070',shirt:'#33503f',pants:'#2b3a32',hat:'#3a3a3a',hair:'#6a5040',build:{h:1.08,w:1.3}},
+  bio:'Crane operator turned foreman of the Dockers, the last crew holding Saltreach Yards. Trades fairly and remembers everything.',
+  idle:["Saltreach used to move four hundred containers a day. Now it moves rats.","Juno says the generators sound happier since you fixed them. I say generators don't have feelings.","The Cordon used to be the people we called for help. Think on that.","Need anything heavy lifted, I'm your man. Need anything gentle, ask my sister."]},
+ juno:{n:'Juno Kessler',r:'Dock Nine mechanic',c:'#e0a060',bg:'#3a2a16',look:{skin:'#c79070',shirt:'#8a5a2a',pants:'#3b3731',hair:'#2a2018',build:{h:.96,w:.95}},
+  bio:'Bram\'s younger sister. Can make any engine in the yards run on spite. Spent three days in a Cordon cage and is not inclined to forgive.',
+  idle:["Three days in a box. I counted every bolt in that cage. There were ninety-one.","The Cordon wear grey armbands so they can tell each other apart. I tell them apart by how fast they run.","If you bring me a dead car, I'll bring you a live one. Eventually.","Bram cried when you brought me back. Don't tell him I told you."]},
+ ada:{n:'Ada Cobb',r:'Cobb Farm',c:'#a8c870',bg:'#24301a',look:{skin:'#e3c2a2',shirt:'#6b7a4a',pants:'#4a4236',hat:'#b09a62',hair:'#dcd8d0',build:{h:.93,w:1}},
+  bio:'Seventy-three. Has farmed the same land for fifty years and has no intention of letting the end of the world change that.',
+  idle:["The hens stopped laying when the lights went out. They started again last week. Hens know things.","Corin used to bring me pies from the city bakery. Dreadful pies. I miss them.","Don't trample the beans.","My late husband built that barn with his own hands. The Stalkers can have it over my dead body, and I'm not dying."]},
+ vale:{n:'Dr. Corin Vale',r:'Meridian Biosystems (former)',c:'#9fe0c8',bg:'#14302a',look:{skin:'#a4ad94',shirt:'#e4e0d6',pants:'#3a3a40',hair:'#5a5650',glowEyes:'#9fffd0',build:{h:1.03,w:.94}},
+  bio:'Lead scientist of Project VESPER. Infected the night of the leak and only half turned: a "Lucid". Lives under UV in the Pike Hollow chapel.',
+  idle:["The light helps. The voices are further away when it's this bright.","I keep a list of every Sleeper we released. I read it every night. It is a long list.","Jonah used to sing in this chapel. Badly. I'd give anything to hear it again.","Don't stand too close, please. Not for your sake."]},
+ rook:{n:'Marshal Silas Rook',r:'The Cordon',c:'#e0533b',bg:'#3a1612'},
+ you:{n:'You',r:'Sleeper',c:'#e8e2d4',bg:'#26241f'},
+ dell:{n:'Dell Okafor',r:'Lamplight courier (notebook)',c:'#c8b090',bg:'#2e271c'}};
+
+/* ---- dialogue scripts: ['who','text'] (who~ = over the radio) · {c:'flag',o:[[option,[lines]],...]} · {if,eq,then,else} · {set} ---- */
+const SY_DLG={
+ m1_call:[['wren~',"...anyone on this band? This is Lamplight, broadcasting out of Ironvale. If you can hear me, pick up the handset."],
+  ['wren~',"There you are. You came in off the beach, didn't you? Salt in your hair, nothing in your pockets. You're not the first."],
+  ['wren~',"My name's Wren. There are a few of us left across the water. We keep lights burning so the night things keep off."],
+  ['wren~',"Four days ago our courier, Dell Okafor, crossed to Marrow Creek. He was carrying a relay coil we need to reach this island. He never checked in."],
+  ['wren~',"He was headed for the town hall square. Find him... or find his pack. And be off those streets before dark."]],
+ m1_found:[['wren~',"Talk to me. Did you find him?"],['you',"I found him. I'm sorry, Wren."],
+  ['wren~',"...Okay. He knew the risk. We all do. Was the coil with him?"],
+  ['you',"The coil, his notebook, and a keycard. White plastic. A green M on it."],
+  {c:'m1_card',o:[["\"It says Meridian Field Station.\"",[['wren~',"Meridian. They ran the old rail depot before the quarantine. Before the so-called chemical leak."],['wren~',"Keep that card close, and don't show it to anyone wearing a grey armband."]]],
+   ["Keep the keycard to yourself.",[['you',"Nothing else worth mentioning."],['wren~',"...Right. Just the coil, then."]]]]},
+  ['wren~',"The relay on Kestrel Ridge Mast is dead. Fit Dell's coil at the top and I'll be able to hear the whole island. Then we can talk properly."]],
+ m2_tone:[['wren~',"Coil's live. I'm getting you loud and... wait. What is that?"],
+  ['wren~',"There's a carrier tone under everything. Low and steady. It's been coming off your mast for weeks. We never had the reach to hear it."],
+  ['wren~',"It's not a voice. It's a pulse. Like a heartbeat with nobody attached."],
+  ['wren~',"Something's moving on the hill below you. A lot of somethings. Get down there. The relay needs about ninety seconds to sync. Don't let them tear it off the mast!"]],
+ m2_after:[['wren~',"Sync's done. And the tone stopped. The second my relay took the band, the pulse died."],
+  ['wren~',"Whoever put that tone on the air wanted the dead to gather. On the hill, in the town. Somewhere they could be kept."],
+  ['wren~',"I'd rather not say more over the air. Come to us. Take the east bridge to Ironvale, and watch for grey armbands. The Cordon holds the bridges."]],
+ m3_rook:[['rook~',"Attention, Sleeper. This is Marshal Rook of the Cordon. You are approaching a quarantine line."],
+  ['rook~',"Turn back to the island and nobody has to bleed. Meridian will be along for you soon enough. They always come back for their own."],
+  ['wren~',"He called you a Sleeper. That's... I'll explain later. They will shoot. Use the cars for cover."]],
+ m3_city:[['wren~',"You made it across. Welcome to Ironvale. The streets belong to the dead. The roofs belong to us."],
+  ['wren~',"Look for the lamps on the roof at the middle of downtown. There's a fire escape on the north wall. Tamsin's waiting."]],
+ m4_meet:[['tamsin',"So you're the one who switched off the tone. Wren hasn't shut up about you."],['wren',"I have shut up. Mostly."],
+  ['tamsin',"Tamsin Oduya. I used to keep this city's street lights running. Now I keep twelve people alive on a roof."],
+  ['tamsin',"Rook's men called you a Sleeper at the bridge, didn't they? Do you know what that means?"],
+  {c:'m4_sleeper',o:[["\"Tell me.\"",[['tamsin',"Every few weeks someone washes up on the Marrow beaches. No boat, no memory. The Cordon calls them Sleepers and won't touch them."],['tamsin',"Some of them die out there. And a day later they walk out of the surf again."],['wren',"Like you did. Didn't you?"]]],
+   ["\"Later. What do you need?\"",[['tamsin',"Fair. We've all got things we'd rather not talk about."]]]]},
+  ['tamsin',"Here's my problem. The generator's flooded and the UV lamps are dark. Without them the Stalkers come up the fire escape tonight."],
+  ['tamsin',"Get it turning over. I'll wire the lamps. The noise will bring every infected on the block, so somebody has to hold the stairs."]],
+ m4_end:[['tamsin',"Lamps are hot. Feel that hum? That's twelve people sleeping tonight."],
+  ['tamsin',"The roof's yours too now. Bed under the canopy, a stash that's linked to every friendly camp, and nothing on dead legs gets past the light."],
+  ['wren',"And now we can get to work. Something on that island was calling the dead together. I want to know who switched it on."]],
+ m5_brief:[['wren~',"I've been combing old Meridian traffic. Before the leak they ran a 'community health clinic' in Linden Park. Three houses, one team."],
+  ['wren~',"If any of their field drives survived, it'll tell us what they were really doing in Marrow Creek."],
+  ['tamsin~',"Their doors are on Meridian timer locks. They only open after dusk, which means you'll be digging around a Stalker nest in the dark. Take one of my UV torches."],
+  ['tamsin~',"Press V to switch it on. Keep it on their faces and they'll keep their distance."]],
+ m5_drive:[['wren',"You got it. Meridian field drive, serial M-7. Encrypted, of course."],['wren',"But the file names aren't. VESPER. Hymn. Sleeper intake. Bellwether."],
+  {c:'m5_read',o:[["\"Sleeper intake?\"",[['wren',"That's what Rook called you. I don't like this at all."]]],["\"What's a Bellwether?\"",[['wren',"The sheep with the bell. The one the whole herd follows."],['tamsin',"Wonderful."]]]]},
+  ['wren',"To crack the rest I need Meridian's uplink, and the only booster that can reach it is in Saltreach Yards, with the Dockers."],
+  ['tamsin',"Bram's crew. They haven't answered the radio in three days."]],
+ m6_bram:[['bram',"Hands where I can see them. ...You're Wren's Sleeper. Huh. Thought you'd be taller."],
+  ['bram',"The Cordon came through three nights ago. Took fuel, took food, took my sister. Juno fixed every engine in these yards. Now she's in a cage behind the west warehouses."],
+  ['bram',"Rook wanted our signal booster. Said Meridian's flight needs a beacon. I said no. So they took her instead."],
+  {c:'m6_deal',o:[["\"We'll get her back.\"",[['bram',"...Thank you. I mean that."]]],["\"And what do we get for it?\"",[['bram',"Fair question. Cold, but fair. Bring her home and the booster's yours. My crossbow plans too."]]]]},
+  ['bram',"Three of them guard the cage. Go quiet or go loud, but bring her back breathing."]],
+ m6_juno:[['juno',"You're not Cordon. Thank god. Is Bram alive?"],['juno',"Then let's go home. Stay close and keep them off me. Three days in a box, I'm not running anywhere fast."]],
+ m6_end:[['juno',"Floods are up. I'd forgotten what the yard looks like with light in it."],
+  ['bram',"Dock Nine's open to you and yours. Dry bunk, a stash that links to the others, and lamps to keep the night out."],
+  ['juno',"Here's Wren's booster. It's heavy and it hates the rain. Don't drop it off a roof."]],
+ m7_brief:[['wren~',"Juno's booster can reach Meridian's uplink, but only with line of sight. The best spot is the high roof at the north end of our block."],
+  ['tamsin~',"We laid planks between the roofs last winter. Follow the markers and don't look down at the street."],
+  ['wren~',"One more thing: the booster only holds its charge for ninety seconds off the mains. So... run."]],
+ m7_truth:[['wren~',"Uplink's live. Decrypting... oh. Oh, no."],
+  ['wren~',"Project VESPER. 'Gene therapy for sustained night operations. Enhanced dark vision, suppressed fatigue, rapid tissue recovery.'"],
+  ['wren~',"'Phase two: subjects released into a contained environment, Marrow Creek, to observe recovery and re-emergence in the field.' They called the subjects Sleepers."],
+  ['wren~',"Recovery and re-emergence. You don't stay dead. That's why you keep walking out of the sea. They put this in you."],
+  {c:'m7_truth',o:[["\"I don't remember any of it.\"",[['wren~',"Maybe that's a mercy. Or maybe that's part of the design."]]],["\"Then they owe me answers.\"",[['wren~',"Then let's go and collect."]]]]},
+  ['wren~',"One more thing on the drive: a supply point. 'Safehouse C, Cobb Farm.' Somebody from Meridian is still out there, and somebody's been feeding them."]],
+ m8_ada:[['ada',"That's far enough. I've a shotgun and a very short temper. Who sent you?"],
+  {c:'m8_ada',o:[["\"Meridian's files sent us. Who are you hiding?\"",[['ada',"You've read their papers, then. You know more than I do, and less than he does."]]],["\"We're not here to hurt anyone.\"",[['ada',"Nobody ever is. Then the shooting starts."],['ada',"Fine. You've kind eyes, for a Sleeper."]]]]},
+  ['ada',"My floodlights are out and every night the infected get closer to the barn. Light them, keep the horde off my porch, and I'll tell you about the doctor."]],
+ m8_end:[['ada',"There. My farm, lit up like a fairground. Your people are welcome here. Bed and board."],
+  ['ada',"The doctor. Corin Vale. He came out of the depot the night of the leak, coughing and shaking. I nursed him for a month."],
+  ['ada',"He's not well. He can't stand the sun and he hears things in the dark. He lives in the chapel at Pike Hollow now. He asked me never to send anyone."],
+  ['ada',"Go anyway. I think he's been waiting for someone to make him answer for it."]],
+ m9_vale:[['vale',"Stop there. Not for your sake. For mine. The light behind you is very bright."],
+  ['vale',"You're one of the Sleepers. Batch four, by the look of you. I'm sorry. I truly am."],
+  ['vale',"My name is Corin Vale. I designed VESPER. A cure for darkness, they told us. A soldier who never tires, who sees at night, who heals."],
+  ['vale',"It worked too well. The ones it takes completely become what you call Night Stalkers. The ones it half-takes, rot. And the ones like you... reset."],
+  {c:'m9_vale',o:[["\"You did this to me.\"",[['vale',"I did. Hate me. It's cheaper than forgiveness, and you'll need your strength."]]],["\"Can it be stopped?\"",[['vale',"Yes. That is the only reason I'm still alive."]]]]},
+  ['vale',"Light my lamps first, please. It's hard to think while they're calling."]],
+ m9_plan:[['vale',"Better. The voices are quieter under the light."],
+  ['vale',"The master strain is in the lab under the old rail depot. With it, a real serum could be grown in any of your camps."],
+  ['vale',"But it needs a living template. Tissue from the first host. Patient zero."],
+  ['vale',"His name was Jonah. He was my son. He volunteered because I told him it was safe."],
+  ['vale',"You've heard him. Every Red Moon, the howl that brings the hordes. That's Jonah. The Bellwether. He walks the square in Marrow Creek."],
+  {if:'m1_card',eq:0,then:[['wren~',"The lab door needs a Meridian card. We have one. Dell found it before he died."]],else:[['vale',"The lab door needs a Meridian keycard. Dell Okafor carried one. You took it from him, didn't you? Good."]]},
+  ['vale',"Bring me his marrow. Then take the lab from Rook. He's been selling Sleepers to Meridian's retrieval flights for months."]],
+ m10_brief:[['wren~',"I've got you on the island. The square is thick with them. Something's keeping them close."],
+  ['vale~',"He is. Jonah calls them. When he's hurt he'll call louder. Don't let them surround you."]],
+ m10_after:[['vale~',"It's done, then. Thank you. He was in a great deal of pain for a very long time."],['wren~',"Corin. I'm so sorry."],
+  ['vale~',"Don't be. Go to the depot, quickly. By now Rook will know the Bellwether has gone quiet."]],
+ m11_rook:[['rook~',"So the Sleeper kills a monster and thinks that makes them a hero."],
+  ['rook~',"Meridian pays in seats, Sleeper. Seats on the last flight off this coast. Every one of you I hand over buys a seat for a family that isn't cursed."],
+  {c:'m11_rook',o:[["\"You sold people.\"",[['rook~',"I saved people. Different ledger, same arithmetic."]]],["\"Stand down. It's over.\"",[['rook~',"It's over when the flight lands. Wardens: weapons free."]]]]}],
+ m11_serum:[['vale~',"The serum is stable. Hold it up to the light. ...Isn't that something."],
+  ['wren~',"Get to Kestrel Ridge. From the top of the mast we can reach every survivor on this coast. And Corin has something to ask you."]],
+ m12_final:[['wren~',"You're up top. I can almost see your torch from here. Almost. Let me have this."],
+  ['vale~',"There are two ways to end this, and there is only one serum."],
+  ['vale~',"Broadcast its formula from that mast and every camp on this coast can grow it. It won't save the Stalkers. It will save the next child who gets bitten, and every Sleeper still in the surf."],
+  ['vale~',"Or give it to me. VESPER is in me too. With the full strain I can become the loudest voice in the Choir. I'll call every Stalker on this coast and walk them into the sea. The nights will be quiet. The cure dies with me."],
+  ['wren~',"Corin, no..."],['vale~',"It isn't her choice, Wren. Or mine. It never was."],
+  {c:'end',o:[["Broadcast the formula on every frequency.",[['you',"Everyone deserves the cure. We do this together."],['wren~',"Then light it up. Every channel. Every band."],['vale~',"Good. That was the right answer. I was hoping you'd give it."]]],
+   ["Give Vale the serum. Let him silence the Choir.",[['you',"Make the nights quiet, doctor."],['vale~',"Thank you. Tell Ada the pies really were dreadful. She'll understand."],['wren~',"I'll keep the frequency open for you, Corin. Just in case."]]]]}]};
+
+/* ---- journal: story so far, evidence ---- */
+const SY_LORE={
+ dell:{t:"Dell's notebook",b:"Day 4. The Cordon took the Marrow bridge. They're not letting anyone through, not even the sick. Rook says Meridian will send a flight for 'the clean ones'. I don't believe him. The tone on the hill is louder every night. If you find this, tell Wren the coil works. Tell her I'm sorry about the rest."},
+ tone:{t:"The tone",b:"A low carrier pulse was broadcast from Kestrel Ridge Mast for weeks. It drew the infected together around Marrow Creek. Wren's relay replaced it. Someone wanted the dead herded and kept on the island."},
+ sleepers:{t:"Sleepers",b:"The Cordon's name for the people who wash up on the Marrow beaches with no memory. They won't touch them. Some die, and walk out of the surf again a day later."},
+ lamplighters:{t:"The Lamplighters",b:"Twelve survivors on an Ironvale roof, led by Tamsin Oduya and kept talking by Wren's radio. They live by one rule: keep the UV lamps burning."},
+ files:{t:"Meridian drive M-7",b:"File names: VESPER, Hymn, Sleeper intake, Bellwether. Encrypted with Meridian's uplink key."},
+ vesper:{t:"Project VESPER",b:"Meridian Biosystems' gene therapy for 'sustained night operations': dark vision, no fatigue, rapid healing. Phase two released human subjects, the Sleepers, into Marrow Creek to observe 'recovery and re-emergence'. You are one of them. That is why you wake up on the beach."},
+ vale:{t:"Dr. Corin Vale",b:"VESPER's designer. Infected the night of the leak, only half turned: a Lucid who hears the Choir and cannot bear daylight. Nursed back to life by Ada Cobb, hiding in Pike Hollow's chapel."},
+ bellwether:{t:"The Bellwether",b:"Patient zero: Jonah Vale, the doctor's son, who volunteered for the first trial. His howl calls the hordes on Red Moon nights. The serum needs his tissue as a template."},
+ rook:{t:"Marshal Silas Rook",b:"Commander of the Cordon, the quarantine wardens who stayed behind and went rogue. He sold captured Sleepers to Meridian's retrieval flights in exchange for evacuation seats."},
+ serum:{t:"The master serum",b:"Grown from the depot lab's master strain and the Bellwether's marrow. One vial, two futures."},
+ end_a:{t:"Ending: Lamplight",b:"You broadcast the formula on every band. Every lit roof on the coast can now grow the serum. The Stalkers still hunt, but a bite is no longer the end."},
+ end_b:{t:"Ending: Undertow",b:"You gave the serum to Corin Vale. He called the Choir and walked them into the sea. The nights are quiet now, but no one can cure a bite."}};
+const SY_EV={coil:['Relay coil','Dell\'s relay coil. Fitted to Kestrel Ridge Mast.'],keycard:['Meridian keycard','White plastic, a green M. Opens Meridian doors.'],notebook:['Dell\'s notebook','Four days of notes from a courier who did not make it back.'],
+ drive:['Field drive M-7','Meridian field drive from Linden Park.'],booster:['Signal booster','Juno\'s booster. Hates the rain.'],sample:['Bellwether marrow','A sample from patient zero.'],serum:['VESPER master serum','One vial. It glows faintly under UV.']};
+
+/* ---- missions ---- step types: radio talk goto use kill defend escort boss night run give secure ---- */
+const SY_ACTS=['','Static','Undertow','Lamplight'];
+const SY_MS=[
+ {id:'m1',act:1,t:'Dead Air',g:'wren',brief:'A voice on the radio asks you to find a missing courier in Marrow Creek.',sum:'Wren of the Lamplighters called from Ironvale. You found her courier Dell Okafor dead in the Marrow Creek square, with a relay coil and a Meridian keycard.',
+  steps:[{t:'radio',dlg:'m1_call',x:'Answer the radio'},{t:'goto',at:'square',r:14,x:'Reach the town hall square in Marrow Creek'},
+   {t:'use',props:['pack'],x:'Search Dell\'s body',ev:['coil','keycard','notebook'],log:'dell'},{t:'radio',dlg:'m1_found',x:'Report to Wren'}],
+  rw:{xp:[['survivor',150]],it:{bandage:3}}},
+ {id:'m2',act:1,t:'Kestrel Ridge',g:'wren',brief:'Fit Dell\'s relay coil to the dead transmitter on Kestrel Ridge Mast.',sum:'You climbed Kestrel Ridge Mast and fitted the relay. Wren found a strange tone on the band that was drawing the infected together, and it stopped when her relay took over.',
+  steps:[{t:'goto',at:'mast',r:18,x:'Get to Kestrel Ridge Mast'},{t:'goto',at:'mastTop',r:9,x:'Climb to the top of the mast'},
+   {t:'use',props:['relay'],x:'Fit the relay coil to the dead transmitter'},{t:'radio',dlg:'m2_tone',x:'Listen'},
+   {t:'defend',at:'mast',r:24,dur:80,x:'Hold the hill while the relay syncs',waves:[[0,[['shambler',4],['runner',1]]],[22,[['runner',3],['shambler',2]]],[45,[['runner',2],['burster',1],['shambler',3]]]]},
+   {t:'radio',dlg:'m2_after',x:'Talk to Wren',log:'tone'}],
+  rw:{xp:[['agility',150],['survivor',150]],it:{scrap:30}}},
+ {id:'m3',act:1,t:'The Toll Bridge',g:'wren',brief:'Cross the east bridge to the mainland. The Cordon holds it.',sum:'The Cordon tried to turn you back at the east bridge. Marshal Rook called you a Sleeper. You broke their checkpoint and crossed into Ironvale.',
+  steps:[{t:'goto',at:'bridge',r:22,x:'Head for the east bridge out of Marrow Creek'},{t:'radio',dlg:'m3_rook',x:'Listen'},
+   {t:'kill',sq:'bridge',x:'Break the Cordon checkpoint'},{t:'goto',at:'dt',r:34,x:'Enter Ironvale'},{t:'radio',dlg:'m3_city',x:'Talk to Wren'}],
+  rw:{xp:[['power',200]],it:{bandage:2,pistol_ammo:10}}},
+ {id:'m4',act:1,t:'Lamplight',g:'tamsin',brief:'Reach the Lamplighters\' roof in Ironvale and get their UV lamps burning.',sum:'You met Tamsin and Wren on their Ironvale roof, restarted the generator and held the fire escape while the UV lamps came back on. Lamplight Roof became a safe zone.',
+  steps:[{t:'goto',at:'roofAcc',r:12,x:'Find the fire escape on the Lamplighters\' building'},{t:'goto',at:'roof',x:'Climb to the roof'},
+   {t:'talk',npc:'tamsin',dlg:'m4_meet',x:'Talk to Tamsin',log:'sleepers'},{t:'use',props:['roof:gen'],x:'Restart the roof generator'},
+   {t:'defend',at:'roofAcc',r:20,dur:70,x:'Hold the fire escape while Tamsin wires the lamps',waves:[[0,[['runner',2],['shambler',3]]],[20,[['runner',3],['burster',1]]],[42,[['shambler',4],['runner',2]]]]},
+   {t:'secure',zone:'roof',x:'Secure Lamplight Roof'},{t:'radio',dlg:'m4_end',x:'Talk with the Lamplighters',log:'lamplighters'}],
+  rw:{xp:[['survivor',250]],it:{uv_flare:2},bp:['grapple','crossbow']}},
+ {id:'m5',act:2,t:'Night Shift',g:'wren',brief:'Search Meridian\'s old clinic houses in Linden Park, after dark.',sum:'Under UV light you searched Meridian\'s Linden Park clinic at night and recovered field drive M-7: VESPER, Hymn, Sleeper intake, Bellwether.',
+  steps:[{t:'radio',dlg:'m5_brief',x:'Talk to Wren'},{t:'give',key:'m5_uv',rw:{ifn:{uv_flashlight:1},it:{battery:1}},x:'Take Tamsin\'s UV torch'},
+   {t:'night',x:'Wait for nightfall (rest in a safe-zone bed to skip ahead)'},{t:'goto',at:'linden',r:45,x:'Reach the Meridian houses in Linden Park'},
+   {t:'use',props:['lh1','lh2','lh3'],x:'Search the Meridian houses',ev:['drive'],ambush:'stalk'},{t:'goto',at:'roof',x:'Return to the Lamplight Roof'},
+   {t:'talk',npc:'wren',dlg:'m5_drive',x:'Show Wren the drive',log:'files'}],
+  rw:{xp:[['survivor',250]],it:{uv_flare:2,scrap:50}}},
+ {id:'m6',act:2,t:'Dock Nine',g:'bram',brief:'The Dockers of Saltreach Yards have gone silent.',sum:'Bram Kessler\'s sister Juno was held by the Cordon. You freed her, escorted her home and restarted Dock Nine\'s floodlights. Dock Nine became a safe zone.',
+  steps:[{t:'goto',at:'dock',r:20,x:'Reach Dock Nine in Saltreach Yards'},{t:'talk',npc:'bram',dlg:'m6_bram',x:'Talk to Bram'},
+   {t:'kill',sq:'yard',x:'Take out Juno\'s guards'},{t:'use',props:['cage'],x:'Break open Juno\'s cage'},{t:'radio',dlg:'m6_juno',x:'Talk to Juno'},
+   {t:'escort',npc:'juno',to:'dock',x:'Escort Juno back to Dock Nine'},{t:'use',props:['dock:g1','dock:g2'],x:'Restart the floodlight generators'},
+   {t:'secure',zone:'dock',x:'Secure Dock Nine'},{t:'radio',dlg:'m6_end',x:'Talk to the Kesslers',ev:['booster']}],
+  rw:{xp:[['power',250]],it:{scrap:75},bp:['crossbow','revolver']}},
+ {id:'m7',act:2,t:'Rooftop Relay',g:'wren',brief:'Carry Juno\'s booster across the Ironvale rooftops to reach Meridian\'s uplink.',sum:'You ran the booster across the Ironvale roofs and Wren decrypted the drive: Project VESPER, and the Sleepers released on the beaches. You are one of them.',
+  steps:[{t:'radio',dlg:'m7_brief',x:'Talk to Wren'},{t:'goto',at:'run0',r:4,x:'Get to the start marker on the Lamplight Roof'},
+   {t:'run',x:'Rooftop run: reach every marker before the booster dies'},{t:'use',props:['booster'],x:'Mount the signal booster'},
+   {t:'radio',dlg:'m7_truth',x:'Listen to Wren',log:'vesper'}],
+  rw:{xp:[['agility',300]],it:{scrap:40}}},
+ {id:'m8',act:2,t:'Safehouse C',g:'ada',brief:'Meridian\'s drive points to a supply point at Cobb Farm.',sum:'Ada Cobb was hiding Meridian\'s scientist. You lit her floodlights and held the farm against a horde. Cobb Farm became a safe zone, and Ada told you where Dr. Corin Vale lives.',
+  steps:[{t:'goto',at:'farm',r:30,x:'Reach Cobb Farm'},{t:'talk',npc:'ada',dlg:'m8_ada',x:'Talk to Ada Cobb'},
+   {t:'use',props:['farm:l0','farm:l1','farm:l2'],x:'Light the farm\'s UV floodlights'},
+   {t:'defend',at:'farm',r:30,dur:90,x:'Keep the horde off the farm',waves:[[0,[['shambler',5],['runner',2]]],[25,[['runner',3],['burster',1],['shambler',2]]],[50,[['brute',1],['runner',3]]]]},
+   {t:'secure',zone:'farm',x:'Secure Cobb Farm'},{t:'radio',dlg:'m8_end',x:'Talk to Ada'}],
+  rw:{xp:[['survivor',300]],it:{bandage:4},bp:['medical_syringe']}},
+ {id:'m9',act:3,t:'The Lucid',g:'vale',brief:'Find Dr. Corin Vale in the chapel at Pike Hollow.',sum:'Dr. Corin Vale, VESPER\'s designer and half-turned himself, told you the truth: the Bellwether is his son Jonah, patient zero, and the cure needs his marrow and the depot lab.',
+  steps:[{t:'goto',at:'pike',r:26,x:'Reach the chapel at Pike Hollow'},{t:'talk',npc:'vale',dlg:'m9_vale',x:'Talk to the man in the chapel',log:'vale'},
+   {t:'use',props:['pike:l0','pike:l1'],x:'Light the chapel\'s UV lamps'},{t:'secure',zone:'pike',x:'Secure Pike Hollow Chapel'},
+   {t:'radio',dlg:'m9_plan',x:'Listen to Vale',log:'bellwether'}],
+  rw:{xp:[['survivor',250]],it:{uv_flare:2}}},
+ {id:'m10',act:3,t:'Bellwether',g:'vale',brief:'Kill the Bellwether in Marrow Creek and take a marrow sample.',sum:'You put down the Bellwether, Jonah Vale, in the Marrow Creek square and took the marrow sample the serum needs.',
+  steps:[{t:'radio',dlg:'m10_brief',x:'Listen'},{t:'goto',at:'square',r:42,x:'Return to the Marrow Creek town square'},
+   {t:'boss',x:'Kill the Bellwether'},{t:'use',props:['sample'],x:'Take a marrow sample from the Bellwether',ev:['sample']},{t:'radio',dlg:'m10_after',x:'Listen to Vale'}],
+  rw:{xp:[['power',400],['survivor',150]],it:{scrap:100}}},
+ {id:'m11',act:3,t:'Rook\'s Last Stand',g:'vale',brief:'Take the depot lab from Marshal Rook and grow the master serum.',sum:'You stormed the Abandoned Depot, killed Marshal Rook and held the hidden lab while the master serum stabilised.',
+  steps:[{t:'goto',at:'depot',r:75,x:'Assault the Abandoned Depot (radiation: come prepared)'},{t:'radio',dlg:'m11_rook',x:'Listen',log:'rook'},
+   {t:'kill',sq:'depot',x:'Kill Marshal Rook and his wardens'},{t:'use',props:['lab'],x:'Use Dell\'s keycard on the lab terminal'},
+   {t:'defend',at:'lab',r:26,dur:70,x:'Hold the lab while the serum stabilises',waves:[[0,[['runner',3],['shambler',3]]],[20,[['burster',2],['runner',2]]],[40,[['brute',1],['shambler',4]]]]},
+   {t:'radio',dlg:'m11_serum',x:'Listen',ev:['serum'],log:'serum'}],
+  rw:{xp:[['power',300],['survivor',300]],it:{medical_syringe:1},bp:['revolver','pistol_ammo']}},
+ {id:'m12',act:3,t:'Open Frequency',g:'wren',brief:'Climb Kestrel Ridge Mast with the serum and decide what the Lamplight frequency carries.',sum:'At the top of Kestrel Ridge Mast you decided the fate of the coast.',
+  steps:[{t:'goto',at:'mast',r:18,x:'Return to Kestrel Ridge Mast'},{t:'goto',at:'mastTop',r:9,x:'Climb to the top one last time'},
+   {t:'radio',dlg:'m12_final',x:'Decide what the Lamplight frequency carries'}],
+  rw:{xp:[['survivor',300]],it:{scrap:200}}}];
+
+/* ---- side jobs (offered by safe-zone NPCs once their zone is secured; progress shared, rewards to everyone present) ---- */
+const SY_SQ=[
+ {id:'sq_bulbs',npc:'tamsin',z:'roof',t:'Burnt Out',x:'Bring Tamsin 2 Batteries',need:{battery:2},rw:{xp:[['survivor',150]],it:{uv_lamp:1,uv_flare:1}},
+  offer:["Half my spare lamps have dead cells. Batteries are worth more than bullets up here.","Bring me two and I'll build you a UV lamp of your own."],thanks:"Two fresh cells. You're a saint. Here: your own lamp. Put it by your bed."},
+ {id:'sq_air',npc:'wren',z:'roof',t:'Dead Air',x:'Touch the antennas on three Ironvale high-rises',ant:1,N:3,rw:{xp:[['agility',250]],bp:['grapple']},
+  offer:["The tallest roofs in Ironvale still have their old antennas. If someone tapped each one, I could map the dead spots in our signal.","Three of them. Climb, touch, don't fall. Simple."],thanks:"Signal map's done. You've got good legs for a Sleeper. Here, Juno drew these grapple plans for you."},
+ {id:'sq_dues',npc:'bram',z:'dock',t:'Dock Dues',x:'Bring Bram 150 Metal Fragments',need:{metal_frag:150},rw:{xp:[['power',150]],it:{scrap:60,pistol_ammo:12}},
+  offer:["The floodlight frames are rusting through. I need metal to patch them before winter.","A hundred and fifty fragments. I'll make it worth your while."],thanks:"That'll hold the frames another year. Here's your cut, fair and square."},
+ {id:'sq_arm',npc:'juno',z:'dock',t:'Grey Armbands',x:'Take down hostile survivors',kill:'npc',N:5,rw:{xp:[['power',200]],bp:['revolver','crossbow']},
+  offer:["The Cordon still have patrols out, and so do the raiders who learned from them.","Thin them out. Five. For every day I spent in that box, and a couple extra."],thanks:"Five. Good. I feel slightly less like setting things on fire. Take these plans."},
+ {id:'sq_harv',npc:'ada',z:'farm',t:'Harvest Moon',x:'Kill infected around Cobb Farm',kill:'zfarm',N:12,rw:{xp:[['survivor',200]],it:{medical_syringe:2,bandage:3}},
+  offer:["The infected keep wandering into my fields at harvest. They trample everything.","Clear a dozen out of the fields around the farm and I'll part with my good medicine."],thanks:"Fields are quiet. You've earned these. Don't waste them on scratches."},
+ {id:'sq_samp',npc:'vale',z:'pike',t:'Samples',x:'Kill Night Stalkers',kill:'stalker',N:2,rw:{xp:[['survivor',300]],it:{uv_flare:3}},
+  offer:["I can improve the serum's yield if I can study what VESPER does at its end point.","Two Night Stalkers. Bring them down and I'll take what I need from... the reports. Be careful."],thanks:"Thank you. This will help more people than you know. Take these flares. They burn hotter than the market ones."}];
+
+/* ---- hostile squads (the Cordon) ---- */
+const SY_SQUADS={bridge:{at:'bsq',n:4,kits:['revolver','bow','spear','bow']},yard:{at:'ysq',n:3,kits:['revolver','bow','spear']},
+ depot:{at:'dsq',n:5,kits:['revolver','revolver','bow','bow','spear'],leader:1}};
+
+/* ---- ambient radio (local, once per character) ---- */
+const SY_AMB={
+ r_main:[['wren~',"You're off the island. The mainland is bigger and hungrier. Roofs, not roads."]],
+ r_night:[['tamsin~',"Sun's going. If you're outside, find UV light or a locked door. They hunt by sound, and they hunt fast."]],
+ r_red:[['wren~',"The moon's red. Every Red Moon that howl starts up and every infected on the coast answers. Get behind walls and stay there."]],
+ r_red2:[['wren~',"Red Moon. No Bellwether this time, but they still come. Hold tight."]],
+ r_depot:[['wren~',"That's the old rail depot. The radiation is real. Meridian made sure of that. Don't linger."]],
+ r_haven:[['wren~',"Haven Camp! Say hi to Mags for me. She still owes me a battery."]],
+ r_rest:[['wren~',"Good morning, Sleeper. Still with us? Good. Keep the lamps lit."]]};
+
+/* ---- locations (deterministic: static terrain, city data and static collision boxes only) ---- */
+function syBld(x,z){if(typeof CITY==='undefined'||!CITY||!Array.isArray(CITY.blds))return null;for(const b of CITY.blds)if(x>b.x0&&x<b.x1&&z>b.z0&&z<b.z1)return b;return null}
+function syClear(x,z,r){const g=groundH(x,z);if(!(g>.4))return false;if(Math.abs(groundH(x+r,z)-g)>.7||Math.abs(groundH(x-r,z)-g)>.7||Math.abs(groundH(x,z+r)-g)>.7||Math.abs(groundH(x,z-r)-g)>.7)return false;
+ let L;try{L=nearBoxes(x,z,r+.3)}catch(e){L=boxes}for(const b of L){if(!b||!b.mon)continue;if(b.maxx<x-r||b.minx>x+r||b.maxz<z-r||b.minz>z+r)continue;if(b.maxy>g+.15&&b.miny<g+2.2)return false}return true}
+function sySpot(x,z,r,maxR){r=r||.8;maxR=maxR||14;for(let k=0;k<90;k++){const a=k*2.39996,d=k?Math.sqrt(k)*maxR/9.4:0;if(d>maxR)break;const px=x+Math.sin(a)*d,pz=z+Math.cos(a)*d;if(syClear(px,pz,r))return{x:px,z:pz,y:groundH(px,pz)}}return{x,z,y:groundH(x,z)}}
+function syFront(b,o){const cx=(b.x0+b.x1)/2,cz=(b.z0+b.z1)/2;switch(b.front){case's':return{x:cx,z:b.z1+o};case'n':return{x:cx,z:b.z0-o};case'e':return{x:b.x1+o,z:cz};default:return{x:b.x0-o,z:cz}}}
+function sySpotAt(x,z,y){for(const [dx,dz] of [[.9,0],[-.9,0],[0,.9],[0,-.9],[.6,.6],[-.6,-.6]]){const h=supportH(x+dx,z+dz,y+1,.25);if(Math.abs(h-y)<.3)return{x:x+dx,z:z+dz,y:h}}return{x,z,y}}
+function syLocs(){const L={};const poi=id=>(typeof POIS!=='undefined'&&Array.isArray(POIS)&&POIS.find(p=>p&&p.id===id))||null;
+ const tw=poi('tower')||{x:925,z:195},g=groundH(tw.x,tw.z);let top=g,tp={x:tw.x,z:tw.z};
+ for(let x=tw.x-8;x<=tw.x+8;x+=.5)for(let z=tw.z-8;z<=tw.z+8;z+=.5){const h=supportH(x,z,g+45,.3);if(h>top&&h<g+45){top=h;tp={x,z}}}
+ L.mast={x:tw.x,z:tw.z+13,y:groundH(tw.x,tw.z+13)};L.mastTop={x:tp.x,z:tp.z,y:top,minY:Math.max(g+18,top-4)};L.relay=sySpotAt(tp.x,tp.z,top);
+ L.square=sySpot(1045,652,1.2);L.courier=sySpot(1047,647,1);L.boss=sySpot(1046,664,2);
+ L.haven={x:CAMP.x,z:CAMP.z};L.bridge={x:1290,z:761.5};L.bsq={x:1556,z:761.5};L.dt={x:1704,z:761.5};
+ // Lamplight Roof: the downtown building with a fire escape nearest the middle of the block
+ let ra=null;if(typeof CITY!=='undefined'&&Array.isArray(CITY.access)){let bd=1e9;for(const a of CITY.access){const b=a&&a.b;if(!b||!/^dt/.test(b.dist||'')||b.fl<3||b.fl>5||a.type==='ledge')continue;const d=dist2((b.x0+b.x1)/2,(b.z0+b.z1)/2,1916.5,744.8);if(d<bd){bd=d;ra=a}}}
+ if(ra){const b=ra.b;L.roofB=b;L.roof={x:(b.x0+b.x1)/2,z:(b.z0+b.z1)/2,y:b.top,minY:b.top-1.2,r:Math.hypot(b.x1-b.x0,b.z1-b.z0)/2+1};let p=null;try{p=CITY.fP(ra.F,(ra.s0||1)+1,2)}catch(e){p=null}
+   L.roofAcc=p?{x:p[0],z:p[1],y:groundH(p[0],p[1])}:syFront(b,3)}
+ else{L.roofB=null;L.roof=Object.assign(sySpot(1916,744,1.5),{r:14});L.roof.minY=L.roof.y-1;L.roofAcc=L.roof}
+ // rooftop run: a chain of roofs north from the Lamplight block (planks are laid between them)
+ const RUNP=[[1916.5,744.8],[1936.7,744.8],[1953,744.8],[1954,725.6],[1954,707],[1956,688]];const rbs=RUNP.map(([x,z])=>syBld(x,z));
+ if(rbs.every(Boolean)&&L.roofB&&rbs[0]===L.roofB){L.run=RUNP.map(([x,z],i)=>({x,z,y:rbs[i].top}));L.runB=rbs}else{L.run=null;L.runB=null}
+ L.run0=L.run?Object.assign({},L.run[0],{minY:L.run[0].y-1}):L.roof;L.booster=L.run?L.run[L.run.length-1]:L.roof;
+ const near=(x,z)=>{let best=null,bd=1e9;if(typeof CITY!=='undefined'&&Array.isArray(CITY.blds))for(const b of CITY.blds){if(b.dist!=='sub'&&!(b.x0>1550&&b.x1<1860&&b.z0>1060&&b.z1<1410))continue;const d=dist2((b.x0+b.x1)/2,(b.z0+b.z1)/2,x,z);if(d<bd){bd=d;best=b}}return best};
+ L.lh=[[1702,1124],[1717,1176],[1766,1176]].map(([x,z])=>{const b=near(x,z);const f=b?syFront(b,2.2):{x,z};return sySpot(f.x,f.z,.7,8)});L.linden={x:1728,z:1160};
+ L.dock=sySpot(2040,1160,1.5);L.cell=sySpot(1994,1192,1.1);L.ysq={x:1998,z:1186};L.dg1=sySpot(2027,1146,1);L.dg2=sySpot(2055,1146,1);
+ L.farm={x:2125,z:1945,y:groundH(2125,1945)};L.pike={x:1950,z:252,y:groundH(1950,252)};
+ const mon=typeof MON!=='undefined'?MON:{x:650,z:185};L.depot={x:mon.x,z:mon.z};L.dsq={x:mon.x-34,z:mon.z-14};L.lab=sySpot(mon.x-8,mon.z-9,.9,10);
+ L.ant=[[1897,688],[1846,834],[1906,606]].map(([x,z])=>{const b=syBld(x,z);return{x,z,y:b?b.top:groundH(x,z)+20}});
+ return L}
+
+/* ---- shared materials / geometry (created once) ---- */
+const syGlowTex=canvasTex(64,(g,s)=>{g.clearRect(0,0,s,s);const gr=g.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);gr.addColorStop(0,'rgba(255,255,255,1)');gr.addColorStop(.3,'rgba(255,255,255,.55)');gr.addColorStop(1,'rgba(255,255,255,0)');g.fillStyle=gr;g.fillRect(0,0,s,s)});
+const SYM={lampOff:new THREE.MeshBasicMaterial({color:0x2a2436}),lampOn:new THREE.MeshBasicMaterial({color:0xc9a4ff,fog:false}),
+ glowUV:new THREE.SpriteMaterial({map:syGlowTex,color:0xa070ff,transparent:true,opacity:.85,depthWrite:false,blending:THREE.AdditiveBlending}),
+ glowObj:new THREE.SpriteMaterial({map:syGlowTex,color:0xffd870,transparent:true,opacity:.75,depthWrite:false,blending:THREE.AdditiveBlending}),
+ beam:new THREE.MeshBasicMaterial({color:0x7fe0ff,transparent:true,opacity:.22,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,fog:false}),
+ ringA:new THREE.MeshBasicMaterial({color:0xffd060,transparent:true,opacity:.9,depthWrite:false,blending:THREE.AdditiveBlending,fog:false}),
+ ringB:new THREE.MeshBasicMaterial({color:0x9fd8ff,transparent:true,opacity:.28,depthWrite:false,blending:THREE.AdditiveBlending,fog:false})};
+const SYG={};const syG=(k,f)=>SYG[k]||(SYG[k]=f());
+const SY_UP=new V3(0,1,0);
+function syP(){const a=[];const o={a,
+ box(w,h,d,c,x,y,z,ry,rx,rz,j){a.push({g:syG('b',()=>new THREE.BoxGeometry(1,1,1)),c,p:[x,y,z],r:[rx||0,ry||0,rz||0],s:[w,h,d],j:j===undefined?.1:j});return o},
+ cyl(r,h,c,x,y,z,rx,rz,seg){const s=seg||8;a.push({g:syG('c'+s,()=>new THREE.CylinderGeometry(1,1,1,s)),c,p:[x,y,z],r:[rx||0,0,rz||0],s:[r,h,r],j:.08});return o},
+ stick(ax,ay,az,bx,by,bz,r,c){const dx=bx-ax,dy=by-ay,dz=bz-az,L=Math.hypot(dx,dy,dz)||1e-3;const q=new THREE.Quaternion().setFromUnitVectors(SY_UP,new V3(dx/L,dy/L,dz/L));const e=new THREE.Euler().setFromQuaternion(q);
+   a.push({g:syG('c6',()=>new THREE.CylinderGeometry(1,1,1,6)),c,p:[(ax+bx)/2,(ay+by)/2,(az+bz)/2],r:[e.x,e.y,e.z],s:[r,L,r],j:.06});return o},
+ geo(){return buildGeo(a)}};return o}
+// local→world placement helper for a part list (rotation ry about the anchor)
+function syAt(p,ax,ay,az,ry,fn){const c=Math.cos(ry),s=Math.sin(ry);const w=(x,z)=>[ax+x*c+z*s,az-x*s+z*c];
+ const q={box(wd,h,d,col,x,y,z,r2){const [X,Z]=w(x,z);p.box(wd,h,d,col,X,ay+y,Z,ry+(r2||0));return q},cyl(r,h,col,x,y,z,rx,rz,seg){const [X,Z]=w(x,z);p.cyl(r,h,col,X,ay+y,Z,rx,rz,seg);return q},
+  stick(x1,y1,z1,x2,y2,z2,r,col){const [A,B]=w(x1,z1),[C,D]=w(x2,z2);p.stick(A,ay+y1,B,C,ay+y2,D,r,col);return q}};fn(q)}
+// furniture kits (local frame, origin on the floor)
+function syCot(q){q.box(.9,.08,2,'#5a5a52',0,.42,0).box(.84,.12,1.9,'#4f6a3a',0,.52,0).box(.6,.1,.35,'#c8c0a8',0,.62,-.72);for(const x of[-.42,.42])for(const z of[-.9,.9])q.box(.05,.42,.05,'#3a3a36',x,.21,z)}
+function syStash(q){q.box(1.1,.6,.62,'#4a5a3a',0,.3,0).box(1.12,.08,.64,'#d8b24a',0,.62,0).box(.18,.14,.04,'#c8c8c0',0,.42,-.33).box(1.14,.04,.66,'#2e3a26',0,.08,0)}
+function syCanopy(q,w,d,h,c){for(const x of[-w/2,w/2])for(const z of[-d/2,d/2])q.stick(x,0,z,x,h-(z>0?.5:0),z,.05,'#5a5a5a');q.box(w+.4,.05,d+.4,c,0,h-.25,0,0)}
+function syCrates(q,x,z){q.box(.9,.8,.9,'#7a5a34',x,.4,z).box(.7,.6,.7,'#6e5030',x+.15,1.1,z-.05,.4).box(.92,.06,.92,'#4a3520',x,.82,z)}
+function syBags(q,x,z,n,ry){for(let i=0;i<n;i++){const o=(i-(n-1)/2)*.62;const c=Math.cos(ry||0),s=Math.sin(ry||0);q.box(.58,.26,.34,'#b8a070',x+o*c,.13,z-o*s,ry||0).box(.56,.24,.32,'#a8946a',x+(o+.3)*c,.38,z-(o+.3)*s,ry||0)}}
+function syRadio(q){q.box(1.4,.06,.7,'#6a5034',0,.78,0);for(const x of[-.62,.62])for(const z of[-.28,.28])q.box(.06,.78,.06,'#4a3520',x,.39,z);q.box(.5,.26,.32,'#3a3e42',-.2,.94,0).box(.12,.12,.02,'#9fd8ff',-.3,.96,-.17).stick(.3,.81,.1,.36,2.4,.12,.012,'#2a2a2a').box(.18,.1,.14,'#222',.25,.86,-.1)}
+function syGen(q){q.box(1.2,.7,.75,'#9a3a24',0,.45,0).box(1.3,.1,.85,'#2a2a2a',0,.08,0).cyl(.22,.6,'#333',-.25,.5,0,0,Math.PI/2,10).box(.3,.25,.3,'#d8b24a',.35,.9,0).stick(.45,.8,.2,.5,1.4,.3,.03,'#444')}
+function syLampPost(q){q.cyl(.06,2.6,'#3a3a40',0,1.3,0).box(.5,.4,.36,'#2e3a2e',0,.2,0).box(.5,.05,.36,'#d8b24a',0,.42,0).box(.12,.12,.4,'#3a3a40',0,2.55,-.15)}
+function syBody(q){q.box(.5,.22,1.7,'#3a4a5a',0,.12,0).box(.24,.22,.24,'#b08a70',0,.14,-1.0).box(.55,.32,.4,'#5a4a2a',.55,.17,.25,.4).box(.3,.04,.3,'#4a1010',-.3,.02,.4).box(.4,.03,.4,'#3a0c0a',.25,.02,-.6)}
+function syCase(q){q.box(.7,.22,.48,'#e6e6e0',0,.11,0).box(.72,.04,.5,'#2fb0a0',0,.2,0).box(.16,.06,.06,'#333',0,.24,-.2)}
+function syCage(q){for(let i=0;i<7;i++){const x=-1.2+i*.4;q.stick(x,0,-1.2,x,2.2,-1.2,.03,'#6a6e72').stick(x,0,1.2,x,2.2,1.2,.03,'#6a6e72').stick(-1.2,0,x,-1.2,2.2,x,.03,'#6a6e72').stick(1.2,0,x,1.2,2.2,x,.03,'#6a6e72')}q.box(2.5,.08,2.5,'#4a4e52',0,2.22,0).box(.2,.25,.12,'#d8b24a',1.25,1.1,0)}
+function syTerm(q){q.box(1.2,1.0,.6,'#d8d8d2',0,.5,0).box(1.0,.5,.05,'#0c2a24',0,1.25,-.15,0).box(1.22,.08,.62,'#2fb0a0',0,1.02,0).box(.3,.1,.2,'#e04030',.4,1.06,.1)}
+function sySample(q){q.cyl(.22,.5,'#d8d8d2',0,.25,0,0,0,10).cyl(.16,.3,'#b04050',0,.6,0,0,0,10).box(.3,.04,.3,'#2fb0a0',0,.52,0)}
+function syBoost(q){q.box(.7,.5,.5,'#5a5e62',0,.25,0).stick(0,.5,0,0,1.6,0,.04,'#3a3a3a').box(.9,.6,.06,'#c8c8c0',0,1.6,0,0).box(.1,.1,.1,'#ff5040',.3,.6,-.26)}
+function syRelay(q){q.box(.6,.7,.4,'#5a6066',0,.35,0).box(.62,.06,.42,'#d8b24a',0,.72,0).stick(.15,.7,0,.2,1.8,0,.015,'#2a2a2a')}
+
+/* ---- zones: layouts (built once, static, into the scene) ---- */
+function syZoneDefs(){const L=SY.L,Z=[];
+ const b=L.roofB;
+ if(b){const y=b.top,x0=b.x0+1.6,x1=b.x1-1.6,z0=b.z0+1.6,z1=b.z1-1.6;
+   Z.push({id:'roof',n:'Lamplight Roof',sub:'Ironvale · the Lamplighters',npc:'tamsin',x:L.roof.x,z:L.roof.z,y,r:Math.max(20,L.roof.r+6),roof:1,minY:y-1.5,
+     lamps:[{x:x0,z:z0,y},{x:x1,z:z0,y},{x:x0,z:z1,y},{x:x1,z:z1,y}],bed:{x:x0+2.2,z:z1-2.4,y,ry:0},stash:{x:x0+4.4,z:z1-1.2,y,ry:0},
+     gen:{x:x1-2.4,z:z1-2.6,y,ry:0},radio:{x:x1-2.6,z:z0+2.4,y,ry:Math.PI},npcs:{tamsin:{x:x1-3.6,z:z1-4.2,y,ry:Math.PI},wren:{x:x1-2.6,z:z0+3.4,y,ry:0}},canopy:{x:x0+3,z:z1-2.4,w:4,d:3.6}})}
+ else{const p=L.roof;Z.push({id:'roof',n:'Lamplight Roof',sub:'Ironvale · the Lamplighters',npc:'tamsin',x:p.x,z:p.z,y:p.y,r:20,lamps:[],bed:{x:p.x+2,z:p.z,y:p.y,ry:0},stash:{x:p.x+3,z:p.z+2,y:p.y,ry:0},gen:{x:p.x-3,z:p.z,y:p.y,ry:0},npcs:{tamsin:{x:p.x,z:p.z+3,y:p.y,ry:0},wren:{x:p.x-2,z:p.z+3,y:p.y,ry:0}}})}
+ const ground=(id,n,sub,npc,cx,cz,r,extra)=>{const c=sySpot(cx,cz,3.2,10);const s=(dx,dz,rr)=>{const q=sySpot(c.x+dx,c.z+dz,rr||.7,5);q.ry=0;return q};
+   const lr=r*.55;const z={id,n,sub,npc,x:cx,z:cz,y:c.y,r,lamps:[s(-lr,-lr,.5),s(lr,-lr,.5),s(-lr,lr,.5),s(lr,lr,.5)],bed:s(-2,1.5,1.1),stash:s(1.2,2.6,.8),canopy:{x:c.x-2,z:c.z+1.5,w:4,d:3.6},c,npcs:{}};
+   z.npcs[npc]=s(2.4,-1.6,.6);z.npcs[npc].ry=Math.PI;if(extra)extra(z,s);return z};
+ Z.push(ground('dock','Dock Nine','Saltreach Yards · the Dockers','bram',L.dock.x,L.dock.z,26,(z,s)=>{z.npcs.juno=s(4.2,-.2,.6);z.npcs.juno.ry=Math.PI;z.gens=[L.dg1,L.dg2]}));
+ Z.push(ground('farm','Cobb Farm','Farmstead · the Cobbs','ada',L.farm.x,L.farm.z,30));
+ Z.push(ground('pike','Pike Hollow Chapel','Pike Hollow · Dr. Corin Vale','vale',L.pike.x,L.pike.z,22));
+ for(const z of Z)z.y=isFinite(z.y)?z.y:groundH(z.x,z.z);return Z}
+function syBuildZones(){SY_ZONES.length=0;for(const z of syZoneDefs())SY_ZONES.push(z);
+ for(const Z of SY_ZONES){const p=syP();const P0=(o,fn)=>syAt(p,o.x,o.y!==undefined?o.y:groundH(o.x,o.z),o.z,o.ry||0,fn);
+   if(Z.bed)P0(Z.bed,syCot);if(Z.stash)P0(Z.stash,syStash);if(Z.gen)P0(Z.gen,syGen);if(Z.radio)P0(Z.radio,syRadio);
+   if(Z.canopy){const cy=Z.roof?Z.y:groundH(Z.canopy.x,Z.canopy.z);syAt(p,Z.canopy.x,cy,Z.canopy.z,0,q=>syCanopy(q,Z.canopy.w,Z.canopy.d,2.6,Z.id==='roof'?'#4a6a7a':Z.id==='dock'?'#6a5a3a':Z.id==='farm'?'#7a6a4a':'#5a6a5a'))}
+   if(Z.c){syAt(p,Z.c.x,Z.c.y,Z.c.z,0,q=>{syCrates(q,3.4,2.6);syBags(q,-4.4,-3.2,4,.3);syBags(q,4.2,-3.6,3,-.4)})}
+   for(const g of Z.gens||[])syAt(p,g.x,groundH(g.x,g.z),g.z,0,syGen);
+   for(const l of Z.lamps){l.y=Z.roof?Z.y:groundH(l.x,l.z);syAt(p,l.x,l.y,l.z,Math.atan2(Z.x-l.x,Z.z-l.z)+Math.PI,syLampPost)}
+   const m=new THREE.Mesh(p.geo(),MAT.vc);m.castShadow=true;m.receiveShadow=true;scene.add(m);Z.mesh=m;
+   // lamp heads (material swaps on/off) + glow sprites
+   Z.heads=[];Z.glows=[];const hg=syG('head',()=>new THREE.BoxGeometry(.56,.3,.3));
+   for(const l of Z.lamps){const h=new THREE.Mesh(hg,SYM.lampOff);h.position.set(l.x,l.y+2.62,l.z);h.rotation.y=Math.atan2(Z.x-l.x,Z.z-l.z);scene.add(h);Z.heads.push(h);
+     const s=new THREE.Sprite(SYM.glowUV);s.scale.set(3.2,3.2,1);s.position.set(l.x,l.y+2.6,l.z);s.visible=false;scene.add(s);Z.glows.push(s)}
+   Z.sign=null;try{const tx=canvasTex(256,(g,s)=>{g.fillStyle='#1c1a16';g.fillRect(0,s*.3,s,s*.4);g.fillStyle='#c9a4ff';g.fillRect(0,s*.3,s,6);g.fillRect(0,s*.7-6,s,6);g.font='bold 30px Roboto Condensed,Arial';g.textAlign='center';g.fillStyle='#f0e8d8';g.fillText(Z.n.toUpperCase(),s/2,s*.5);g.font='16px Roboto Condensed,Arial';g.fillStyle='#b8b0a0';g.fillText('SAFE ZONE · UV LIGHT · REST',s/2,s*.62)});
+     const sm=new THREE.Mesh(syG('sign',()=>new THREE.PlaneGeometry(2.4,2.4)),new THREE.MeshBasicMaterial({map:tx,transparent:true,side:THREE.DoubleSide}));const sp=Z.stash||Z;sm.position.set(sp.x,(sp.y!==undefined?sp.y:Z.y)+2.1,sp.z+.05);sm.visible=false;scene.add(sm);Z.sign=sm}catch(e){}}
+ // planks between the run roofs (static collision added on newGame)
+ SY.planks=[];const RB=SY.L.runB,RP=SY.L.run;
+ if(RB&&RP){const p=syP();for(let i=0;i+1<RB.length;i++){const a=RB[i],b=RB[i+1];if(a===b)continue;const ya=a.ptop||a.top+.45,yb=b.ptop||b.top+.45,y=Math.max(ya,yb);
+   let gx=null,gz=null;if(b.x0>=a.x1-.05)gx=[a.x1,b.x0];else if(a.x0>=b.x1-.05)gx=[b.x1,a.x0];else if(b.z0>=a.z1-.05)gz=[a.z1,b.z0];else if(a.z0>=b.z1-.05)gz=[b.z1,a.z0];
+   const mx=(RP[i].x+RP[i+1].x)/2,mz=(RP[i].z+RP[i+1].z)/2;let bx=null;
+   if(gx&&gx[1]-gx[0]>.2)bx={minx:gx[0]-.7,maxx:gx[1]+.7,minz:mz-.8,maxz:mz+.8};else if(gz&&gz[1]-gz[0]>.2)bx={minx:mx-.8,maxx:mx+.8,minz:gz[0]-.7,maxz:gz[1]+.7};
+   if(bx){bx.miny=y-.16;bx.maxy=y;SY.planks.push(bx);p.box(bx.maxx-bx.minx,.16,bx.maxz-bx.minz,'#7a5a38',(bx.minx+bx.maxx)/2,y-.08,(bx.minz+bx.maxz)/2,0,0,0,.18);
+     const lo=a.top<b.top-1?a:b.top<a.top-1?b:null;
+     if(lo){const ht=y-lo.top-1.25;if(ht>.5){const cx=gx?(lo.x0>=gx[1]-.05?gx[1]+1.6:gx[0]-1.6):mx,cz=gz?(lo.z0>=gz[1]-.05?gz[1]+1.6:gz[0]-1.6):mz;
+       // when the lower roof comes first, a crate step; climbing down needs nothing
+       const cb={minx:cx-.8,maxx:cx+.8,minz:cz-.8,maxz:cz+.8,miny:lo.top,maxy:lo.top+ht};SY.planks.push(cb);p.box(1.6,ht,1.6,'#6e5030',cx,lo.top+ht/2,cz,0,0,0,.15)}}}}
+  if(SY.planks.length){const m=new THREE.Mesh(p.geo(),MAT.vc);m.castShadow=true;m.receiveShadow=true;scene.add(m);SY.plankG=m}}
+ // run rings + waypoint beam
+ SY.rings=[];if(RP){const tg=syG('ring',()=>new THREE.TorusGeometry(1.5,.1,6,24));for(let i=0;i<RP.length;i++){const r=new THREE.Mesh(tg,SYM.ringB);r.position.set(RP[i].x,RP[i].y+1.5,RP[i].z);r.visible=false;scene.add(r);SY.rings.push(r)}}
+ const bm=new THREE.Mesh(syG('beam',()=>new THREE.CylinderGeometry(.45,.45,1,8,1,true)),SYM.beam);bm.scale.set(1,90,1);bm.visible=false;bm.frustumCulled=false;scene.add(bm);SY.beam=bm;
+ SY.built=true}
+function syZoneVis(){const st=SY.st;for(const Z of SY_ZONES){const sec=!!st.zn[Z.id];for(let i=0;i<Z.heads.length;i++){const on=sec||!!st.lit[Z.id+':l'+i]||(Z.id==='roof'&&!!st.lit['roof:gen']&&st.mi>3);Z.heads[i].material=on?SYM.lampOn:SYM.lampOff;Z.glows[i].visible=on}
+  if(Z.sign)Z.sign.visible=sec}}
+function syLampOn(Z,i){const st=SY.st;return !!st.zn[Z.id]||!!st.lit[Z.id+':l'+i]}
+function syZone(id){return SY_ZONES.find(z=>z.id===id)||null}
+function syZoneAt(x,z){const st=SY.st;if(!st||!SY_ZONES.length)return null;for(const Z of SY_ZONES){if(!st.zn[Z.id])continue;const dx=x-Z.x,dz=z-Z.z;if(dx*dx+dz*dz<Z.r*Z.r)return Z}return null}
+
+/* ---- NPC rigs and mission props (per game: the world group is cleared on newGame) ---- */
+function syNpcHome(id){const st=SY.st;
+ if(id==='juno'){if(st.mi<5)return null;if(st.mi===5){const si=st.si;if(si<=4)return SY.L.cell;if(si===5)return 'esc'}const z=syZone('dock');return z&&z.npcs.juno}
+ if(id==='vale'&&st.mi<8)return null;
+ for(const Z of SY_ZONES)if(Z.npcs[id])return Z.npcs[id];return null}
+function syMakeNpcs(){SY.npc={};for(const id of['wren','tamsin','bram','juno','ada','vale']){const C=SY_CH[id];let r=null;
+  try{r=makeRig(C.look)}catch(e){r=null}if(!r||!r.g)continue;
+  try{shadowAll(r.g)}catch(e){}r.g.visible=false;world.add(r.g);SY.npc[id]={id,rig:r,g:r.g,x:0,y:0,z:0,yaw:0,s:{speed:0,idle:true,lookYaw:0,lookPitch:0,stagger:0,staggerDir:1,attack:0,attackStyle:'use',aim:0,carry:0,crouch:0},home:null,vis:false,talkT:0}}}
+function syNpcPlace(){for(const id in SY.npc){const n=SY.npc[id];const h=syNpcHome(id);n.home=h;
+  if(h==='esc'){const e=SY.rt.esc||SY.rc.esc;if(e){n.vis=true;n.x=e.x;n.y=e.y;n.z=e.z;n.yaw=e.yaw}else{n.vis=true;n.x=SY.L.cell.x;n.z=SY.L.cell.z;n.y=groundH(n.x,n.z)}}
+  else if(h){n.vis=true;n.x=h.x;n.z=h.z;n.y=h.y!==undefined?h.y:groundH(h.x,h.z);n.yaw=h.ry||0}else n.vis=false;
+  n.g.visible=n.vis;n.g.position.set(n.x,n.y,n.z);n.g.rotation.y=n.yaw+Math.PI}}
+const SY_PROPDEF={pack:{f:syBody,l:'Search Dell\'s body',d:3},relay:{f:syRelay,l:'Fit the relay coil',d:4},cage:{f:syCage,l:'Break open the cage',d:2.5,bx:1.3,h:2.3},
+ lh1:{f:syCase,l:'Search the Meridian house',d:3},lh2:{f:syCase,l:'Search the Meridian house',d:3},lh3:{f:syCase,l:'Search the Meridian house',d:3},
+ booster:{f:syBoost,l:'Mount the signal booster',d:3},sample:{f:sySample,l:'Take a marrow sample',d:3},lab:{f:syTerm,l:'Use Dell\'s keycard on the terminal',d:5,h:1.4}};
+function syPropPos(id){const L=SY.L;switch(id){case'pack':return L.courier;case'relay':return L.relay;case'cage':return L.cell;case'lh1':return L.lh[0];case'lh2':return L.lh[1];case'lh3':return L.lh[2];
+ case'booster':return L.booster;case'lab':return L.lab;case'sample':{const a=SY.st.fl.bossAt;return Array.isArray(a)?{x:+a[0],z:+a[1],y:groundH(+a[0],+a[1])}:L.boss}}
+ const m=/^(roof|dock|farm|pike):(gen|g1|g2|l\d)$/.exec(id);if(m){const Z=syZone(m[1]);if(!Z)return null;if(m[2]==='gen')return Z.gen;if(m[2]==='g1'||m[2]==='g2')return Z.gens&&Z.gens[m[2]==='g1'?0:1];const l=Z.lamps[+m[2].slice(1)];return l&&{x:l.x,y:l.y,z:l.z,lamp:1}}return null}
+function syPropLbl(id){const d=SY_PROPDEF[id];if(d)return d.l;if(/:gen$|:g\d$/.test(id))return'Start the generator';if(/:l\d$/.test(id))return'Switch on the UV lamp';return'Use'}
+function syMakeProps(){SY.props={};for(const id in SY_PROPDEF){const D=SY_PROPDEF[id];const pos=syPropPos(id);if(!pos)continue;let m=null;
+  try{const p=syP();syAt(p,0,0,0,0,D.f);m=new THREE.Mesh(syG('pg_'+id.replace(/\d$/,''),()=>p.geo()),MAT.vc);m.castShadow=true;m.visible=false;world.add(m)}catch(e){m=null}
+  const gl=new THREE.Sprite(SYM.glowObj);gl.scale.set(1.4,1.4,1);gl.visible=false;world.add(gl);SY.props[id]={id,m,gl,pos}}
+ SY.pool=[];for(let i=0;i<3;i++){const g=new THREE.Sprite(SYM.glowObj);g.scale.set(1.4,1.4,1);g.visible=false;world.add(g);SY.pool.push(g)}}
+function syActiveProps(){const s=syStep();if(!s||s.t!=='use')return null;return s.props}
+function sySyncProps(){const st=SY.st;const act=syActiveProps()||[];const used=(st.sd&&st.sd.u)||{};
+ for(const id in SY.props){const P0=SY.props[id];const pos=syPropPos(id);P0.pos=pos;if(!pos||!P0.m){if(P0.gl)P0.gl.visible=false;continue}
+  let show=act.includes(id)&&!used[id];if(id==='cage'&&st.mi===5&&st.si<=4)show=true;if(id==='booster'&&(st.mi>6||(st.mi===6&&st.si>3)))show=true;if(id==='relay'&&(st.mi>1||(st.mi===1&&st.si>2)))show=true;
+  if(id==='lab'&&st.mi>=10)show=true;P0.m.visible=show;P0.m.position.set(pos.x,pos.y!==undefined?pos.y:groundH(pos.x,pos.z),pos.z);
+  P0.gl.visible=act.includes(id)&&!used[id];P0.gl.position.set(pos.x,(pos.y!==undefined?pos.y:groundH(pos.x,pos.z))+1.2,pos.z)}
+ let k=0;const pool=SY.pool||[];for(const id of act){if(SY.props[id]||used[id]||k>=pool.length)continue;const pos=syPropPos(id);if(!pos)continue;const g=pool[k++];g.visible=true;g.position.set(pos.x,(pos.y!==undefined?pos.y:groundH(pos.x,pos.z))+(pos.lamp?3.2:1.5),pos.z)}
+ for(;k<pool.length;k++)pool[k].visible=false}
+
+/* ---- campaign engine (host / solo) ---- */
+function syMis(){return SY_MS[SY.st.mi]||null}
+function syStep(){const st=SY.st;if(!st.on||st.fin)return null;const m=syMis();return m?m.steps[st.si]||null:null}
+function syLoc(id){if(id&&typeof id==='object')return id;const L=SY.L||{};const v=L[id];if(v)return v;const z=syZone(id);return z?{x:z.x,z:z.z,y:z.y}:{x:P?P.x:0,z:P?P.z:0}}
+function syPlayers(){const L=[];if(P&&P.alive)L.push(P);if(NET.role==='host')for(const r of remoteList())if(r&&!r.dead&&isFinite(r.x))L.push(r);return L}
+function syNearestP(x,z){let b=null,bd=1e9;for(const p of syPlayers()){const d=dist2(p.x,p.z,x,z);if(d<bd){bd=d;b=p}}return b}
+function syDirty(){SY.rt.dirty=true}
+function sySan(s){const d=syNewSt();if(!s||typeof s!=='object')return d;for(const k in d){if(s[k]===undefined)continue;if(typeof d[k]==='object'&&!Array.isArray(d[k])){if(s[k]&&typeof s[k]==='object'&&!Array.isArray(s[k]))d[k]=s[k]}else if(Array.isArray(d[k])){if(Array.isArray(s[k]))d[k]=s[k]}else if(typeof s[k]===typeof d[k])d[k]=s[k]}
+ d.mi=clamp(d.mi|0,0,SY_MS.length);if(!d.sd||typeof d.sd!=='object')d.sd={};if(!d.sd.u||typeof d.sd.u!=='object')d.sd.u={};return d}
+function syStart(){const st=SY.st;if(st.on||st.fin||!syHost())return;st.on=1;st.mi=0;st.si=0;st.sd={b:0,u:{}};SY.rt.beginT=17;syFx({t:'intro'});syDirty();syOnState()}
+function syCount(s){if(!s)return 0;if(s.t==='use')return s.props.length;if(s.t==='kill'){const D=SY_SQUADS[s.sq];return D?D.n:0}return 0}
+function syStepBegin(){const st=SY.st,s=syStep();if(!s)return;const sd=st.sd;sd.b=1;sd.u=sd.u||{};SY.rt.away=0;
+ switch(s.t){
+  case'radio':syDlgStart(s.dlg);break;
+  case'kill':{const D=SY_SQUADS[s.sq];sd.n0=sd.n|0;const left=Math.max(0,(D?D.n:0)-(sd.n|0));if(left>0)sySpawnSquad(s.sq,left);else{syAdvance();return}break}
+  case'defend':sd.t=0;sd.w=0;SY.rt.wave=[];break;
+  case'escort':SY.rt.esc=null;break;
+  case'boss':sySpawnBoss(sd.hp||1);break;
+  case'give':syReward(s.key,s.rw);syAdvance();return;
+  case'secure':st.zn[s.zone]=1;for(let i=0;i<4;i++)st.lit[s.zone+':l'+i]=1;syFx({t:'secure',z:s.zone});syAdvance();return}
+ syDirty();syOnState()}
+function syStepEnd(s){if(!s)return;const st=SY.st;
+ for(const e of s.ev||[])if(!st.ev.includes(e))st.ev.push(e);if(s.log&&!st.log.includes(s.log))st.log.push(s.log);
+ if(s.t==='escort')SY.rt.esc=null;if(s.t==='boss')SY.rt.boss=null;if(s.t==='kill')SY.rt.sq=[];if(s.t==='defend')SY.rt.wave=[]}
+function syAdvance(){const st=SY.st,s=syStep();syStepEnd(s);st.si++;st.sd={b:0,u:{}};const m=syMis();
+ if(m&&st.si>=m.steps.length){syMissionDone();return}SY.rt.beginT=.7;syDirty();syOnState()}
+function syMissionDone(){const st=SY.st,m=syMis();if(!m)return;syReward(m.id,m.rw);syFx({t:'done',m:st.mi});
+ if(m.id==='m12'){const e=st.fl.end===1?'b':'a';st.end=e;const lk='end_'+e;if(!st.log.includes(lk))st.log.push(lk);
+   syReward(lk,e==='a'?{xp:[['survivor',600]],it:{medical_syringe:3,uv_flare:3}}:{xp:[['power',600]],it:{scrap:150,uv_flare:2}});syFx({t:'epi',e});st.fin=1;st.mi=SY_MS.length;st.si=0;st.sd={b:0,u:{}};syDirty();syOnState();return}
+ st.mi++;st.si=0;st.sd={b:0,u:{}};const nm=syMis();SY.rt.beginT=7;if(nm&&nm.act!==m.act){syFx({t:'card',act:nm.act});SY.rt.beginT=12}syDirty();syOnState()}
+function syReward(key,rw){if(!rw)return;syApplyRw(key,rw);if(NET.role==='host')netBroadcast({k:'sy_rw',key,rw})}
+function syXP(tree,amt,why){try{if(typeof skAddXP==='function'){skAddXP(tree,amt);return}if(typeof gainXP==='function')gainXP(tree,amt,why||'Story')}catch(e){}}
+function syBp(pref){if(!S||!Array.isArray(S.bps)||typeof RECIPES==='undefined')return null;for(const id of pref||[]){const r=RECIPES.find(q=>q.id===id);if(r&&r.bp&&ITEMS[id]&&!S.bps.includes(id)){S.bps.push(id);feedMsg('Blueprint learned: '+ITEMS[id].n);return id}}return null}
+function syApplyRw(key,rw){if(!S||!P||!rw||!SY.me||SY.me.cl[key])return;SY.me.cl[key]=1;
+ try{for(const id in rw.ifn||{})if(ITEMS[id]&&!(P.inv[id]>0))gain(id,rw.ifn[id]);for(const id in rw.it||{})if(ITEMS[id]&&rw.it[id]>0)gain(id,rw.it[id]);
+  for(const x of rw.xp||[])syXP(x[0],x[1],'Story');if(rw.bp&&!syBp(rw.bp)&&ITEMS.scrap)gain('scrap',40);updateHotbar()}catch(e){console.error('story: reward',e)}}
+function syRwText(rw){if(!rw)return[];const o=[];for(const x of rw.xp||[])o.push('+'+x[1]+' '+x[0].charAt(0).toUpperCase()+x[0].slice(1)+' XP');for(const id in rw.it||{})if(ITEMS[id])o.push(rw.it[id]+'× '+ITEMS[id].n);
+ if(rw.bp){const id=rw.bp.find(i=>ITEMS[i]);if(id)o.push('Blueprint: '+ITEMS[id].n)}return o}
+
+/* ---- squads, waves, escort, boss ---- */
+function sySpawnSquad(id,cnt){const D=SY_SQUADS[id];if(!D)return;const c=syLoc(D.at);SY.rt.sq=[];S.npcOn=true;const sd=SY.st.sd;
+ for(let i=0;i<cnt;i++){const a=i*2.4+.5,d=4+i*1.7;const p=sySpot(c.x+Math.sin(a)*d,c.z+Math.cos(a)*d,.6,9);const lead=!!D.leader&&i===0&&!sd.lk;let n=null;
+  try{n=spawnNpc(p.x,p.z,'hunter',lead?'revolver':D.kits[i%D.kits.length])}catch(e){n=null}if(!n)continue;
+  n.name=lead?'Marshal Silas Rook':'Cordon Warden';n.team='cordon';n.sySq=id;n.post={x:c.x,z:c.z};n.state='wander';n.target={x:c.x+R(-6,6),z:c.z+R(-6,6)};if(lead){n.hp=260;n.syLead=1}SY.rt.sq.push(n)}}
+function syKillTick(s,dt){const rt=SY.rt,sd=SY.st.sd;rt.chk-=dt;if(rt.chk>0)return;rt.chk=.5;const D=SY_SQUADS[s.sq];let alive=0;
+ for(const n of rt.sq){if(n.dead||!npcs.includes(n))continue;alive++;if(n.state==='wander'&&n.post&&(!n.target||dist2(n.target.x,n.target.z,n.post.x,n.post.z)>16))n.target={x:n.post.x+R(-8,8),z:n.post.z+R(-8,8)}}
+ const N=D?D.n:0;const k=clamp((sd.n0|0)+(rt.sq.length-alive),0,N);if(k!==sd.n){sd.n=k;syDirty();syOnState()}
+ if(alive===0)syAdvance()}
+function syWave(list,c,r){const out=[];for(const [kind,n] of list){if(kind==='stalker'&&!isNight())continue;for(let i=0;i<n;i++){let x=0,z=0,ok=false;
+  for(let k=0;k<14&&!ok;k++){const a=R(0,6.283),d=R(r+8,r+20);x=c.x+Math.sin(a)*d;z=c.z+Math.cos(a)*d;ok=groundH(x,z)>.6&&!syZoneAt(x,z)&&(typeof zmSpawnOK!=='function'||k>9||zmSpawnOK(x,z))}if(!ok)continue;
+  const tgt=syNearestP(x,z);let zb=null;try{zb=spawnZombie(kind,x,z,{state:tgt?'hunt':'idle',hunt:tgt||null,sy:1})}catch(e){zb=null}if(zb){zb.syW=1;SY.rt.wave.push(zb);out.push(zb)}}}return out}
+function syDefendTick(s,dt){const sd=SY.st.sd,c=syLoc(s.at),r=s.r||25;let near=false;for(const p of syPlayers())if(dist2(p.x,p.z,c.x,c.z)<r*1.8){near=true;break}
+ if(!near){SY.rt.away+=dt;if(SY.rt.away>25&&sd.t>0){sd.t=0;sd.w=0;SY.rt.away=0;syFx({t:'toast',s:'You abandoned the defence. It restarts when you return.'});syDirty()}return}SY.rt.away=0;
+ const t0=Math.floor(sd.t||0);sd.t=(sd.t||0)+dt;if(Math.floor(sd.t)!==t0&&t0%2===0)syDirty();
+ while((sd.w|0)<s.waves.length&&sd.t>=s.waves[sd.w|0][0]){syWave(s.waves[sd.w|0][1],c,r);sd.w=(sd.w|0)+1;if(sd.w>1)syFx({t:'toast',s:'More of them are coming!'})}
+ let alive=0;for(const z of SY.rt.wave)if(!z.dead&&!z.rm)alive++;if(sd.t>=s.dur&&(alive<=1||sd.t>=s.dur+30))syAdvance()}
+function syEscortTick(s,dt){let e=SY.rt.esc;const sd=SY.st.sd;if(!e){const c=SY.L.cell;e=SY.rt.esc={t:'syesc',x:c.x,z:c.z,y:groundH(c.x,c.z),yaw:0,speed:0,avoidT:0,avoidDir:1,stuckT:0,farT:0}}
+ const p=syNearestP(e.x,e.z),dest=syLoc(s.to);
+ if(p){const d=dist2(p.x,p.z,e.x,e.z);if(d>3.2)moveCreature(e,p.x,p.z,d>9?5.4:3.8,dt,.35);else e.speed=0;
+  if(d>45){e.farT+=dt;if(e.farT>8){const a=Math.atan2(e.x-p.x,e.z-p.z);e.x=p.x+Math.sin(a)*3;e.z=p.z+Math.cos(a)*3;e.y=supportH(e.x,e.z,groundH(e.x,e.z)+1.5,.35);e.farT=0}}else e.farT=0}else e.speed=0;
+ sd.ht=(sd.ht||0)+dt;if(sd.ht>24){sd.ht=0;syWave([['runner',2]],{x:e.x,z:e.z},10)}
+ if(dist2(e.x,e.z,dest.x,dest.z)<9)syAdvance()}
+function syBossMax(){return 1800+700*Object.keys(remotes||{}).length}
+function sySpawnBoss(ratio){const c=SY.L.boss;let zb=null;try{zb=spawnZombie('brute',c.x,c.z,{state:'idle',sy:1})}catch(e){zb=null}if(!zb)return;
+ zb.maxHp=syBossMax();zb.hp=Math.max(1,zb.maxHp*clamp(ratio||1,.02,1));zb.name='the Bellwether';zb.syBoss=1;zb.xp=600;try{zb.obj.scale.setScalar(1.45)}catch(e){}SY.rt.boss=zb;
+ syWave([['shambler',4]],c,6)}
+function syBossTick(s,dt){const sd=SY.st.sd;let zb=SY.rt.boss;const c=SY.L.boss;
+ if(!zb||(zb.rm&&!zb.dead)){SY.rt.boss=null;const p=syNearestP(c.x,c.z);if(p&&dist2(p.x,p.z,c.x,c.z)<110)sySpawnBoss(sd.hp||1);return}
+ if(zb.dead){syBossDead(zb);return}
+ const ratio=clamp(zb.hp/zb.maxHp,0,1);if(Math.abs(ratio-(sd.hp||1))>.04){sd.hp=+ratio.toFixed(3);syDirty()}
+ const ph=ratio<.25?3:ratio<.5?2:ratio<.75?1:0;if(ph>(sd.ph|0)){sd.ph=ph;syFx({t:'bellow',x:+zb.x.toFixed(1),z:+zb.z.toFixed(1)});syWave([['runner',2+ph],['shambler',2]],{x:zb.x,z:zb.z},6)}
+ const p=syNearestP(zb.x,zb.z);if(p&&dist2(p.x,p.z,zb.x,zb.z)<75&&!zb.foe&&zb.state!=='hunt'){zb.state='hunt';zb.hunt=p}}
+function syBossDead(zb){const st=SY.st;if(st.sd.dead)return;st.sd.dead=1;st.fl.bossAt=[+zb.x.toFixed(1),+zb.z.toFixed(1)];SY.rt.boss=null;syFx({t:'toast',s:'The Bellwether is dead.'});syAdvance()}
+function syAmbush(kind,pid){const pos=syPropPos(pid)||syLoc('linden');if(kind==='stalk'){if(isNight())syWave([['stalker',2],['shambler',3]],pos,14);else syWave([['runner',3],['shambler',3]],pos,14)}}
+function syRest(){if(!syHost()||!S)return;const night=isNight(),p=dayP(),target=night?.05:.665;const d=((target-p+1)%1)*S.dayLen;if(d<5)return;S.time+=d;syFx({t:'toast',s:night?'You rest until morning.':'You rest until dusk.'})}
+
+/* ---- side jobs ---- */
+function sySqOf(id){return SY_SQ.find(q=>q.id===id)||null}
+function sySqAvail(q){const st=SY.st;return !!st.zn[q.z]&&!st.sq[q.id]&&!!(SY.npc[q.npc]&&SY.npc[q.npc].vis)}
+function sySqAct(id,op){const q=sySqOf(id),st=SY.st;if(!q)return;const s=st.sq[id];
+ if(op==='accept'&&!s){st.sq[id]={s:1,n:0,b:{}};syFx({t:'toast',s:'Side job accepted: '+q.t});syDirty();syOnState()}
+ else if(op==='turnin'&&s&&s.s===1&&q.need)sySqDone(q)}
+function sySqDone(q){const s=SY.st.sq[q.id];if(!s||s.s===3)return;s.s=3;syReward(q.id,q.rw);syFx({t:'toast',s:'Side job complete: '+q.t});syDirty();syOnState()}
+function sySqKill(t,src){const st=SY.st;const byP=src==='player'||src===P||(src&&typeof src==='object'&&src.t==='rplayer');
+ for(const q of SY_SQ){const s=st.sq[q.id];if(!s||s.s!==1||!q.kill)continue;let ok=false;
+  if(q.kill==='npc')ok=t.t==='npc'&&byP;else if(q.kill==='stalker')ok=t.t==='z'&&t.kind==='stalker';else if(q.kill==='zfarm'){const Z=syZone('farm');ok=t.t==='z'&&!!Z&&dist2(t.x,t.z,Z.x,Z.z)<150}
+  if(ok){s.n=(s.n|0)+1;syDirty();if(s.n>=q.N)sySqDone(q)}}}
+function sySqTick(){const st=SY.st,q=sySqOf('sq_air'),s=st.sq.sq_air;if(!q||!s||s.s!==1||!SY.L.ant)return;
+ SY.L.ant.forEach((a,i)=>{if(s.b[i])return;for(const p of syPlayers())if(dist2(p.x,p.z,a.x,a.z)<6&&(p.y||0)>=a.y-1.5){s.b[i]=1;s.n=Object.keys(s.b).length;syFx({t:'toast',s:'Antenna '+s.n+'/3 tapped'});syDirty();if(s.n>=q.N)sySqDone(q);break}})}
+
+/* ---- safe zones: push hostiles out, keep zombies off protected players ---- */
+function syAggro(o){try{return typeof dfAggro==='function'&&dfAggro(o)}catch(e){return false}}
+function syOut(Z,o,ex){let dx=o.x-Z.x,dz=o.z-Z.z,d=Math.hypot(dx,dz);if(d<.5){dx=1;dz=0;d=1}return{x:Z.x+dx/d*(Z.r+ex),z:Z.z+dz/d*(Z.r+ex)}}
+function syPush(c,Z,dx,dz,d,dt){if(d<.5){dx=1;dz=0;d=1}const r=Z.r+.25,k=d<r-8?Math.min(1,dt*2.2):1;c.x=lerp(c.x,Z.x+dx/d*r,k);c.z=lerp(c.z,Z.z+dz/d*r,k);const g=groundH(c.x,c.z);if(!(c.y>g-.5&&c.y<g+.6))c.y=supportH(c.x,c.z,g+1,.4)}
+function syZoneSim(dt){const st=SY.st;for(const Z of SY_ZONES){if(!st.zn[Z.id])continue;const r=Z.r;
+ for(const zb of zombies){if(!zb||zb.dead||zb.mirror||zb.rm)continue;const dx=zb.x-Z.x,dz=zb.z-Z.z;if(dx>r+4||dx<-r-4||dz>r+4||dz<-r-4)continue;const d=Math.hypot(dx,dz);if(d<r)syPush(zb,Z,dx,dz,d,dt);
+  const f=zb.foe;if(f&&(f===P||f.t==='rplayer')&&syZoneAt(f.x,f.z)&&!syAggro(f)){zb.foe=null;const o=syOut(Z,zb,14);zb.state='investigate';zb.gx=o.x;zb.gz=o.z;zb.wT=6}
+  if(zb.state==='hunt'&&zb.hunt&&syZoneAt(zb.hunt.x,zb.hunt.z)&&!syAggro(zb.hunt)){const o=syOut(Z,zb,18);zb.state='investigate';zb.gx=o.x;zb.gz=o.z;zb.wT=8}
+  if(zb.state==='investigate'&&typeof zb.gx==='number'&&syZoneAt(zb.gx,zb.gz)===Z){const o=syOut(Z,{x:zb.gx,z:zb.gz},10);zb.gx=o.x;zb.gz=o.z}}
+ for(const n of npcs){if(n.dead||n.friendly)continue;const dx=n.x-Z.x,dz=n.z-Z.z;if(dx>r+2||dx<-r-2||dz>r+2||dz<-r-2)continue;const d=Math.hypot(dx,dz);if(d<r){syPush(n,Z,dx,dz,d,dt);if((n._syLv||0)<S.time){n._syLv=S.time+3;const o=syOut(Z,n,30);n.foe=null;n.state='wander';n.target=o}}}
+ for(const a of animals){if(a.dead||(a.t!=='wolf'&&a.t!=='boar'))continue;const dx=a.x-Z.x,dz=a.z-Z.z;if(dx>r||dx<-r||dz>r||dz<-r)continue;const d=Math.hypot(dx,dz);if(d<r){syPush(a,Z,dx,dz,d,dt);a.target=syOut(Z,a,12);a.tt=5;if(a.state==='attack')a.state='wander'}}}}
+
+/* ---- host tick ---- */
+function syHostTick(dt){if(!S||!P||!SY.built)return;const st=SY.st,rt=SY.rt;
+ if(!st.on&&!st.fin){rt.chk-=dt;if(rt.chk<=0){rt.chk=1;if((S.obj|0)>=5||(SY.me.playT||0)>480)syStart()}}
+ if(st.on&&!st.fin){if(rt.beginT>0){rt.beginT-=dt;if(rt.beginT<=0&&!st.sd.b)syStepBegin()}else if(!st.sd.b)rt.beginT=.5;
+  const s=syStep();if(s&&st.sd.b){switch(s.t){
+   case'goto':{const c=syLoc(s.at),r=s.r||c.r||15;for(const p of syPlayers()){if(dist2(p.x,p.z,c.x,c.z)<r&&(c.minY===undefined||(p.y||0)>=c.minY)){syAdvance();break}}break}
+   case'kill':syKillTick(s,dt);break;case'defend':syDefendTick(s,dt);break;case'escort':syEscortTick(s,dt);break;case'boss':syBossTick(s,dt);break;
+   case'night':if(isNight())syAdvance();break}}}
+ rt.ant-=dt;if(rt.ant<=0){rt.ant=.5;sySqTick()}
+ syZoneSim(dt);
+ if(NET.role==='host'){rt.sendT-=dt;rt.beat+=dt;if((rt.dirty&&rt.sendT<=0)||rt.beat>5){rt.dirty=false;rt.sendT=.25;rt.beat=0;netBroadcast({k:'sy_s',s:st})}
+  rt.rtT=(rt.rtT||0)-dt;if(rt.rtT<=0&&(rt.esc||rt.boss)){rt.rtT=.16;const e=rt.esc,b=rt.boss;netBroadcast({k:'sy_rt',e:e?[+e.x.toFixed(2),+e.y.toFixed(2),+e.z.toFixed(2),+e.yaw.toFixed(2),+(e.speed||0).toFixed(1)]:null,b:b&&!b.dead?[b.n,+clamp(b.hp/b.maxHp,0,1).toFixed(3),+b.x.toFixed(1),+b.z.toFixed(1)]:null})}}
+ else rt.dirty=false}
+
+/* ---- actions (local -> host) ---- */
+function syAct(a,d){d=d||{};if(syHost())syHandle(a,d,NET.myId||'me');else hostSend(Object.assign({k:'sy_a',a},d))}
+function syHandle(a,d,from){const st=SY.st,s=syStep();
+ switch(a){
+  case'start':if(!st.on&&!st.fin)syStart();break;
+  case'use':if(s&&s.t==='use'&&st.sd.b&&s.props.includes(d.id)&&!st.sd.u[d.id]){st.sd.u[d.id]=1;st.sd.n=Object.keys(st.sd.u).length;if(/:l\d$|:gen$|:g\d$/.test(d.id))st.lit[d.id]=1;
+    if(s.ambush&&st.sd.n===1)syAmbush(s.ambush,d.id);if(st.sd.n>=s.props.length)syAdvance();else{syFx({t:'toast',s:s.x+' · '+st.sd.n+'/'+s.props.length});syDirty();syOnState()}}break;
+  case'talk':if(s&&s.t==='talk'&&s.npc===d.npc&&st.sd.b&&!st.sd.tk){st.sd.tk=1;syDlgStart(s.dlg);syDirty()}break;
+  case'run':if(s&&s.t==='run'&&st.sd.b)syAdvance();break;
+  case'vote':{const D=SY.dlg;if(D&&D.seq===d.seq&&D.choice&&!D.local){(D.votes||(D.votes={}))[from||'?']=clamp(d.c|0,0,D.choice.o.length-1);syTally()}break}
+  case'sq':sySqAct(d.q,d.op);break;
+  case'rest':syRest();break}}
+
+/* ---- dialogue engine ---- */
+function sySpk(w){const r=w.charAt(w.length-1)==='~';const id=r?w.slice(0,-1):w;return{id,r,C:SY_CH[id]||SY_CH.you}}
+function syDlgStart(id){const st=SY.st;st.seq=(st.seq|0)+1;const src=SY_DLG[id]||[];
+ const mark=L=>{for(const n of L){if(Array.isArray(n)){const k=sySpk(n[0]).id;if(k!=='you'&&SY_CH[k])st.met[k]=1}else if(n&&n.o)for(const o of n.o)mark(o[1]||[]);else if(n&&n.if){mark(n.then||[]);mark(n.else||[])}}};mark(src);
+ syPlayDlg(id,st.seq,false);if(NET.role==='host')netBroadcast({k:'sy_d',id,seq:st.seq})}
+function syPlayDlg(id,seq,amb){const src=SY_DLG[id]||SY_AMB[id];if(!src)return;
+ if(amb&&SY.dlg){if(SY.dq.length<4&&!SY.dq.includes(id))SY.dq.push(id);return}
+ SY.dlg={id,seq,amb:!!amb,local:!!amb,q:src.slice(),line:null,shown:0,hold:0,choice:null,votes:null,tally:null,picked:-1,voteT:0,cap:!amb,lastN:-1};
+ syRadioSfx();syDlgNext()}
+function syLocalDlg(lines,onPick){if(SY.dlg&&!SY.dlg.local)return false;SY.dlg={id:'local',seq:0,amb:false,local:true,q:lines.slice(),onPick,line:null,shown:0,hold:0,choice:null,cap:true,lastN:-1};syDlgNext();return true}
+function syDlgNext(){const D=SY.dlg;if(!D)return;
+ while(D.q.length){const n=D.q.shift();
+  if(Array.isArray(n)){if(D.line)D.prev=D.line;D.line=n;D.shown=0;D.hold=0;D.lastN=-1;syDlgRender();return}
+  if(!n||typeof n!=='object')continue;
+  if(n.set){if(syHost()||D.local)Object.assign(SY.st.fl,n.set);continue}
+  if(n.if){const v=SY.st.fl[n.if];const ok=n.eq===undefined?!!v:v===n.eq;D.q.unshift(...((ok?n.then:n.else)||[]));continue}
+  if(n.o){if(D.line)D.prev=D.line;D.choice=n;D.line=null;D.picked=-1;D.voteT=0;D.votes=null;D.tally=null;
+   if(!D.local&&SY.pendDec[D.seq]!==undefined){const c=SY.pendDec[D.seq];delete SY.pendDec[D.seq];syDlgApply(c);return}
+   syDlgRender();return}}
+ syDlgEnd()}
+function syDlgApply(i){const D=SY.dlg;if(!D||!D.choice)return;const n=D.choice;D.choice=null;const o=n.o[i]||n.o[0];const br=(o[1]||[]).slice();
+ if(typeof o[0]==='string'&&o[0].charAt(0)==='"')br.unshift(['you',o[0].replace(/^"|"$/g,'')]);
+ if(!D.local&&n.c)SY.st.fl[n.c]=i;D.q.unshift(...br);if(D.local&&D.onPick)try{D.onPick(i)}catch(e){}syDlgNext()}
+function syPick(i){const D=SY.dlg;if(!D||!D.choice||i<0||i>=D.choice.o.length)return;
+ if(D.local||!NET.role){if(!D.local)SY.st.fl[D.choice.c]=i;syDlgApply(i);if(!D.local)syDirty();return}
+ if(NET.role==='host'){syDecide(i);return}
+ D.picked=i;syAct('vote',{seq:D.seq,c:i});syDlgRender()}
+function syDecide(i){const D=SY.dlg;if(!D||!D.choice)return;SY.st.fl[D.choice.c]=i;netBroadcast({k:'sy_dc',seq:D.seq,c:i});syDlgApply(i);syDirty()}
+function syTally(){const D=SY.dlg;if(!D||!D.choice)return;const t=D.choice.o.map(()=>0);for(const k in D.votes||{})t[D.votes[k]]++;D.tally=t;if(NET.role==='host')netBroadcast({k:'sy_vt',seq:D.seq,t});syDlgRender()}
+function sySkip(){const D=SY.dlg;if(!D||!D.line)return;const len=D.line[1].length;if(D.shown<len){D.shown=len;syDlgText()}else syDlgNext()}
+function syDlgTick(dt){const D=SY.dlg;if(!D)return;
+ if(D.line){const len=D.line[1].length;if(D.shown<len){D.shown=Math.min(len,D.shown+dt*55);syDlgText()}else{D.hold+=dt;if(D.hold>1.6+len/30)syDlgNext()}}
+ else if(D.choice&&!D.local&&NET.role==='host'){D.voteT+=dt;if(D.voteT>30){const t=D.tally||D.choice.o.map(()=>0);let b=0;for(let i=1;i<t.length;i++)if(t[i]>t[b])b=i;syDecide(b)}}}
+function syDlgEnd(){const D=SY.dlg;SY.dlg=null;const e=SY.el.dlg;if(e)e.classList.remove('on');
+ if(D&&!D.local&&!D.amb&&syHost()){const s=syStep();if(s&&(s.t==='radio'||s.t==='talk')&&s.dlg===D.id&&SY.st.sd.b)syAdvance()}
+ if(SY.dq.length){const id=SY.dq.shift();setTimeout(()=>{if(S&&!SY.dlg)syPlayDlg(id,0,true)},900)}}
+
+/* ---- UI ---- */
+const SY_CSS=`
+#syDlg{position:absolute;left:50%;bottom:118px;transform:translate(-50%,14px);width:min(700px,92vw);display:flex;gap:14px;padding:12px 16px 12px 12px;background:linear-gradient(180deg,rgba(22,21,18,.95),rgba(30,28,24,.95));border-left:3px solid var(--yellow,#d8b24a);box-shadow:0 8px 30px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;font-family:'Roboto Condensed',Arial,sans-serif;color:#e8e2d4;z-index:6}
+#syDlg.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+#syDlg.radio{border-left-color:#7fc8ff;background:linear-gradient(180deg,rgba(16,22,28,.95),rgba(22,28,34,.95))}
+#syDlg .pt{position:relative;flex:0 0 84px;height:84px;border:1px solid rgba(255,255,255,.18);overflow:hidden;background:#111}
+#syDlg .pt img{width:84px;height:84px;display:block}
+#syDlg .pt i{position:absolute;inset:0;display:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.07) 0 1px,transparent 1px 3px);animation:syStat .35s steps(3) infinite}
+#syDlg.radio .pt i{display:block}#syDlg.radio .pt img{filter:saturate(.35) contrast(1.15) brightness(.95)}
+@keyframes syStat{0%{background-position:0 0}100%{background-position:0 9px}}
+#syDlg .bd{flex:1;min-width:0}
+#syDlg .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:4px}
+#syDlg .nm{font-weight:700;font-size:15px;letter-spacing:.06em;text-transform:uppercase}
+#syDlg .rl{font-size:12px;color:#9a9488}#syDlg .fq{margin-left:auto;font-size:11px;letter-spacing:.14em;color:#7fc8ff;display:none}#syDlg.radio .fq{display:block}
+#syDlg .tx{font-size:16px;line-height:1.38;min-height:44px}
+#syDlg .op{display:flex;flex-direction:column;gap:4px;margin-top:8px}
+#syDlg .op button{all:unset;cursor:pointer;display:flex;gap:8px;align-items:center;padding:5px 8px;background:rgba(255,255,255,.06);font-size:15px;border-left:2px solid transparent}
+#syDlg .op button:hover,#syDlg .op button.me{background:rgba(216,178,74,.16);border-left-color:var(--yellow,#d8b24a)}
+#syDlg .op kbd{font:700 12px 'Roboto Condensed',Arial;background:#d8b24a;color:#1b1a17;padding:1px 6px}
+#syDlg .op em{margin-left:auto;font-style:normal;font-size:12px;color:#9fe08a}
+#syDlg .ht{margin-top:6px;font-size:11px;color:#8a857a;letter-spacing:.05em}
+#syTrk{position:absolute;right:16px;top:16px;width:280px;max-width:calc(100vw - 32px);background:var(--panel,rgba(28,27,24,.9));border-top:3px solid #7fc8ff;padding:8px 12px;font-family:'Roboto Condensed',Arial;color:#e8e2d4;z-index:4}
+#syTrk .k{font-size:11px;letter-spacing:.14em;color:#7fc8ff}#syTrk .t{font-weight:700;font-size:15px;margin:2px 0}#syTrk .s{font-size:14px;color:#d8d2c4}
+#syTrk .w{font-size:12px;color:#ffd870;margin-top:3px}#syTrk .sq{font-size:12px;color:#a8a294;margin-top:4px;border-top:1px solid rgba(255,255,255,.08);padding-top:4px}#syTrk .f{font-size:10px;color:#77726a;margin-top:4px}
+#syToast{position:absolute;left:50%;top:118px;transform:translateX(-50%);background:rgba(16,22,28,.9);border-left:3px solid #7fc8ff;padding:6px 14px;font:15px 'Roboto Condensed',Arial;color:#e8e2d4;opacity:0;transition:opacity .3s;pointer-events:none;z-index:6;max-width:80vw}
+#syToast.on{opacity:1}
+#syIntro{position:absolute;inset:0;pointer-events:none;z-index:7;opacity:0;transition:opacity .8s}
+#syIntro.on{opacity:1}
+#syIntro .b{position:absolute;left:0;right:0;height:12vh;background:#000}#syIntro .b.t{top:0}#syIntro .b.u{bottom:0}
+#syIntro .tx{position:absolute;left:50%;top:44%;transform:translate(-50%,-50%);width:min(760px,86vw);text-align:center;font:300 26px/1.4 'Roboto Condensed',Arial;color:#f0e8d8;text-shadow:0 2px 16px #000,0 0 3px #000}
+#syIntro .tx b{display:block;font-weight:700;font-size:56px;letter-spacing:.16em;line-height:1.05}#syIntro .tx small{display:block;margin-top:10px;font-size:18px;letter-spacing:.3em;color:#c9a4ff;text-transform:uppercase}
+#syCard,#syDone{position:absolute;left:50%;top:30%;transform:translate(-50%,-10px);text-align:center;opacity:0;transition:opacity .7s,transform .7s;pointer-events:none;z-index:6;font-family:'Roboto Condensed',Arial;text-shadow:0 2px 14px rgba(0,0,0,.9)}
+#syCard.on,#syDone.on{opacity:1;transform:translate(-50%,0)}
+#syCard .a{font-size:16px;letter-spacing:.5em;color:#c9a4ff}#syCard .b{font-size:60px;font-weight:700;letter-spacing:.12em;color:#f0e8d8}
+#syDone .a{font-size:14px;letter-spacing:.4em;color:#9fe08a}#syDone .b{font-size:40px;font-weight:700;letter-spacing:.08em;color:#f0e8d8}
+#syDone .r{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:8px}#syDone .r span{background:rgba(0,0,0,.55);border:1px solid rgba(159,224,138,.4);padding:3px 9px;font-size:13px;color:#d8f0c8}
+#syBan{position:absolute;left:50%;top:22%;transform:translate(-50%,-8px);text-align:center;opacity:0;transition:opacity .7s,transform .7s;pointer-events:none;z-index:5;font-family:'Roboto Condensed',Arial;text-shadow:0 2px 10px rgba(0,0,0,.85);white-space:nowrap}
+#syBan.on{opacity:1;transform:translate(-50%,0)}#syBan .t{font-size:30px;font-weight:700;letter-spacing:.14em;color:#c9a4ff}#syBan .s{font-size:14px;color:#d8d2c4;letter-spacing:.08em}
+#syBoss{position:absolute;left:50%;top:84px;transform:translateX(-50%);width:min(520px,80vw);text-align:center;font-family:'Roboto Condensed',Arial;z-index:5;display:none}
+#syBoss .n{font-size:14px;letter-spacing:.3em;color:#ffb0a0;text-shadow:0 1px 4px #000}#syBoss .bar{height:9px;background:rgba(0,0,0,.6);border:1px solid rgba(255,255,255,.25);margin-top:3px}#syBoss .bar i{display:block;height:100%;background:linear-gradient(90deg,#8a1c12,#e0533b)}
+#syWp{position:absolute;transform:translate(-50%,-100%);pointer-events:none;z-index:3;font:700 12px 'Roboto Condensed',Arial;color:#7fe0ff;text-align:center;text-shadow:0 1px 3px #000;display:none}
+#syWp:before{content:'';display:block;width:12px;height:12px;margin:0 auto 2px;border:2px solid #7fe0ff;transform:rotate(45deg)}
+#syChan{position:absolute;left:50%;top:58%;transform:translateX(-50%);width:200px;text-align:center;font:13px 'Roboto Condensed',Arial;color:#e8e2d4;text-shadow:0 1px 3px #000;display:none;z-index:4}
+#syChan .bar{height:6px;background:rgba(0,0,0,.6);margin-top:3px}#syChan .bar i{display:block;height:100%;background:#ffd870}
+#syJ{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;font-family:'Roboto Condensed',Arial;color:#e8e2d4}
+#syJ.hidden{display:none!important}
+#syJ .jw{width:min(900px,94vw);height:min(640px,88vh);display:flex;flex-direction:column;background:linear-gradient(180deg,#24221d,#1b1a16);border:1px solid rgba(255,255,255,.12);box-shadow:0 20px 60px rgba(0,0,0,.6)}
+#syJ .jh{display:flex;align-items:baseline;gap:12px;padding:14px 18px 8px;border-bottom:1px solid rgba(255,255,255,.08)}#syJ .jh b{font-size:22px;letter-spacing:.2em}#syJ .jh span{color:#c9a4ff;letter-spacing:.12em;font-size:13px;text-transform:uppercase}
+#syJ .jh button{all:unset;cursor:pointer;margin-left:auto;font-size:18px;color:#aaa;padding:0 6px}
+#syJ .jt{display:flex;gap:2px;padding:8px 18px 0;flex-wrap:wrap}#syJ .jt button{all:unset;cursor:pointer;padding:6px 12px;font-size:14px;letter-spacing:.06em;color:#a8a294;background:rgba(255,255,255,.04)}#syJ .jt button.on{color:#1b1a17;background:#d8b24a}
+#syJ .jb{flex:1;overflow:auto;padding:14px 18px;font-size:15px;line-height:1.45}
+#syJ .jf{padding:6px 18px 10px;font-size:11px;color:#77726a;letter-spacing:.08em}
+#syJ h3{margin:12px 0 4px;font-size:13px;letter-spacing:.2em;color:#c9a4ff;font-weight:700}#syJ .m{padding:7px 10px;margin:4px 0;background:rgba(255,255,255,.04);border-left:3px solid #555}
+#syJ .m.cur{border-left-color:#7fc8ff;background:rgba(127,200,255,.08)}#syJ .m.done{border-left-color:#71863a;color:#b8b2a4}#syJ .m .t{font-weight:700}#syJ .m .s{font-size:13px;color:#a8a294}
+#syJ .m ul{margin:4px 0 0 18px;padding:0;font-size:14px}#syJ .m li.d{color:#7d8a66;text-decoration:line-through}#syJ .m li.c{color:#ffd870}
+#syJ .pp{display:flex;gap:12px;align-items:flex-start;margin:8px 0;padding:8px;background:rgba(255,255,255,.04)}#syJ .pp img{width:64px;height:64px;flex:0 0 64px}
+#syJ .btn2{all:unset;cursor:pointer;display:inline-block;padding:7px 14px;background:#d8b24a;color:#1b1a17;font-weight:700;letter-spacing:.06em;margin-top:8px}
+#syJ .lock{color:#6a665c;font-style:italic}`;
+function syMkUI(){if(SY.el.dlg)return;try{const st=document.createElement('style');st.textContent=SY_CSS;document.head.appendChild(st);
+ const hud=document.getElementById('hud')||document.body;
+ hud.insertAdjacentHTML('beforeend',`<div id="syDlg"><div class="pt"><img alt=""><i></i></div><div class="bd"><div class="hd"><span class="nm"></span><span class="rl"></span><span class="fq">RADIO · LAMPLIGHT 104.7</span></div><div class="tx"></div><div class="op"></div><div class="ht"></div></div></div>
+<div id="syTrk" class="hidden"></div><div id="syToast"></div><div id="syIntro"><div class="b t"></div><div class="b u"></div><div class="tx"></div></div><div id="syCard"></div><div id="syDone"></div><div id="syBan"></div>
+<div id="syBoss"><div class="n">THE BELLWETHER</div><div class="bar"><i></i></div></div><div id="syWp"></div><div id="syChan"><div class="l"></div><div class="bar"><i></i></div></div>`);
+ document.body.insertAdjacentHTML('beforeend',`<div id="syJ" class="hidden"><div class="jw"><div class="jh"><b>JOURNAL</b><span>The Lamplight Frequency</span><button class="x" title="Close">&#x2715;</button></div><div class="jt"></div><div class="jb"></div><div class="jf">L or Esc to close</div></div></div>`);
+ const g=id=>document.getElementById(id);const E=SY.el;E.dlg=g('syDlg');E.trk=g('syTrk');E.toast=g('syToast');E.intro=g('syIntro');E.card=g('syCard');E.done=g('syDone');E.ban=g('syBan');E.boss=g('syBoss');E.wp=g('syWp');E.chan=g('syChan');E.j=g('syJ');
+ E.img=E.dlg.querySelector('.pt img');E.nm=E.dlg.querySelector('.nm');E.rl=E.dlg.querySelector('.rl');E.tx=E.dlg.querySelector('.tx');E.op=E.dlg.querySelector('.op');E.ht=E.dlg.querySelector('.ht');
+ E.itx=E.intro.querySelector('.tx');E.bossI=E.boss.querySelector('.bar i');E.chanL=E.chan.querySelector('.l');E.chanI=E.chan.querySelector('.bar i');E.jt=E.j.querySelector('.jt');E.jb=E.j.querySelector('.jb');
+ E.op.addEventListener('click',e=>{const b=e.target&&e.target.closest?e.target.closest('button'):null;if(b&&b.dataset)syPick(+b.dataset.i)});
+ E.j.querySelector('.x').addEventListener('click',()=>closeAll());E.j.addEventListener('mousedown',e=>{if(e.target===E.j)closeAll()});
+ E.jt.addEventListener('click',e=>{const b=e.target&&e.target.closest?e.target.closest('button'):null;if(b&&b.dataset&&b.dataset.t){SY.jTab=b.dataset.t;syJRender()}});
+ E.jb.addEventListener('click',e=>{const b=e.target&&e.target.closest?e.target.closest('[data-a]'):null;if(!b)return;const a=b.dataset.a;if(a==='start'){syAct('start');setTimeout(()=>closeAll(),200)}});
+ }catch(e){SY.err++}}
+// portraits: drawn once per character (original procedural art)
+function syPortrait(id){if(SY.portraits[id])return SY.portraits[id];const C=SY_CH[id]||SY_CH.you,L=C.look||{};let url='';
+ try{const c=document.createElement('canvas');c.width=c.height=96;const g=c.getContext('2d');const gr=g.createLinearGradient(0,0,0,96);gr.addColorStop(0,C.bg||'#222');gr.addColorStop(1,'#0c0b0a');g.fillStyle=gr;g.fillRect(0,0,96,96);
+  g.fillStyle=C.c;g.globalAlpha=.25;g.beginPath();g.arc(48,40,40,0,7);g.fill();g.globalAlpha=1;
+  const sh=L.shirt||(id==='rook'?'#4a4c50':id==='you'?'#3a3a36':'#5a4a3a'),sk=L.skin||(id==='rook'?'#b88a6a':'#c99d7b');
+  g.fillStyle=sh;g.beginPath();g.ellipse(48,98,38,26,0,0,7);g.fill();g.fillStyle=sk;g.fillRect(42,58,12,14);
+  g.beginPath();g.ellipse(48,46,17,20,0,0,7);g.fill();
+  if(id==='rook'){g.fillStyle='#8a8c8e';g.fillRect(14,82,20,7);g.fillStyle='#2a2a2a';g.beginPath();g.ellipse(48,54,13,9,0,0,7);g.fill();g.fillStyle='#555';g.beginPath();g.arc(48,58,4,0,7);g.fill()}
+  if(L.hair){g.fillStyle=L.hair;g.beginPath();g.ellipse(48,34,18,11,0,Math.PI,0);g.fill();g.fillRect(31,32,5,14);g.fillRect(60,32,5,14)}
+  if(L.hat){g.fillStyle=L.hat;g.beginPath();g.ellipse(48,30,20,9,0,Math.PI,0);g.fill();g.fillRect(26,28,44,4)}
+  g.fillStyle=L.glowEyes||'#1a1614';for(const x of[41,55]){g.beginPath();g.arc(x,46,2.2,0,7);g.fill()}if(L.glowEyes){g.globalAlpha=.35;g.fillStyle=L.glowEyes;for(const x of[41,55]){g.beginPath();g.arc(x,46,5,0,7);g.fill()}g.globalAlpha=1}
+  g.strokeStyle='rgba(0,0,0,.35)';g.lineWidth=2;g.beginPath();g.moveTo(43,56);g.lineTo(53,56);g.stroke();
+  if(id==='you'){g.fillStyle='rgba(10,10,10,.65)';g.beginPath();g.ellipse(48,46,18,21,0,0,7);g.fill();g.fillStyle='#7fe0ff';g.font='bold 22px Roboto Condensed,Arial';g.textAlign='center';g.fillText('?',48,54)}
+  url=c.toDataURL()}catch(e){url=''}
+ return SY.portraits[id]=url}
+function syDlgRender(){const D=SY.dlg,E=SY.el;if(!E.dlg)return;if(!D){E.dlg.classList.remove('on');return}
+ let who=D.line?D.line[0]:null;if(!who){const s=D.q.length?null:null;who=D.lastWho||'you'}D.lastWho=who;const sp=sySpk(who);
+ E.dlg.classList.add('on');E.dlg.classList.toggle('radio',sp.r);E.dlg.style.borderLeftColor=sp.r?'':sp.C.c;
+ const src=syPortrait(D.choice?'you':sp.id);if(E.img.getAttribute('src')!==src)E.img.setAttribute('src',src);
+ E.nm.textContent=D.choice?'You':sp.C.n;E.nm.style.color=D.choice?'#e8e2d4':sp.C.c;E.rl.textContent=D.choice?'Choose':sp.C.r;
+ if(D.choice){const pv=D.prev||D.line;E.tx.textContent=pv?SY_CH[sySpk(pv[0]).id].n.split(' ')[0]+': '+pv[1]:'';E.tx.style.opacity=.6;const t=D.tally;E.op.innerHTML=D.choice.o.map((o,i)=>`<button data-i="${i}" class="${D.picked===i?'me':''}"><kbd>${i+1}</kbd><span>${syE(o[0])}</span>${t&&t[i]?`<em>${t[i]} vote${t[i]>1?'s':''}</em>`:''}</button>`).join('');
+  E.ht.textContent=D.local||!NET.role?'Press 1-'+D.choice.o.length+' to choose':NET.role==='host'?'Your choice decides for the group · friends can vote with 1-'+D.choice.o.length:'Vote with 1-'+D.choice.o.length+' · the host makes the final call'}
+ else{E.tx.style.opacity=1;E.op.innerHTML='';E.ht.textContent=D.cap?'E: next line':'';syDlgText()}}
+function syDlgText(){const D=SY.dlg,E=SY.el;if(!D||!D.line||!E.tx)return;const n=Math.floor(D.shown);if(n===D.lastN)return;D.lastN=n;E.tx.textContent=D.line[1].slice(0,n)}
+function syRadioSfx(){try{if(muted||!ac())return;const t=AC.currentTime+.01,d=bus(null,.45,0);nz(t,.22,'bandpass',2600,1.1,.22,.01,.2,d);tn(t+.03,'square',1400,1380,.04,.004,.07,d);tn(t+.12,'square',1050,1040,.035,.004,.06,d)}catch(e){}}
+function syToast(s){if(typeof hudToast==='function'){try{hudToast(s,'story');return}catch(e){}}const e=SY.el.toast;if(!e)return;e.textContent=s;e.classList.add('on');clearTimeout(SY.toastT);SY.toastT=setTimeout(()=>e.classList.remove('on'),3800)}
+function syBanner(t,s,col){const e=SY.el.ban;if(!e)return;e.innerHTML=`<div class="t" style="color:${col||'#c9a4ff'}">${syE(t)}</div><div class="s">${syE(s)}</div>`;e.classList.add('on');clearTimeout(SY.banT);SY.banT=setTimeout(()=>e.classList.remove('on'),3800)}
+// cards: intro / chapter / mission complete / epilogue, played one after another (never pause the game)
+function syIntro(){if(SY.me.intro){SY.cards.push({k:'act',a:'ACT I',b:SY_ACTS[1],dur:4});return}SY.me.intro=1;
+ for(const [t,d] of [["Eleven weeks ago, Marrow Creek went quiet.",3.8],["The broadcasts called it a chemical leak at the old rail depot. The bridges were closed. The town was fenced.",4.6],["No one came back for the people inside.",3.4],["You woke up on the beach. You don't remember the crossing. You don't remember anything.",4.6]])SY.cards.push({k:'lb',h:syE(t),dur:d});
+ SY.cards.push({k:'lb',h:'<b>THE LAMPLIGHT FREQUENCY</b><small>Act I · Static</small>',dur:4.2})}
+function syEpilogue(e){const A=e==='a'?["The formula went out on every band for three days straight.","By the first frost, every lit roof on the coast had a vial in the cold box. The Stalkers still hunt. But a bite is no longer the end.","And when the sea brings another Sleeper ashore, there is a voice on the radio to tell them where the lights are."]:
+ ["On the seventh night the Stalkers walked into the sea and did not come back. Corin Vale walked in front.","The nights are quiet now. The infected still shamble through the day, and no one can cure a bite.","Meridian's flight never came. Some nights, on an empty band, Wren still hears a hymn."];
+ SY.cards.push({k:'lb',h:'<b>'+(e==='a'?'LAMPLIGHT':'UNDERTOW')+'</b><small>Ending</small>',dur:4.5});for(const t of A)SY.cards.push({k:'lb',h:syE(t),dur:5.2});
+ SY.cards.push({k:'lb',h:'<b>THE END</b><small>The island is yours · the Lamplight frequency stays on the air</small>',dur:5})}
+function syCardShow(c){const E=SY.el;if(!E.intro)return;if(c.k==='lb'){E.itx.innerHTML=c.h;E.intro.classList.add('on')}
+ else if(c.k==='act'){E.card.innerHTML=`<div class="a">${syE(c.a)}</div><div class="b">${syE((c.b||'').toUpperCase())}</div>`;E.card.classList.add('on')}
+ else if(c.k==='done'){E.done.innerHTML=`<div class="a">MISSION COMPLETE</div><div class="b">${syE(c.t)}</div><div class="r">${(c.r||[]).map(x=>'<span>'+syE(x)+'</span>').join('')}</div>`;E.done.classList.add('on');try{sfx('craft',1.2)}catch(e){}}}
+function syCardHide(c){const E=SY.el;if(!E.intro)return;if(c.k==='lb'){const nx=SY.cards[0];if(!nx||nx.k!=='lb')E.intro.classList.remove('on')}else if(c.k==='act')E.card.classList.remove('on');else E.done.classList.remove('on')}
+function syCardTick(dt){let c=SY.card;if(!c){c=SY.cards.shift();if(!c)return;SY.card=c;c.t=0;syCardShow(c)}c.t+=dt;if(c.t>=c.dur){syCardHide(c);SY.card=null}}
+function syFx(e){syPlayFx(e);if(NET.role==='host')netBroadcast({k:'sy_fx',e})}
+function syPlayFx(e){if(!e||!S)return;try{switch(e.t){
+ case'intro':syIntro();break;
+ case'card':SY.cards.push({k:'act',a:'ACT '+['','I','II','III'][e.act|0],b:SY_ACTS[e.act|0]||'',dur:4.6});break;
+ case'done':{const m=SY_MS[e.m|0];if(m)SY.cards.push({k:'done',t:m.t,r:syRwText(m.rw),dur:5.5});break}
+ case'secure':{const Z=syZone(e.z);if(Z){syBanner('SAFE ZONE SECURED',Z.n+' · '+Z.sub);try{sfx('pick',1.6)}catch(x){}}break}
+ case'toast':syToast(String(e.s||''));break;
+ case'bellow':if(P&&dist2(P.x,P.z,+e.x,+e.z)<80){P.camShake=Math.max(P.camShake||0,.55);try{sfx('zroar',1.2,{x:+e.x,y:groundH(+e.x,+e.z)+2,z:+e.z})}catch(x){}syToast('The Bellwether howls. More of them are coming!')}break;
+ case'epi':syEpilogue(e.e);break}}catch(x){}}
+
+/* ---- tracker / waypoint (HUD API when present, fallback panel otherwise) ---- */
+const SY_RUN_T=90;
+function syHUD(){return typeof HUD!=='undefined'&&HUD&&typeof HUD.setQuest==='function'?HUD:null}
+function syNearZone(){let b=null,bd=1e9;for(const Z of SY_ZONES){if(!SY.st.zn[Z.id])continue;const d=P?dist2(P.x,P.z,Z.x,Z.z):0;if(d<bd){bd=d;b=Z}}return b}
+function syTrackInfo(){const st=SY.st;if(!st.on&&!st.fin)return null;
+ if(st.fin)return{title:'The Lamplight Frequency',step:'Campaign complete · '+(st.end==='b'?'Undertow':'Lamplight'),text:'Side jobs from safe-zone survivors are still open (journal: L).',wp:null};
+ const m=syMis(),s=syStep();if(!m)return null;const sd=st.sd||{};let txt=s?s.x:'…',wp=null;
+ if(s){const N=syCount(s);if(N)txt+=' ('+(sd.n|0)+'/'+N+')';
+  switch(s.t){case'goto':wp=syLoc(s.at);break;
+   case'talk':{const n=SY.npc[s.npc];wp=n&&n.vis?{x:n.x,z:n.z,y:n.y}:null;break}
+   case'use':{let b=null,bd=1e9;for(const id of s.props){if(sd.u&&sd.u[id])continue;const p=syPropPos(id);if(!p)continue;const d=P?dist2(P.x,P.z,p.x,p.z):0;if(d<bd){bd=d;b=p}}wp=b;break}
+   case'kill':wp=syLoc(SY_SQUADS[s.sq].at);break;
+   case'defend':{wp=syLoc(s.at);const left=Math.max(0,Math.ceil(s.dur-(sd.t||0)));txt+=(sd.t>0?' · '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'):' · get to the marker');break}
+   case'escort':{const e=SY.rt.esc||SY.rc.esc;wp=syLoc(s.to);if(e&&P&&dist2(P.x,P.z,e.x,e.z)>22)wp={x:e.x,z:e.z,y:e.y};break}
+   case'boss':{const b=SY.rt.boss||(SY.rc.b?{x:SY.rc.b[2],z:SY.rc.b[3]}:null);wp=b?{x:b.x,z:b.z}:SY.L.boss;break}
+   case'run':{const L=SY.L.run,R0=SY.run;if(L){wp=R0&&R0.on?L[R0.i]:L[0];if(R0&&R0.on)txt+=' · '+Math.max(0,Math.ceil(SY_RUN_T-R0.t))+' s'}else wp=SY.L.roof;break}
+   case'night':{const Z=syNearZone();wp=Z?{x:Z.x,z:Z.z,y:Z.y}:null;break}}}
+ return{title:'ACT '+['','I','II','III'][m.act]+' · '+m.t,step:txt,text:m.brief,wp,label:m.t}}
+function syTrackTick(dt){SY.trkT-=dt;const info=SY.trkT<=0?syTrackInfo():SY.trkInfo;if(SY.trkT<=0){SY.trkT=.3;SY.trkInfo=info}
+ const H=syHUD(),E=SY.el;const wp=info&&info.wp;SY.wp=wp;
+ if(SY.trkT===.3){const key=info?info.title+'|'+info.step:'';
+  if(key!==SY.trkKey){SY.trkKey=key;if(H){try{if(info)H.setQuest({title:info.title,step:info.step,text:info.text});else if(typeof H.clearQuest==='function')H.clearQuest()}catch(e){}}
+   else if(typeof hudSetObjective==='function'&&info){try{hudSetObjective({title:info.title,text:info.step,x:wp?wp.x:undefined,z:wp?wp.z:undefined,label:info.label})}catch(e){}}}
+  const wk=wp?Math.round(wp.x)+','+Math.round(wp.z):'';if(wk!==SY.wpKey){SY.wpKey=wk;if(H&&typeof H.setWaypoint==='function'){try{if(wp)H.setWaypoint('story',{x:wp.x,z:wp.z,label:info.label,color:'#7fe0ff'});else if(typeof H.clearWaypoint==='function')H.clearWaypoint('story')}catch(e){}}}
+  if(E.trk){const show=!H&&!!info;E.trk.classList.toggle('hidden',!show);if(show){const sq=SY_SQ.filter(q=>SY.st.sq[q.id]&&SY.st.sq[q.id].s===1).map(q=>{const s=SY.st.sq[q.id];return'◦ '+syE(q.t)+(q.N?' ('+(s.n|0)+'/'+q.N+')':'')}).join('<br>');
+    E.trk.innerHTML=`<div class="k">STORY · ${syE(info.title)}</div><div class="s">${syE(info.step)}</div>${wp&&P?`<div class="w">◆ ${Math.round(dist2(P.x,P.z,wp.x,wp.z))} m</div>`:''}${sq?`<div class="sq">${sq}</div>`:''}<div class="f">L journal</div>`}}}
+ // world beam + screen marker
+ const B=SY.beam;if(B){const on=!!(wp&&P&&dist2(P.x,P.z,wp.x,wp.z)>16);B.visible=on;if(on){const y=wp.y!==undefined?wp.y:groundH(wp.x,wp.z);B.position.set(wp.x,y+45,wp.z)}}
+ if(E.wp){if(!H&&wp&&P&&S.active){const y=(wp.y!==undefined?wp.y:groundH(wp.x,wp.z))+2;const v=SY.v3||(SY.v3=new V3());v.set(wp.x,y,wp.z);try{v.project(camera)}catch(e){}
+   if(v.z<1&&Math.abs(v.x)<1.1&&Math.abs(v.y)<1.1&&isFinite(v.x)){E.wp.style.display='block';E.wp.style.left=((v.x+1)/2*innerWidth)+'px';E.wp.style.top=((1-v.y)/2*innerHeight)+'px';const d=Math.round(dist2(P.x,P.z,wp.x,wp.z))+' m';if(E.wp.textContent!==d)E.wp.textContent=d}else E.wp.style.display='none'}
+  else E.wp.style.display='none'}
+ // boss bar
+ if(E.boss){const b=SY.rt.boss&&!SY.rt.boss.dead?clamp(SY.rt.boss.hp/SY.rt.boss.maxHp,0,1):(!syHost()&&SY.rc.b?+SY.rc.b[1]:-1);const s=syStep();const show=b>=0&&s&&s.t==='boss'&&P&&dist2(P.x,P.z,SY.L.boss.x,SY.L.boss.z)<160;
+  E.boss.style.display=show?'block':'none';if(show)E.bossI.style.width=(b*100).toFixed(1)+'%'}}
+
+/* ---- journal (L) ---- */
+function syJOpenNow(){return !!SY.jOpen}
+function syOpenJournal(){syMkUI();if(!SY.el.j)return;SY.jOpen=true;syJRender();openOverlay('#syJ')}
+function syJRender(){const E=SY.el;if(!E.jb||!SY.jOpen)return;const st=SY.st;const tabs=[['m','Missions'],['s','Side jobs'],['l','Story so far'],['p','People'],['z','Safe zones']];
+ E.jt.innerHTML=tabs.map(([k,n])=>`<button data-t="${k}" class="${SY.jTab===k?'on':''}">${n}</button>`).join('');let h='';
+ if(SY.jTab==='m'){if(!st.on&&!st.fin){h=`<p>A radio on your belt crackles now and then, but nobody is on the band yet. The campaign begins with a radio call once you have found your feet on the island (after crafting your first weapon).</p><p>It is a co-op story: everyone in the game shares its progress, the host makes final choices in dialogue and friends can vote.</p><span class="btn2" data-a="start">Tune in now</span>`}
+  else{for(let a=1;a<=3;a++){const ms=SY_MS.map((m,i)=>[m,i]).filter(([m])=>m.act===a);if(!ms.some(([,i])=>i<=st.mi))continue;h+=`<h3>ACT ${['','I','II','III'][a]} · ${SY_ACTS[a].toUpperCase()}</h3>`;
+    for(const [m,i] of ms){if(i>st.mi)continue;const done=i<st.mi||st.fin,cur=i===st.mi&&!st.fin;h+=`<div class="m ${done?'done':cur?'cur':''}"><div class="t">${syE(m.t)}${done?' · complete':''}</div><div class="s">${syE(done?m.sum:m.brief)}</div>`;
+     if(cur){h+='<ul>'+m.steps.map((s,k)=>k<st.si?`<li class="d">${syE(s.x)}</li>`:k===st.si?`<li class="c">${syE(s.x)}${syCount(s)?' ('+(st.sd.n|0)+'/'+syCount(s)+')':''}</li>`:'').join('')+'</ul>'}h+='</div>'}}
+   if(st.fin)h+=`<h3>ENDING</h3><div class="m done"><div class="t">${st.end==='b'?'Undertow':'Lamplight'}</div><div class="s">${syE((SY_LORE['end_'+(st.end||'a')]||{}).b||'')}</div></div>`}}
+ else if(SY.jTab==='s'){const any=SY_SQ.filter(q=>st.sq[q.id]||sySqAvail(q));if(!any.length)h='<p class="lock">Survivors in secured safe zones will have jobs for you.</p>';
+  for(const q of any){const s=st.sq[q.id],C=SY_CH[q.npc],Z=syZone(q.z);h+=`<div class="m ${s&&s.s===3?'done':s?'cur':''}"><div class="t">${syE(q.t)} <span class="s">· ${syE(C.n)}, ${syE(Z?Z.n:'')}</span></div><div class="s">${syE(q.x)}${q.N&&s?' ('+(s.n|0)+'/'+q.N+')':''}${s?(s.s===3?' · done':' · active'):' · talk to '+syE(C.n.split(' ')[0])+' to take it'}</div><div class="s">Reward: ${syE(syRwText(q.rw).join(', '))}</div></div>`}}
+ else if(SY.jTab==='l'){if(!st.log.length)h='<p class="lock">Nothing yet.</p>';for(const k of st.log){const L=SY_LORE[k];if(L)h+=`<div class="m"><div class="t">${syE(L.t)}</div><div class="s">${syE(L.b)}</div></div>`}
+  if(st.ev.length)h+='<h3>EVIDENCE</h3>'+st.ev.map(k=>SY_EV[k]?`<div class="m"><div class="t">${syE(SY_EV[k][0])}</div><div class="s">${syE(SY_EV[k][1])}</div></div>`:'').join('');
+  const ch=Object.keys(st.fl).filter(k=>/^m\d+_|^end$/.test(k));if(ch.length){h+='<h3>YOUR CHOICES</h3>';for(const k of ch){const node=syFindChoice(k);if(node&&node.o[st.fl[k]])h+=`<div class="m"><div class="s">${syE(node.o[st.fl[k]][0])}</div></div>`}}}
+ else if(SY.jTab==='p'){const ids=Object.keys(SY_CH).filter(k=>st.met[k]);if(!ids.length)h='<p class="lock">You haven\'t met anyone yet.</p>';
+  for(const k of ids){const C=SY_CH[k];h+=`<div class="pp"><img src="${syPortrait(k)}" alt=""><div><div class="t" style="color:${C.c};font-weight:700">${syE(C.n)}</div><div class="s" style="font-size:13px;color:#a8a294">${syE(C.r)}</div><div>${syE(C.bio||'')}</div></div></div>`}}
+ else{for(const Z of SY_ZONES){const sec=!!st.zn[Z.id];h+=`<div class="m ${sec?'done':''}"><div class="t">${syE(Z.n)} <span class="s">· ${syE(Z.sub)}</span></div><div class="s">${sec?'Secured: UV lamps, a bed you can respawn at'+(SY.me.found[Z.id]?'':' (visit it once first)')+', a stash linked to every zone, '+syE(SY_CH[Z.npc].n.split(' ')[0])+' has work for you.':'Not secured yet.'}${P?' · '+Math.round(dist2(P.x,P.z,Z.x,Z.z))+' m away':''}</div></div>`}
+  h+=`<div class="m"><div class="t">Haven Camp</div><div class="s">The island survivor camp. Mags trades there.</div></div>`}
+ E.jb.innerHTML=h}
+function syFindChoice(key){for(const id in SY_DLG){const f=L=>{for(const n of L){if(n&&n.c===key)return n;if(n&&n.o)for(const o of n.o){const r=f(o[1]||[]);if(r)return r}if(n&&n.if){const r=f(n.then||[])||f(n.else||[]);if(r)return r}}return null};const r=f(SY_DLG[id]);if(r)return r}return null}
+
+/* ---- interaction: NPCs, mission props, beds, stashes ---- */
+function syInterBuild(){const L=[];if(!P||!SY.built)return L;const near=(x,z)=>Math.abs(x-P.x)<9&&Math.abs(z-P.z)<9;
+ for(const id in SY.npc){const n=SY.npc[id];if(!n.vis||!near(n.x,n.z))continue;L.push({k:'npc',id,box:{minx:n.x-.42,maxx:n.x+.42,miny:n.y,maxy:n.y+1.85,minz:n.z-.42,maxz:n.z+.42}})}
+ const act=syActiveProps()||[],u=(SY.st.sd&&SY.st.sd.u)||{};
+ for(const id of act){if(u[id])continue;const p=syPropPos(id);if(!p||!near(p.x,p.z))continue;const D=SY_PROPDEF[id]||{};const y=p.y!==undefined?p.y:groundH(p.x,p.z),r=D.bx||.75,h=p.lamp?3:(D.h||1.3);
+  L.push({k:'prop',id,x:p.x,z:p.z,box:{minx:p.x-r,maxx:p.x+r,miny:y,maxy:y+h,minz:p.z-r,maxz:p.z+r}})}
+ for(const Z of SY_ZONES){if(!SY.st.zn[Z.id])continue;for(const k of['bed','stash']){const o=Z[k];if(!o||!near(o.x,o.z))continue;const y=o.y!==undefined?o.y:groundH(o.x,o.z),hx=k==='bed'?.5:.6,hz=k==='bed'?1:.35;
+  L.push({k,z:Z.id,box:{minx:o.x-hx,maxx:o.x+hx,miny:y,maxy:y+.9,minz:o.z-hz,maxz:o.z+hz}})}}
+ return L}
+function syInterLbl(e){if(e.k==='npc'){const C=SY_CH[e.id];const s=syStep();const tk=s&&s.t==='talk'&&s.npc===e.id;return'Talk to '+(C?C.n:'them')+(tk?' ◆':'')}
+ if(e.k==='prop'){const c=SY.chan;return c&&c.id===e.id?syPropLbl(e.id)+' · '+Math.round(c.t/c.dur*100)+'%':syPropLbl(e.id)}
+ if(e.k==='bed')return'Rest (safe-zone bed)';if(e.k==='stash')return'Open stash';return'Use'}
+function syInteract(e){if(!e||!P||!P.alive)return;
+ if(e.k==='npc'){const s=syStep();if(s&&s.t==='talk'&&s.npc===e.id&&SY.st.sd.b&&!SY.st.sd.tk){syAct('talk',{npc:e.id});return}syChat(e.id);return}
+ if(e.k==='prop'){if(SY.chan&&SY.chan.id===e.id)return;const D=SY_PROPDEF[e.id]||{};SY.chan={id:e.id,t:0,dur:D.d||3,x:e.x,z:e.z};sfx('click',.8);return}
+ const Z=syZone(e.z);if(!Z)return;if(e.k==='bed')syBedPanel(Z);else if(e.k==='stash')syStashPanel(Z)}
+function syChanTick(dt){const c=SY.chan;if(!c){if(SY.el.chan&&SY.chanShown){SY.el.chan.style.display='none';SY.chanShown=0}return}
+ if(!P||!P.alive||dist2(P.x,P.z,c.x,c.z)>3.8||!syStep()){SY.chan=null;return}c.t+=dt;if(c.t>=c.dur){SY.chan=null;syAct('use',{id:c.id});try{sfx('craft')}catch(e){}return}
+ const E=SY.el;if(E.chan){E.chan.style.display='block';SY.chanShown=1;E.chanL.textContent=syPropLbl(c.id)+'…';E.chanI.style.width=Math.round(c.t/c.dur*100)+'%'}}
+function syChat(id){const C=SY_CH[id];if(!C)return;const st=SY.st;
+ const q=SY_SQ.find(q=>q.npc===id&&st.sq[q.id]&&st.sq[q.id].s===1)||SY_SQ.find(q=>q.npc===id&&sySqAvail(q));
+ if(q&&st.sq[q.id]){const s=st.sq[q.id];
+  if(q.need){const ok=Object.entries(q.need).every(([k,n])=>has(k,n));
+   if(ok){syLocalDlg([[id,q.thanks]]);for(const [k,n] of Object.entries(q.need))take(k,n);updateHotbar();syAct('sq',{q:q.id,op:'turnin'});return}
+   syLocalDlg([[id,'Still need it: '+Object.entries(q.need).map(([k,n])=>n+' '+(ITEMS[k]?ITEMS[k].n:k)+' (you have '+(P.inv[k]||0)+')').join(', ')+'.']]);return}
+  syLocalDlg([[id,q.x+': '+(s.n|0)+' of '+q.N+' so far. Keep at it.']]);return}
+ if(q){syLocalDlg([[id,q.offer[0]],[id,q.offer[1]],{o:[["\"I'll do it.\"",[[id,'Good. Come back when it\'s done.']]],["\"Not right now.\"",[[id,'Offer stands.']]]]}],i=>{if(i===0)syAct('sq',{q:q.id,op:'accept'})});return}
+ const L=C.idle||['...'];syLocalDlg([[id,L[(SY.chatN=(SY.chatN|0)+1)%L.length]]])}
+function syBedPanel(Z){const night=isNight();const can=syHost()||NET.role==='client';
+ openPanel('Bed · '+Z.n,`<p>A dry cot under UV light. You can respawn here after death (pick <b>${syE(Z.n)}</b> on the death screen).</p>
+ <div class="actions"><button class="btn" ${can?'':'disabled'} onclick="syRestBtn()">${night?'Rest until morning':'Rest until nightfall'}</button></div>
+ <p style="color:var(--dim);font-size:13px">${NET.role?'Resting moves the clock for everyone in the game.':'Time passes while you sleep.'}</p>`)}
+function syRestBtn(){syAct('rest');closeAll()}
+function syStashPanel(Z){SY.stZ=Z;const s=SY.me.stash,n=Object.values(s).reduce((a,c)=>a+c,0);
+ openPanel('Safe-zone stash · '+Z.n,`<div class="kv"><span>Stored</span><div>${n?Object.entries(s).filter(([k])=>ITEMS[k]).map(([k,v])=>v+' '+syE(ITEMS[k].n)).join(', '):'Empty'}</div></div>
+ <div class="actions"><button class="btn" onclick="syStashDep()">Deposit all resources</button><button class="btn gray" ${n?'':'disabled'} onclick="syStashTake()">Take all</button></div>
+ <p style="color:var(--dim);font-size:13px">Your personal locker. Every secured safe zone opens the same stash, and it is kept when you die.</p>`)}
+function syStashDep(){const keep=new Set(P.hot.filter(Boolean).concat(['door_key']));for(const [k,v] of Object.entries(P.inv)){if(keep.has(k)||!(v>0))continue;SY.me.stash[k]=(SY.me.stash[k]||0)+v;delete P.inv[k]}feedMsg('Stored in the stash');updateHotbar();if(SY.stZ)syStashPanel(SY.stZ)}
+function syStashTake(){for(const [k,v] of Object.entries(SY.me.stash))if(ITEMS[k]&&v>0)gain(k,v,true);SY.me.stash={};updateHotbar();if(SY.stZ)syStashPanel(SY.stZ)}
+
+/* ---- local per-frame: NPC animation, escort mirror, run, zone banner, ambient radio ---- */
+function syNpcTick(dt){for(const id in SY.npc){const n=SY.npc[id];if(!n.vis)continue;
+  if(n.home==='esc'){const e=SY.rt.esc||SY.rc.esc;if(e){const k=SY.rt.esc?1:Math.min(1,dt*10);n.x=lerp(n.x,e.x,k);n.y=lerp(n.y,e.y,k);n.z=lerp(n.z,e.z,k);n.yaw=e.yaw;n.s.speed=e.speed||0;n.g.position.set(n.x,n.y,n.z);n.g.rotation.y=n.yaw+Math.PI}}
+  if(!P||Math.abs(n.x-P.x)>80||Math.abs(n.z-P.z)>80)continue;const d=dist2(P.x,P.z,n.x,n.z);const s=n.s;
+  if(n.home!=='esc')s.speed=0;s.idle=s.speed<.1;const look=P.alive&&d<11;
+  let ly=look?Math.atan2(P.x-n.x,P.z-n.z)-n.yaw:Math.sin(S.time*.3+n.x)*.3;ly=((ly+Math.PI*3)%(Math.PI*2))-Math.PI;s.lookYaw=clamp(ly,-1.1,1.1);s.lookPitch=look?clamp(Math.atan2(P.y+1.5-(n.y+1.6),Math.max(d,.5)),-.5,.5):0;
+  const talking=SY.dlg&&SY.dlg.line&&sySpk(SY.dlg.line[0]).id===id&&!sySpk(SY.dlg.line[0]).r;s.attack=talking?(Math.sin(S.time*3)*.5+.5)*.25:0;
+  try{animateRig(n.rig,s,dt)}catch(e){}}}
+function syRunTick(dt){const s=syStep(),L=SY.L&&SY.L.run;const act=!!(s&&s.t==='run'&&SY.st.sd.b&&L);
+ if(!act){if(SY.run){SY.run=null;for(const r of SY.rings)r.visible=false}return}
+ const R0=SY.run||(SY.run={on:false,i:1,t:0,sent:false});
+ for(let k=0;k<SY.rings.length;k++){const r=SY.rings[k];r.visible=R0.on?k>=R0.i:true;r.material=(R0.on?k===R0.i:k===0)?SYM.ringA:SYM.ringB;r.rotation.y+=dt*1.2}
+ if(!P||!P.alive||R0.sent)return;
+ if(!R0.on){const a=L[0];if(dist2(P.x,P.z,a.x,a.z)<3&&P.y>a.y-1){R0.on=true;R0.i=1;R0.t=0;syToast('GO! Reach every marker within '+SY_RUN_T+' seconds.');try{sfx('click',1)}catch(e){}}return}
+ R0.t+=dt;const c=L[R0.i];if(dist2(P.x,P.z,c.x,c.z)<3.4&&Math.abs(P.y-c.y)<3.2){R0.i++;try{sfx('pick',1.5)}catch(e){}if(R0.i>=L.length){R0.on=false;R0.sent=true;syAct('run');syToast('Run complete!');return}}
+ let minY=1e9;for(const p of L)minY=Math.min(minY,p.y);if(P.y<minY-5||R0.t>SY_RUN_T){R0.on=false;R0.i=1;syToast(P.y<minY-5?'You fell. Back to the start marker.':'The booster died. Back to the start marker.')}}
+function syLocalTick(dt){if(!S||!P)return;SY.zT-=dt;if(SY.zT>0)return;SY.zT=.5;const st=SY.st;
+ const Z=P.alive?syZoneAt(P.x,P.z):null;if(Z!==SY.zIn){const was=SY.zIn;SY.zIn=Z;if(Z){if(!SY.me.found[Z.id]){SY.me.found[Z.id]=1;tip('syzone','Safe zones','Secured safe zones keep the infected and hostile survivors out with UV light and pushback. Use the <b>bed</b> to rest or as a respawn point, and the <b>stash</b>: one personal locker shared by every safe zone. No building inside a safe zone.')}syBanner(Z.n.toUpperCase(),'Safe zone · UV light · rest')}
+  else if(was)syBanner('LEAVING '+was.n.toUpperCase(),"You're on your own out there",'#e8a87a')}
+ if(!st.on||st.fin)return;const H=k=>{if(SY.me.heard[k])return false;SY.me.heard[k]=1;syPlayDlg(k,0,true);return true};
+ if((P.x>1440||P.z>1450)&&st.mi>=2)H('r_main');
+ if(isNight()&&st.mi>=1)H('r_night');
+ try{if(typeof redMoon==='function'&&redMoon())H(st.mi>9?'r_red2':'r_red')}catch(e){}
+ if(typeof MON!=='undefined'&&dist2(P.x,P.z,MON.x,MON.z)<140&&st.mi>=1)H('r_depot');
+ if(CAMP&&CAMP.ready&&dist2(P.x,P.z,CAMP.x,CAMP.z)<70)H('r_haven')}
+
+/* ---- state refresh (host and clients) ---- */
+function syOnState(){if(!SY.built)return;try{sySyncProps();syZoneVis();syNpcPlace()}catch(e){}SY.trkT=0;SY.trkKey='~';if(SY.jOpen)syJRender()}
+
+/* ---- integration: safe zones, UV, spawns, respawn, map ---- */
+{const _sz=safeZone;safeZone=function(x,z){return _sz.apply(this,arguments)||!!syZoneAt(x,z)}}
+if(typeof uvSources==='function'){const _uv=uvSources;uvSources=function(){const base=_uv.apply(this,arguments);if(!S||!SY.built||!Array.isArray(base))return base;if(SY.uvT===S.time)return SY.uvOut;SY.uvT=S.time;
+  const out=SY.uvOut;out.length=0;for(const u of base)out.push(u);for(const Z of SY_ZONES)for(let i=0;i<Z.lamps.length;i++){if(!syLampOn(Z,i))continue;const l=Z.lamps[i];out.push({x:l.x,y:l.y+2.6,z:l.z,dx:0,dy:0,dz:0,range:14,cos:0})}return out}}
+if(typeof zmSpawnOK==='function'){const _f=zmSpawnOK;zmSpawnOK=function(x,z){for(const Z of SY_ZONES){if(!SY.st.zn[Z.id])continue;if(dist2(x,z,Z.x,Z.z)<Z.r+12)return false}return _f.apply(this,arguments)}}
+if(typeof spawnZombie==='function'){const _f=spawnZombie;spawnZombie=function(kind,x,z,opts){if(!(opts&&(opts.mirror||opts.sy))&&isFinite(x)&&isFinite(z)){const Z=syZoneAt(x,z);if(Z){const o=syOut(Z,{x,z},10);x=o.x;z=o.z;if(opts&&opts.y!==undefined)opts=Object.assign({},opts,{y:null})}
+  if(kind==='stalker'&&SY.st.end==='b'&&Math.random()<.6)kind='runner'}return _f.call(this,kind,x,z,opts)}}
+if(typeof renderSpawns==='function'){const _rs=renderSpawns;renderSpawns=function(){const r=_rs.apply(this,arguments);try{if(P&&!P.alive){let h='';SY_ZONES.forEach((Z,i)=>{if(SY.st.zn[Z.id]&&SY.me.found[Z.id])h+=`<button class="btn" onclick="respawn(${-20-i})"><span>${syE(Z.n)} (safe zone)</span><span>ready</span></button>`});const el=$('#dSpawns');if(h&&el)el.insertAdjacentHTML('beforeend',h)}}catch(e){}return r}}
+{const _rp=respawn;respawn=function(i){if(!(typeof i==='number'&&i<=-20&&i>-20-SY_ZONES.length))return _rp.apply(this,arguments);const Z=SY_ZONES[-20-i];if(!Z||!SY.st.zn[Z.id])return;
+  const pt=Z.bed||Z,bs=beachSpawn,on=S.npcOn;beachSpawn=()=>({x:pt.x+1.3+R(-.4,.4),z:pt.z+R(-.6,.6)});S.npcOn=false;try{_rp.call(this,-1)}finally{beachSpawn=bs;S.npcOn=on}if(Z.roof){P.y=Z.y+.05;P.vy=0;P.airPeak=P.y}feedMsg('You wake up at '+Z.n)}}
+{const _ao=anyOpen;anyOpen=function(){return _ao.apply(this,arguments)||!!SY.jOpen}}
+{const _ca=closeAll;closeAll=function(){if(SY.jOpen){SY.jOpen=false;if(SY.el.j)SY.el.j.classList.add('hidden')}return _ca.apply(this,arguments)}}
+AIM_EXT.push((o,d,maxT,consider)=>{if(!SY.inter.length)return;for(const it of SY.inter){const t=rayBox(o,d,it.box,maxT);if(t!==null&&t>=0)consider(t,{kind:'sy',e:it})}});
+INTERACT_EXT.push(a=>{if(!a||a.kind!=='sy'||!a.e)return null;SY.aimLbl=syInterLbl(a.e);return{kind:'sy',e:a.e}});
+INTERACT_DO.sy=t=>syInteract(t.e);
+try{Object.defineProperty(PROMPTS,'sy',{get(){return SY.aimLbl||'Use'},enumerable:true,configurable:true})}catch(e){PROMPTS.sy='Use'}
+onHook('minimap',(m,s)=>{if(!SY.built||!P)return;try{m.save();for(const Z of SY_ZONES){const sec=SY.st.zn[Z.id];if(!sec&&!(SY.st.on&&syStep()&&syStep().zone===Z.id))continue;m.strokeStyle=sec?'rgba(201,164,255,.8)':'rgba(200,200,200,.4)';m.lineWidth=1;m.beginPath();m.arc(Z.x*s,Z.z*s,Math.max(3,Z.r*s),0,7);m.stroke()}
+ const w=SY.wp;if(w){const x=w.x*s,y=w.z*s;m.fillStyle='#7fe0ff';m.beginPath();m.moveTo(x,y-5);m.lineTo(x+4,y);m.lineTo(x,y+5);m.lineTo(x-4,y);m.closePath();m.fill()}m.restore()}catch(e){}});
+onHook('bigmap',(g,s)=>{if(!SY.built)return;try{g.save();g.font='bold 13px Roboto Condensed,Arial';for(const Z of SY_ZONES){const sec=SY.st.zn[Z.id];const x=Z.x*s,y=Z.z*s;g.fillStyle=sec?'rgba(201,164,255,.14)':'rgba(255,255,255,.05)';g.strokeStyle=sec?'rgba(201,164,255,.9)':'rgba(200,200,200,.35)';g.lineWidth=2;g.beginPath();g.arc(x,y,Math.max(5,Z.r*s),0,7);g.fill();g.stroke();
+  if(sec||SY.st.on){g.fillStyle=sec?'#c9a4ff':'#aaa';g.fillText(Z.n+(sec?' (safe zone)':''),x+9,y-6)}}
+ const w=SY.wp;if(w){const x=w.x*s,y=w.z*s;g.fillStyle='#7fe0ff';g.strokeStyle='#000';g.beginPath();g.moveTo(x,y-9);g.lineTo(x+7,y);g.lineTo(x,y+9);g.lineTo(x-7,y);g.closePath();g.fill();g.stroke();const i=SY.trkInfo;if(i){g.fillStyle='#7fe0ff';g.fillText(i.step,x+10,y+4)}}g.restore()}catch(e){}});
+onHook('status',o=>{const s=syStep();if(s&&s.t==='defend'&&SY.st.sd.t>0)o.push('<span style="color:#ffd870">DEFEND</span>')});
+
+/* ---- keys: L journal, 1-9 dialogue choices, E next line (capture phase so the hotbar/interact don't fire) ---- */
+addEventListener('keydown',e=>{if(e.target&&e.target.tagName==='INPUT')return;if(!S||!inGame())return;const k=(e.key||'').toLowerCase();
+ if(k==='l'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){if(SY.jOpen){e.preventDefault();e.stopImmediatePropagation();closeAll();return}if(!anyOpen()&&!e.repeat&&P&&P.alive){e.preventDefault();e.stopImmediatePropagation();syOpenJournal()}return}
+ const D=SY.dlg;if(!D||anyOpen())return;
+ if(D.choice&&k>='1'&&k<='9'){const i=+k-1;if(i<D.choice.o.length){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)syPick(i)}return}
+ if(k==='e'&&D.cap&&D.line&&!e.repeat&&!SY.chan){const it=interactTarget&&S.active?interactTarget():null;if(it&&it.kind==='sy'&&it.e&&it.e.k==='prop')return;e.preventDefault();e.stopImmediatePropagation();sySkip()}},true);
+
+/* ---- hooks ---- */
+onHook('newGame',()=>{try{SY.st=syNewSt();SY.me=syNewMe();SY.rt={sq:[],wave:[],boss:null,esc:null,beginT:0,dirty:false,beat:0,sendT:0,away:0,chk:0,ant:0};SY.rc={esc:null,b:null};
+  SY.dlg=null;SY.dq.length=0;SY.pendDec={};SY.chan=null;SY.run=null;SY.cards.length=0;SY.card=null;SY.zIn=null;SY.inter=[];SY.trkKey='~';SY.wpKey='~';SY.reqT=NET.role==='client'?1.5:0;SY.jOpen=false;
+  syMkUI();const E=SY.el;if(E.dlg){E.dlg.classList.remove('on');E.intro.classList.remove('on');E.card.classList.remove('on');E.done.classList.remove('on');E.j.classList.add('hidden')}
+  if(!SY.built){SY.L=syLocs();syBuildZones()}
+  for(const b of SY.planks){b.mon=1;boxes.push(b)}
+  syMakeNpcs();syMakeProps();syOnState()}catch(e){console.error('story: newGame',e)}});
+onHook('worldTick',dt=>{if(!S||!P||NET.role==='client')return;try{syHostTick(dt)}catch(e){if(SY.err++<3)console.error('story: tick',e)}});
+onHook('playerTick',dt=>{if(!S||!P)return;if(S.active)SY.me.playT=(SY.me.playT||0)+dt;SY.interT-=dt;if(SY.interT<=0){SY.interT=.25;SY.inter=syInterBuild()}syChanTick(dt);syRunTick(dt)});
+onHook('anyTick',dt=>{if(!S||!P||!SY.built)return;try{syDlgTick(dt);syCardTick(dt);syNpcTick(dt);syTrackTick(dt);syLocalTick(dt);
+  if(NET.role==='client'){if(SY.reqT>0){SY.reqT-=dt;if(SY.reqT<=0)hostSend({k:'sy_req'})}const b=SY.rc.b;if(b){const zb=typeof ZMS!=='undefined'?ZMS.byId.get(b[0]):null;if(zb&&zb.obj&&!zb._syS){zb._syS=1;try{zb.obj.scale.setScalar(1.45)}catch(e){}}}}}catch(e){if(SY.err++<3)console.error('story: frame',e)}});
+onHook('kill',(t,src)=>{if(!t||NET.role==='client'||!SY.st.on&&!Object.keys(SY.st.sq).length)return;try{if(t===SY.rt.boss)syBossDead(t);if(t.syLead)SY.st.sd.lk=1;sySqKill(t,src)}catch(e){}});
+onHook('netMsg',(m)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='sy_')return;const host=NET.role==='host';try{switch(m.k){
+ case'sy_a':if(host)syHandle(m.a,m,m.from);break;
+ case'sy_req':if(host&&m.from)sendTo(m.from,{k:'sy_s',s:SY.st});break;
+ case'sy_s':if(!host&&m.s&&typeof m.s==='object'){SY.st=sySan(m.s);syOnState()}break;
+ case'sy_d':if(!host&&(SY_DLG[m.id]))syPlayDlg(m.id,m.seq|0,false);break;
+ case'sy_dc':if(!host){if(SY.dlg&&SY.dlg.seq===m.seq&&SY.dlg.choice)syDlgApply(m.c|0);else SY.pendDec[m.seq]=m.c|0}break;
+ case'sy_vt':if(!host&&SY.dlg&&SY.dlg.seq===m.seq&&Array.isArray(m.t)){SY.dlg.tally=m.t;syDlgRender()}break;
+ case'sy_rt':if(!host){SY.rc.esc=Array.isArray(m.e)?{x:+m.e[0],y:+m.e[1],z:+m.e[2],yaw:+m.e[3],speed:+m.e[4]}:null;SY.rc.b=Array.isArray(m.b)?m.b:null}break;
+ case'sy_rw':if(!host)syApplyRw(String(m.key),m.rw);break;
+ case'sy_fx':if(!host)syPlayFx(m.e);break}}catch(e){console.error('story: net '+m.k,e)}});
+onHook('saveState',w=>{if(!w||NET.role==='client')return;try{w.ext=w.ext||{};w.ext.story=JSON.parse(JSON.stringify(SY.st))}catch(e){}});
+onHook('loadState',w=>{const s=w&&w.ext&&w.ext.story;if(!s||typeof s!=='object')return;SY.st=sySan(s);SY.st.sd.b=0;SY.st.sd.tk=0;SY.rt.beginT=SY.st.on?3:0;syOnState()});
+onHook('saveChar',ch=>{if(!ch)return;try{ch.ext=ch.ext||{};ch.ext.story=JSON.parse(JSON.stringify(SY.me))}catch(e){}});
+onHook('loadChar',ch=>{const m=ch&&ch.ext&&ch.ext.story;if(!m||typeof m!=='object')return;const d=syNewMe();for(const k in d)if(m[k]!==undefined&&m[k]!==null&&typeof m[k]===typeof d[k])d[k]=m[k];SY.me=d});
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='story'))GUIDE.push({id:'story',t:'Story & Safe Zones',h:`<h2>The Lamplight Frequency</h2><p class="lead">A co-op story campaign across the island and the mainland.</p>
+<p>Once you have crafted your first weapon a radio call starts the campaign (or open the <b>journal</b> with <b>L</b> and tune in early). Missions are shared by everyone in the game: anyone can complete an objective, rewards go to every player present, and in dialogue the host makes the final choice while friends vote with the number keys.</p>
+<h3>Controls</h3><table><tr><td><b>L</b></td><td>Journal: missions, side jobs, the story so far, people, safe zones</td></tr><tr><td><b>1–9</b></td><td>Choose / vote in a dialogue</td></tr><tr><td><b>E</b></td><td>Talk, use objectives; next line during a conversation</td></tr></table>
+<h3>Safe zones</h3><p>Secure them through the story: <b>Lamplight Roof</b> (Ironvale), <b>Dock Nine</b> (Saltreach Yards), <b>Cobb Farm</b> and <b>Pike Hollow Chapel</b>. Inside, UV lamps keep Night Stalkers away and other hostiles are pushed out. Each has a bed (rest, respawn point), a stash shared by every zone and a survivor with side jobs. No building inside a safe zone.</p>`});
+syMkUI();
+// no building inside the story safe zones (the bases module also checks safeZone(x,z); this keeps the rule when it is absent)
+if(typeof planDep==='function'){const _f=planDep;planDep=function(){const r=_f.apply(this,arguments);try{if(r&&r.ok&&r.point){const Z=syZoneAt(r.point.x,r.point.z);if(Z)return{ok:false,point:r.point,reason:'Building blocked ('+Z.n+' safe zone)'}}}catch(e){}return r}}
+if(typeof planPiece==='function'){const _f=planPiece;planPiece=function(){const r=_f.apply(this,arguments);try{if(r&&r.ok&&r.gx!==undefined){const Z=syZoneAt(r.gx*3+1.5,r.gz*3+1.5);if(Z)return Object.assign({},r,{ok:false,reason:'Building blocked ('+Z.n+' safe zone)'})}}catch(e){}return r}}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
