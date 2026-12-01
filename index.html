@@ -10711,6 +10711,331 @@ function safeFixInst(){let n=0;const fix=o=>{if(o&&o.isInstancedMesh&&!o.instanc
       throw e}}}
 safeFixInst();
 
+/* ================= LOCKPICKING ================= */
+// Locked loot containers and a tumbler-dial lock-picking minigame.
+// Public API (cross-module contract, all plain fields so a generic saver can store them):
+//   lpMakeLocked(c,tier)  tier 1 easy / 2 medium / 3 hard (0 = explicitly never locked). Works on ents[] containers
+//                         (crates, town cabinets/trunks/toolboxes) and on town container spots (WX.cspots, the object
+//                         cont() returns) — a spot's lock is copied to its ent every game. Sets c.lock / c.lockOpen.
+//   lpIsLocked(c)         true while c (or its ent) has a lock that has not been opened.
+//   lpTry(c)              opens the minigame for a locked ent (returns true if it handled the interaction).
+// Existing containers get a seeded share of locks after spawnWorld (same on every peer, so saves only store opened ids).
+// Network kinds: lp_open (relayed), lp_claim / lp_ok / lp_no / lp_rel / lp_cl / lp_state.
+const LP_TIER=[null,{n:'Easy',c:'#a4c35a',w:11,brk:.30,turn:1.6},{n:'Medium',c:'#d8b24a',w:7,brk:.45,turn:1.35},{n:'Hard',c:'#ff6a4a',w:4.5,brk:.62,turn:1.15}];
+const LP_CHANCE={cabinet:[.30,[.6,.3,.1]],toolbox:[.35,[.5,.35,.15]],trunk:[.20,[.5,.4,.1]],crate:[.5,[0,.55,.45]]};
+const LP_DEF=[.25,[.5,.35,.15]];// other town container types (e.g. added by other modules)
+const LP_RARE={2:[['duct_tape',1,2],['battery',1,1],['gears',1,2],['medical_syringe',1,1],['pistol_ammo',6,12],['nails',8,16]],
+ 3:[['medical_syringe',1,2],['pipe_bomb',1,1],['shock_coil',1,1],['pistol_ammo',10,20],['katana',1,1],['revolver',1,1],['hqm',5,10],['adv_lockpick',1,1]]};
+const LP={seed:'0',reg:[],claims:new Map(),cur:null,pend:null,ui:null,visT:0,visDirty:true,im:null,dm:null,lootMul:1};
+const LP_MAXV=640;
+
+// ---------- items, recipes, info ----------
+Object.assign(ITEMS,{
+ lockpick:{n:'Lockpick',c:'#aab4ba',cat:'Tool',d:'A bent strip of spring steel. Opens locked cabinets, toolboxes, car trunks and crates — if you have the touch.',f:'Craft: 20 metal fragments → 2 lockpicks. Sometimes in toolboxes and car trunks.',u:'Press E on a locked container. Snaps on failed attempts.'},
+ adv_lockpick:{n:'Advanced Lockpick',c:'#d2a64a',cat:'Tool',d:'A tempered pick with a taped grip. Slightly more forgiving and much harder to snap.',f:'Craft: 50 metal fragments + 1 duct tape. Rarely in hard locked stashes.',u:'Same as a lockpick, about a third as likely to break. R switches picks while picking.'}});
+{const recs=[{id:'lockpick',cost:{metal_frag:20},out:2,time:4,cat:'Tools & weapons'},{id:'adv_lockpick',cost:{metal_frag:50,duct_tape:1},time:8,cat:'Tools & weapons'}];
+ for(const rec of recs){if(RECIPES.some(r=>r.id===rec.id))continue;const i=RECIPES.findIndex(r=>r.wb);if(i<0)RECIPES.push(rec);else RECIPES.splice(i,0,rec)}}
+{const L={k:'Loot · Locked',t:'Locked container',d:'Someone locked this before they left. Press E to pick the lock — locked containers hold better loot.',rows:[['Needs','A Lockpick (20 metal fragments → 2), or a Sledgehammer / Fire Axe in hand to smash it'],['Tiers','Easy 1 pin · Medium 2 · Hard 3'],['Careful','Picking makes noise; forcing it makes more']],g:'lockpicking'};
+ Object.assign(INFO,{lp_locked:L,lp_nopick:L,lp_busy:L,
+  lockpick:{k:'Tool',t:'Lockpick',d:ITEMS.lockpick.d,rows:[['Craft','20 metal fragments → 2'],['Breaks','On failed attempts — more often on hard locks']],g:'lockpicking'},
+  adv_lockpick:{k:'Tool',t:'Advanced Lockpick',d:ITEMS.adv_lockpick.d,rows:[['Craft','50 metal fragments + 1 duct tape'],['Breaks','About a third as often as a lockpick']],g:'lockpicking'}})}
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='lockpicking'))GUIDE.push({id:'lockpicking',t:'Lockpicking',h:`<h2>Lockpicking</h2><p>Some cabinets, toolboxes, car trunks and supply crates are <b>locked</b>. Look at one and the prompt shows how hard it is: <b>Easy</b> (1 pin), <b>Medium</b> (2 pins) or <b>Hard</b> (3 pins). Locked containers hold <b>extra loot</b> — the harder the lock, the better.</p><h3>Picks</h3><p>Craft <b>Lockpicks</b> from 20 metal fragments (you get two). An <b>Advanced Lockpick</b> (50 fragments + duct tape) is a little more forgiving and breaks far less often. Press <b>R</b> while picking to switch between them.</p><h3>The tumbler dial</h3><p>Press <b>E</b> on the lock. Move the <b>mouse left and right</b> to sweep the pick around the dial. <b>Hold the left mouse button</b> (or Space) to turn the plug with the tension bar. The closer the pick is to the hidden sweet spot, the further the plug turns. Only in the sweet spot does it turn all the way and set the pin.</p><p>If the plug stops and starts to shake, you are forcing it. Let go and move the pick. Keep forcing it and the pick slips. A slip can snap the pick, and a snapped pick drops every pin you had set. Hard locks have narrower sweet spots and break picks more often. Survivor levels and the <b>Light Touch</b> perk help.</p><h3>Noise and danger</h3><p>Working a lock makes small noises. Grinding, slips and snapped picks are loud and draw the infected. Walking away, taking damage or pressing <b>E</b>/<b>Esc</b> stops picking.</p><h3>Smashing</h3><p>With a <b>Sledgehammer</b> or <b>Fire Axe</b> in hand, press <b>F</b> on the lock screen to smash the container open. It is very loud and wrecks about half of what is inside.</p><h3>Co-op</h3><p>Only one player can work a lock at a time. Once it is open, it stays open for everyone.</p>`});
+// optional Survivor perk (the skills module lists perks in order per tree; appended after the last survivor perk)
+try{if(typeof SKL_PERKS!=='undefined'&&Array.isArray(SKL_PERKS)&&typeof SKL_P!=='undefined'&&!SKL_P.sv_locksmith){let prev=null;for(const p of SKL_PERKS)if(p.tree==='survivor')prev=p.id;
+  const p={id:'sv_locksmith',tree:'survivor',lv:10,n:'Light Touch',d:'Lock sweet spots are 40% wider and your lockpicks break 30% less often.',prev};SKL_PERKS.push(p);SKL_P[p.id]=p}}catch(err){}
+
+// ---------- lock state ----------
+function lpHash(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}h^=h>>>13;h=Math.imul(h,0x5bd1e995);h^=h>>>15;return(h>>>0)/4294967296}
+function lpTarget(c){return c&&c.e&&c.e.cs===c?c.e:c}
+function lpIsLocked(c){const o=lpTarget(c);return !!(o&&o.lock>0&&!o.lockOpen)}
+function lpMakeLocked(c,tier){if(!c||typeof c!=='object')return c;tier=Math.round(+tier||0);tier=tier<=0?0:Math.min(3,tier);c.lock=tier;c.lockOpen=false;
+  const e=lpTarget(c);if(e!==c){e.lock=tier;e.lockOpen=false}if(tier>0&&e&&LP.reg.indexOf(e)<0&&e.id!==undefined)LP.reg.push(e);LP.visDirty=true;return c}
+function lpRoll(t,x,z){const C=LP_CHANCE[t]||LP_DEF;const k=`${LP.seed}|${t}|${Math.round(x*10)}|${Math.round(z*10)}`;if(lpHash(k)>=C[0])return 0;
+  const r=lpHash(k+'|tier'),w=C[1];return r<w[0]?1:r<w[0]+w[1]?2:3}
+function lpAssign(e){if(!e||e.lock!==undefined)return;let t=0;if(e.cs){if(e.cs.lock!==undefined)t=e.cs.lock|0;else t=lpRoll(e.t,e.x,e.z)}else if(e.t==='crate')t=lpRoll('crate',e.x,e.z);else return;
+  e.lock=t;e.lockOpen=false;if(t>0&&LP.reg.indexOf(e)<0)LP.reg.push(e)}
+function lpAssignAll(){for(const e of ents)if(e&&(e.cs||e.t==='crate'))lpAssign(e);for(const e of ents)if(e&&e.lock>0&&e.lock!==undefined&&LP.reg.indexOf(e)<0)LP.reg.push(e);LP.visDirty=true}
+function lpSetOpen(e,send){if(!e||e.lockOpen)return;e.lockOpen=true;LP.visDirty=true;LP.claims.delete(e.id);
+  if(send&&NET.role&&e.id!==undefined)netSend({k:'lp_open',id:e.id});
+  const c=LP.cur;if(c&&c.e===e&&!c.done)lpClose('opened')}
+function lpName(e){if(e.t==='crate')return'Supply crate';const I=INFO[e.t];return I&&I.t?I.t:'Container'}
+function lpPicks(){return(has('lockpick')?P.inv.lockpick:0)+(has('adv_lockpick')?P.inv.adv_lockpick:0)}
+function lpHeavy(){const id=P&&P.hot?P.hot[P.sel]:null;if(!id||!has(id))return null;if(id==='sledgehammer'||id==='fire_axe')return id;
+  try{if(typeof IX_W!=='undefined'&&IX_W[id]&&IX_W[id].two&&IX_W[id].dmg>=40)return id}catch(err){}return null}
+function lpSv(){try{return typeof skillLevel==='function'?Math.min(12,skillLevel('survivor')||0):0}catch(err){return 0}}
+function lpPerk(){try{return typeof hasPerk==='function'&&hasPerk('sv_locksmith')}catch(err){return false}}
+function lpWidth(tier,pt){return LP_TIER[tier].w*(1+.025*lpSv())*(lpPerk()?1.4:1)*(pt==='adv_lockpick'?1.15:1)}
+function lpBreak(tier,pt){return clamp(LP_TIER[tier].brk*(1-.03*lpSv())*(lpPerk()?.7:1)*(pt==='adv_lockpick'?.35:1),.03,.95)}
+function lpNoise(x,z,r){try{noise(x,z,r);if(NET.role==='client'&&r<=18)hostSend({k:'nz',x,z,r})}catch(err){}}
+function lpXP(n,why){try{if(typeof gainXP==='function')gainXP('survivor',n,why||'lockpick')}catch(err){}}
+
+// ---------- world generation: seeded lock assignment (lazy, after every module's spawnWorld) ----------
+{const _ng=newGame;newGame=function(seed){LP.seed=String(seed||0);LP.gseed=seed;LP.win=null;LP.reg=[];LP.claims.clear();if(LP.cur)lpClose('quiet');return _ng.apply(this,arguments)}}
+{const _sw=spawnWorld;spawnWorld=function(){const r=_sw.apply(this,arguments);try{lpAssignAll()}catch(err){console.error('lockpick assign',err)}return r}}
+{const _sc=spawnCrate;spawnCrate=function(x,z){const e=_sc.apply(this,arguments);try{if(e)lpAssign(e)}catch(err){}return e}}
+// The town container code is private (an IIFE); its only public door is INTERACT_DO.search. Every town search goes
+// through it, so the lock gate sits there, and a short "search window" watches the gain() calls its finish makes.
+{const _srch=INTERACT_DO.search;if(typeof _srch==='function')INTERACT_DO.search=function(t){const e=t&&t.e;if(e&&lpIsLocked(e)){lpTry(e);return}
+  const was=!!(e&&e.searched);const r=_srch.apply(this,arguments);
+  if(e&&!was&&e.searched&&S)LP.win={e,t0:S.time,tier:e.lpBonus|0,smash:!!e.lpSmash,hit:false};return r}}
+{const _gain=gain;gain=function(id,n,silent){const w=LP.win;
+  if(w&&S&&n>0&&!LP.inBonus&&S.time-w.t0>=.4){w.hit=true;if(w.smash){if(Math.random()<.35)return;n=Math.floor(n*.5);if(n<=0)return}}
+  return _gain.call(this,id,n,silent)}}
+function lpRollGain(t){let L=null;try{if(typeof rollLoot==='function')L=rollLoot(t,1)}catch(err){L=null}
+  if(!L||typeof L!=='object'||!Object.keys(L).length)L={scrap:RI(2,6),metal_frag:RI(8,20)};for(const [k,v] of Object.entries(L))if(ITEMS[k]&&v>0)gain(k,v)}
+function lpWinTick(){const w=LP.win;if(!w)return;
+  if(w.hit){LP.win=null;const e=w.e;LP.inBonus=true;try{
+    if(w.smash){e.lpSmash=0;feedMsg('Half of it was wrecked in the smash')}
+    else{const ch={toolbox:.1,trunk:.06,cabinet:.03}[e.t];if(ch&&Math.random()<ch)gain('lockpick',1);if(w.tier>0){e.lpBonus=0;lpBonusLoot(w.tier,()=>lpRollGain(e.t))}}}finally{LP.inBonus=false}}
+  else if(S.time-w.t0>4.5||!w.e.searched)LP.win=null}
+
+// ---------- loot bonus ----------
+function lpBonusLoot(tier,roll){const n=tier===1?(Math.random()<.5?1:0):tier===2?1:2;for(let i=0;i<n;i++)roll();
+  if(tier>=2){const pool=LP_RARE[tier].filter(q=>ITEMS[q[0]]);if(pool.length){const q=pick(pool);gain(q[0],RI(q[1],q[2]))}}
+  if(tier===3&&Math.random()<.35)gain('lockpick',RI(1,2));
+  feedMsg(`Locked stash (${LP_TIER[tier].n}): bonus loot`)}
+function lpAfterOpen(e,tier,smash){
+  if(e.cs){e.lpBonus=smash?0:tier;e.lpSmash=smash?1:0;if(!e.searched&&INTERACT_DO.search)INTERACT_DO.search({kind:'search',e});else feedMsg('Already emptied');return}
+  if(e.t==='crate'){if(!ents.includes(e))return;if(smash){gain('scrap',RI(2,5));gain('metal_frag',RI(6,16));feedMsg('Half of it was wrecked in the smash')}else{lootCrate();lpBonusLoot(tier,()=>lootCrate())}
+    removeEnt(e,null);if(NET.role!=='client')setTimeout(()=>{if(S)netSpawned(spawnCrate(e.x,e.z))},120000);return}
+  try{interact()}catch(err){}}
+
+// ---------- interaction ----------
+INTERACT_EXT.unshift(a=>{if(!a||a.kind!=='ent'||!a.e||!lpIsLocked(a.e))return null;const e=a.e;if(e.cs&&e.searched)return null;const T=LP_TIER[e.lock]||LP_TIER[1];
+  const cl=LP.claims.get(e.id);if(cl&&cl.by!==NET.myId){PROMPTS.lp_busy=`Locked (${T.n}) · someone is picking it`;return{kind:'lp_busy',e}}
+  const pk=lpPicks();if(!pk&&!lpHeavy()){PROMPTS.lp_nopick=`Locked (${T.n}) — needs a lockpick`;return{kind:'lp_nopick',e}}
+  PROMPTS.lp_locked=`Locked (${T.n}) — ${pk?'pick lock':'smash it open'}`;return{kind:'lp_locked',e}});
+Object.assign(PROMPTS,{lp_locked:'Locked — pick lock',lp_nopick:'Locked — needs a lockpick',lp_busy:'Locked · someone is picking it'});
+INTERACT_DO.lp_locked=t=>lpTry(t.e);
+INTERACT_DO.lp_nopick=t=>{sfx('lp_rattle',.8,t.e);feedMsg('Locked. Craft a Lockpick (20 metal fragments) or bring a heavy weapon');
+  tip('lp_need','Locked containers','This one is locked. Craft <b>Lockpicks</b> (Tab → crafting, 20 metal fragments make two) and press <b>E</b> on it again — or smash it open with a <b>Sledgehammer</b> or <b>Fire Axe</b> in hand.')};
+INTERACT_DO.lp_busy=t=>{sfx('lp_rattle',.5,t.e);feedMsg('Someone else is working on this lock')};
+function lpTry(e){if(!lpIsLocked(e)||!P.alive)return false;if(LP.cur)return true;const cl=LP.claims.get(e.id);if(cl&&cl.by!==NET.myId){feedMsg('Someone else is working on this lock');return true}
+  if(!lpPicks()&&!lpHeavy()){INTERACT_DO.lp_nopick({e});return true}lpOpen(e);return true}
+
+// ---------- sounds ----------
+const LP_SFX={
+ lp_tick:(t,d)=>tn(t,'square',3800,3300,.04,.001,.018,d),
+ lp_work:(t,d)=>{nz(t,.1,'bandpass',2600,5,.07,.01,.08,d);tn(t,'triangle',1500,1380,.03,.002,.05,d)},
+ lp_grind:(t,d)=>{nz(t,.13,'bandpass',1200+Math.random()*700,7,.22,.004,.12,d);tn(t,'sawtooth',95,82,.05,.004,.1,bp(d,700,3))},
+ lp_set:(t,d)=>{tn(t,'square',2700,2300,.16,.001,.028,d);nz(t,.04,'highpass',5200,.7,.18,.001,.03,d);tn(t+.025,'sine',1760,1740,.16,.002,.22,d)},
+ lp_slip:(t,d)=>{nz(t,.24,'bandpass',3200,2,.32,.004,.22,d,800);tn(t,'triangle',950,420,.14,.002,.14,d)},
+ lp_snap:(t,d)=>{tn(t,'square',3400,1900,.32,.001,.04,d);nz(t,.08,'highpass',4200,.7,.5,.001,.07,d);for(let i=0;i<5;i++)tn(t+.06+i*.055+Math.random()*.03,'sine',3000+Math.random()*2400,0,.07,.001,.05,d)},
+ lp_unlock:(t,d)=>{tn(t,'sine',230,140,.5,.003,.18,d);nz(t,.1,'lowpass',900,.7,.5,.002,.09,d);tn(t+.11,'square',1450,1350,.13,.001,.045,d);tn(t+.15,'sine',880,872,.12,.004,.45,d)},
+ lp_smash:(t,d)=>{tn(t,'sine',120,42,1,.003,.36,d);nz(t,.3,'lowpass',1500,.7,1,.002,.28,d);tn(t,'triangle',900,560,.4,.001,.3,d);nz(t+.05,.4,'bandpass',2500,1,.45,.01,.36,d)},
+ lp_rattle:(t,d)=>{for(let i=0;i<3;i++)tn(t+i*.07,'square',700+Math.random()*400,0,.1,.001,.04,d);nz(t,.15,'bandpass',1200,2,.22,.005,.14,d)},
+ lp_open:(t,d)=>{nz(t,.18,'bandpass',900,1.5,.25,.04,.16,d,2400);tn(t,'triangle',660,990,.08,.01,.12,d)}};
+const LP_REV={lp_smash:.4,lp_snap:.1,lp_unlock:.1};
+{const _lpSfx=sfx;sfx=function(type,vol,pos){const f=LP_SFX[type];if(!f)return _lpSfx.apply(this,arguments);if(muted||!ac())return;if(AC.state==='suspended')AC.resume();
+  try{f(AC.currentTime+.005,bus(pos,vol===undefined?1:vol,LP_REV[type]||0))}catch(err){}}}
+
+// ---------- overlay UI ----------
+{const st=document.createElement('style');st.textContent=`
+#lpOv{position:fixed;inset:0;z-index:16;display:flex;align-items:center;justify-content:center;pointer-events:none;opacity:0;transition:opacity .16s ease-out;
+ background:radial-gradient(ellipse at 50% 46%,rgba(14,12,9,.35) 0,rgba(8,7,6,.72) 46%,rgba(4,4,3,.9) 100%);font-family:"Roboto Condensed",Arial Narrow,Arial,sans-serif;color:#e8e2d2}
+#lpOv.hidden{display:none}#lpOv.on{opacity:1}
+#lpOv .lpw{display:flex;gap:18px;align-items:center;transform:scale(.93) translateY(8px);transition:transform .24s cubic-bezier(.2,1.35,.4,1)}#lpOv.on .lpw{transform:none}
+#lpOv .lpc{display:flex;flex-direction:column;align-items:center}
+#lpOv .lph{display:flex;align-items:baseline;gap:10px;letter-spacing:.14em;text-transform:uppercase;font-size:13px;color:#b9b2a2;margin-bottom:2px}
+#lpOv .lph b{color:#f3ecdc;font-size:20px;letter-spacing:.08em}
+#lpOv .lpt{padding:2px 8px;border:1px solid var(--lpc);color:var(--lpc);font-weight:700;font-size:12px;letter-spacing:.16em;border-radius:2px}
+#lpOv canvas{width:400px;height:400px;display:block}
+#lpOv .lps{min-height:22px;font-size:15px;letter-spacing:.04em;text-align:center;color:#efe6cf;transition:color .2s}
+#lpOv .lps.bad{color:#ff7a5a}#lpOv .lps.good{color:#b8e070}
+#lpOv .lpk{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 14px;margin-top:8px;font-size:12.5px;color:#a9a294;max-width:460px}
+#lpOv kbd{display:inline-block;min-width:16px;padding:1px 5px;margin-right:4px;border:1px solid #6c6556;border-bottom-width:2px;border-radius:3px;background:#24221d;color:#efe6cf;font:inherit;font-size:11px;text-align:center}
+#lpOv .lpi{margin-top:6px;font-size:12.5px;color:#cfc6b2;letter-spacing:.04em}#lpOv .lpi b{color:#f3ecdc}#lpOv .lpi .sel{color:#ffd56a}
+#lpOv .lptut{width:230px;padding:12px 14px;background:rgba(20,18,14,.86);border-left:3px solid #d8b24a;font-size:13px;line-height:1.45;color:#ddd5c2}
+#lpOv .lptut h4{margin:0 0 6px;font-size:12px;letter-spacing:.18em;color:#d8b24a}#lpOv .lptut p{margin:0 0 7px}#lpOv .lptut.hidden{display:none}
+body.lp-on #prompt,body.lp-on #info,body.lp-on #tip{visibility:hidden}
+@media (max-width:760px){#lpOv .lptut{display:none}#lpOv canvas{width:320px;height:320px}}`;document.head.appendChild(st)}
+function lpUI(){if(LP.ui)return LP.ui;const ov=document.createElement('div');ov.id='lpOv';ov.className='hidden';
+  ov.innerHTML=`<div class="lpw"><div class="lpc"><div class="lph"><b id="lpName">Cabinet</b><span class="lpt" id="lpTier">Easy</span><span id="lpPins"></span></div><canvas id="lpCv" width="400" height="400"></canvas><div class="lps" id="lpStat"></div><div class="lpi" id="lpInv"></div>
+  <div class="lpk"><span><kbd>Mouse ←→</kbd>move pick</span><span><kbd>LMB</kbd>/<kbd>Space</kbd>hold to turn</span><span><kbd>R</kbd>switch pick</span><span id="lpKF"><kbd>F</kbd>smash (loud)</span><span><kbd>E</kbd>/<kbd>Esc</kbd>step back</span></div></div>
+  <div class="lptut" id="lpTut"><h4>FIRST LOCK</h4><p><b>Move the mouse</b> to sweep the pick around the dial.</p><p><b>Hold the left button</b> to turn the brass plug. The nearer the pick is to the hidden sweet spot, the further it turns.</p><p>If it stops and <b>shakes</b>, let go and try another angle. Forcing it slips or snaps the pick.</p><p>Set every pin to open the lock.</p></div></div>`;
+  document.body.appendChild(ov);const cv2=ov.querySelector('#lpCv');const dpr=Math.min(2,window.devicePixelRatio||1);cv2.width=400*dpr;cv2.height=400*dpr;
+  LP.ui={ov,cv:cv2,g:cv2.getContext('2d'),dpr,name:ov.querySelector('#lpName'),tier:ov.querySelector('#lpTier'),pins:ov.querySelector('#lpPins'),stat:ov.querySelector('#lpStat'),inv:ov.querySelector('#lpInv'),kf:ov.querySelector('#lpKF'),tut:ov.querySelector('#lpTut')};return LP.ui}
+
+// ---------- minigame ----------
+function lpSpots(e){if(e.lpSpots&&e.lpSpots.length===e.lock)return e.lpSpots;const a=[];let prev=0;for(let i=0;i<e.lock;i++){let s=0;for(let k=0;k<12;k++){s=R(-72,72);if(Math.abs(s-prev)>24)break}a.push(s);prev=s}e.lpSpots=a;return a}
+function lpPickType(pref){const h=id=>has(id);if(pref&&h(pref))return pref;return h('lockpick')?'lockpick':h('adv_lockpick')?'adv_lockpick':null}
+function lpOpen(e){const ui=lpUI(),tier=e.lock,T=LP_TIER[tier];
+  const c=LP.cur={e,tier,stage:0,spots:lpSpots(e),ang:0,rot:0,stress:0,ten:false,tenK:false,tenM:false,t:0,noiseT:.8,grindT:0,tickA:0,msg:'',msgT:0,msgC:'',fx:[],pinFx:[0,0,0],done:false,doneT:0,breakT:0,
+    pt:lpPickType(tier===3&&has('adv_lockpick')?'adv_lockpick':null),claim:NET.role==='client'?'pend':'ok',claimT:0,hp0:P.hp,shake:0,dirty:true};
+  if(NET.role==='client')hostSend({k:'lp_claim',id:e.id});else if(NET.role==='host'){LP.claims.set(e.id,{by:NET.myId,t:S.time});netBroadcast({k:'lp_cl',id:e.id,by:NET.myId})}
+  for(const k in keys)keys[k]=false;mouseL=false;mouseR=false;
+  ui.name.textContent=lpName(e);ui.tier.textContent=T.n;ui.tier.style.setProperty('--lpc',T.c);ui.kf.style.display=lpHeavy()?'':'none';
+  ui.tut.classList.toggle('hidden',!!(S.shown&&S.shown.lp_tut_done));
+  ui.ov.classList.remove('hidden');requestAnimationFrame(()=>{if(LP.cur===c)ui.ov.classList.add('on')});document.body.classList.add('lp-on');
+  if(!c.pt)lpMsg('No lockpicks — smash it open with F','bad',99);else lpMsg(tier===1?'Find the sweet spot and turn':'Set all '+tier+' pins','',2.5);
+  sfx('lp_open',.7);lpNoise(e.x,e.z,6);lpInvTxt();
+  tip('lp_tut','Picking a lock','Move the <b>mouse</b> to sweep the pick, <b>hold the left button</b> to turn. The plug turns further the closer you are to the sweet spot. If it shakes, let go and adjust — forcing it can snap the pick. Picking makes noise.')}
+function lpMsg(m,cls,dur){const c=LP.cur;if(!c)return;c.msg=m;c.msgC=cls||'';c.msgT=dur||2;const ui=LP.ui;ui.stat.textContent=m;ui.stat.className='lps '+(cls||'')}
+function lpInvTxt(){const c=LP.cur,ui=LP.ui;if(!c||!ui)return;const a=has('lockpick')?P.inv.lockpick:0,b=has('adv_lockpick')?P.inv.adv_lockpick:0;
+  const risk=c.pt?Math.round(lpBreak(c.tier,c.pt)*100):0;
+  ui.inv.innerHTML=`<span class="${c.pt==='lockpick'?'sel':''}">Lockpick <b>×${a}</b></span> · <span class="${c.pt==='adv_lockpick'?'sel':''}">Advanced <b>×${b}</b></span>${c.pt?` · snap risk on a slip <b>${risk}%</b>`:''}`;
+  ui.pins.textContent=`PIN ${Math.min(c.stage+1,c.tier)}/${c.tier}`}
+function lpClose(reason){const c=LP.cur;if(!c)return;LP.cur=null;const e=c.e;
+  if(!c.done&&e&&e.id!==undefined){if(NET.role==='client'){if(c.claim!=='no')hostSend({k:'lp_rel',id:e.id})}else if(NET.role==='host'){const cl=LP.claims.get(e.id);if(cl&&cl.by===NET.myId){LP.claims.delete(e.id);netBroadcast({k:'lp_cl',id:e.id,by:null})}}}
+  const ui=LP.ui;if(ui){ui.ov.classList.remove('on');ui.ov.classList.add('hidden')}document.body.classList.remove('lp-on');
+  for(const k in keys)keys[k]=false;mouseL=false;
+  const M={away:'You stepped away from the lock',hurt:'You flinched and lost the pins',busy:'Someone else is working on this lock',nopicks:'Out of lockpicks',opened:'Someone else got it open',back:'You step back from the lock'};
+  if(M[reason]&&S)feedMsg(M[reason])}
+function lpFail(){const c=LP.cur,e=c.e;c.stress=0;c.rot=0;c.shake=1;c.ten=c.tenM=c.tenK=false;sfx('lp_slip',.9);lpNoise(e.x,e.z,20);
+  if(c.pt&&Math.random()<lpBreak(c.tier,c.pt)){const pt=c.pt;take(pt,1);sfx('lp_snap',1);lpNoise(e.x,e.z,24);c.breakT=.7;
+    for(let i=0;i<14;i++){const a=R(0,6.28),s=R(60,220);c.fx.push({x:0,y:-60,vx:Math.cos(a)*s,vy:Math.sin(a)*s-80,l:R(.5,.9),c:i%3?'#c9d2d6':'#ff9a5a',s:R(1.5,3.5)})}
+    const lost=c.stage>0;c.stage=0;c.pt=lpPickType(pt);
+    if(!c.pt){lpMsg('Your last pick snapped','bad',3);if(!lpHeavy()){c.done=false;c.closeT=1.3}}else lpMsg(lost?'The pick snapped — every pin dropped':'The pick snapped','bad',2.4)}
+  else lpMsg('The pick slipped — let go sooner','bad',2);
+  lpInvTxt()}
+function lpSuccess(){const c=LP.cur,e=c.e;c.done=true;c.doneT=0;c.rot=Math.max(c.rot,.98);sfx('lp_unlock',1);lpNoise(e.x,e.z,10);lpMsg('Unlocked','good',3);
+  lpXP(8+10*c.tier,'lockpick');if(S.shown)S.shown.lp_tut_done=1;S.lpOpened=(S.lpOpened||0)+1;lpSetOpen(e,true)}
+function lpSmash(){const c=LP.cur;if(!c||c.done)return;const w=lpHeavy();if(!w){lpMsg('You need a heavy weapon in hand to smash it','bad',2);return}const e=c.e;
+  if(typeof stamina==='function'&&typeof useStamina==='function'){try{if(stamina()<20){lpMsg('Too tired to swing','bad',1.6);return}useStamina(25)}catch(err){}}
+  c.done=true;sfx('lp_smash',1.2,e);lpNoise(e.x,e.z,60);P.camShake=Math.max(P.camShake||0,.6);
+  try{burst(new V3(e.x,(e.y||0)+(e.ph||1)*.6,e.z),['#8a8f92','#5a5f62','#b89a5a'],22,4,3)}catch(err){}
+  lpXP(4,'lockpick');lpSetOpen(e,true);lpClose('smash');lpAfterOpen(e,0,true);
+  tip('lp_smash','Smashed open','Smashing is quick but <b>very loud</b> and wrecks about half of what is inside. Picking keeps the full loot and the locked-stash bonus.')}
+
+onHook('playerTick',dt=>{
+  if(++LP.visT>=30){LP.visT=0;LP.visDirty=true}if(LP.visDirty)lpVis();lpWinTick();
+  if(NET.role==='host'&&LP.claims.size&&S){for(const [id,cl] of LP.claims)if(S.time-cl.t>120){LP.claims.delete(id);netBroadcast({k:'lp_cl',id,by:null})}}
+  const c=LP.cur;if(!c)return;const e=c.e;
+  if(!P.alive){lpClose('quiet');return}
+  if(anyOpen()||!S.active||P.vehicle){lpClose('quiet');return}
+  if(!e.obj||!e.obj.parent||(!c.done&&!lpIsLocked(e))){lpClose(c.done?'quiet':'opened');return}
+  if(dist2(P.x,P.z,e.x,e.z)>3.4){lpClose('away');return}
+  if(P.hp<c.hp0-2.5){lpClose('hurt');return}c.hp0=P.hp;
+  c.t+=dt;if(c.msgT>0){c.msgT-=dt;if(c.msgT<=0&&!c.done){c.msg='';LP.ui.stat.textContent='';}}
+  if(c.closeT!==undefined){c.closeT-=dt;if(c.closeT<=0){lpClose('nopicks');return}}
+  if(c.done){c.doneT+=dt;c.rot=Math.min(1,c.rot+dt*3);if(c.doneT>.75){lpClose('quiet');lpAfterOpen(e,c.tier,false)}else lpDraw(dt);return}
+  c.ten=(c.tenK||c.tenM)&&!!c.pt&&c.breakT<=0;c.breakT=Math.max(0,c.breakT-dt);c.shake=Math.max(0,c.shake-dt*3);
+  // tick sound when the pick crosses 4-degree marks
+  if(Math.abs(c.ang-c.tickA)>=4){c.tickA=Math.round(c.ang/4)*4;sfx('lp_tick',.35)}
+  const T=LP_TIER[c.tier],spot=c.spots[c.stage],w=lpWidth(c.tier,c.pt),d=Math.abs(c.ang-spot);
+  const allowed=d<=w?1:clamp(.92-(d-w)/45,.06,.92);
+  if(c.ten){const tgt=allowed;if(c.rot<tgt)c.rot=Math.min(tgt,c.rot+dt*T.turn);else c.rot=Math.max(tgt,c.rot-dt*3);
+    c.noiseT-=dt;if(c.noiseT<=0){c.noiseT=1.6;lpNoise(e.x,e.z,8+2*c.tier);sfx('lp_work',.6)}
+    const bound=allowed<1&&c.rot>=allowed-.01;
+    if(bound){c.stress+=dt*(.5+.22*c.tier)*(1.25-.75*allowed);c.grindT-=dt;if(c.grindT<=0){c.grindT=.13;sfx('lp_grind',.45+.4*c.stress);if(Math.random()<.18)lpNoise(e.x,e.z,15)}
+      if(c.stress>=1){lpFail();lpDraw(dt);return}}
+    else c.stress=Math.max(0,c.stress-dt*.35);
+    if(allowed>=1&&c.rot>=.999){c.pinFx[c.stage]=1;c.stage++;sfx('lp_set',.9);lpXP(2,'lockpick');c.stress=Math.max(0,c.stress-.3);
+      for(let i=0;i<10;i++){const a=R(-2.6,-.5),s=R(40,140);c.fx.push({x:0,y:-112,vx:Math.cos(a)*s,vy:Math.sin(a)*s,l:R(.3,.6),c:'#ffe08a',s:R(1.5,3)})}
+      if(c.stage>=c.tier){lpSuccess()}else{c.rot=0;c.tenM=c.tenK=false;lpMsg(`Pin ${c.stage} set — ${c.tier-c.stage} to go`,'good',2.2);if(S.shown)S.shown.lp_tut_done=1;LP.ui.tut.classList.add('hidden')}
+      lpInvTxt()}}
+  else{c.rot=Math.max(0,c.rot-dt*2.6);c.stress=Math.max(0,c.stress-dt*.5);c.noiseT=Math.min(c.noiseT,.5)}
+  if(c.claim==='pend'){c.claimT+=dt;if(c.claimT>4)c.claim='ok'}
+  lpDraw(dt)});
+onHook('hurt',(dmg,cause)=>{if(LP.cur&&!LP.cur.done&&cause!=='starve'&&dmg>.05)lpClose('hurt')});
+onHook('death',()=>{if(LP.cur)lpClose('quiet')});
+onHook('newGame',()=>{if(LP.pend&&S&&LP.pend.seed===LP.gseed){lpApplyState(LP.pend);LP.pend=null}});
+{const _pause=pause;pause=function(){if(LP.cur)lpClose('quiet');return _pause.apply(this,arguments)}}
+{const _oo=openOverlay;openOverlay=function(){if(LP.cur)lpClose('quiet');return _oo.apply(this,arguments)}}
+{const _sm=showMenu;showMenu=function(){if(LP.cur)lpClose('quiet');return _sm.apply(this,arguments)}}
+document.addEventListener('pointerlockchange',()=>{if(LP.cur&&!document.pointerLockElement)lpClose('quiet')});
+
+// input while the dial is up: the pointer stays locked; mouse deltas drive the pick instead of the camera
+const LP_PASS=new Set(['w','a','s','d','shift','control','c',' ']);
+addEventListener('keydown',e=>{const c=LP.cur;if(!c)return;const k=(e.key||'').toLowerCase();if(e.target&&e.target.tagName==='INPUT')return;
+  if(k===' '){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)c.tenK=true;return}
+  if(k==='escape'||k==='e'||k==='x'||k==='backspace'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat&&!c.done)lpClose(k==='escape'?'quiet':'back');return}
+  if(k==='r'){e.preventDefault();e.stopImmediatePropagation();if(e.repeat||c.done)return;const o=c.pt==='adv_lockpick'?'lockpick':'adv_lockpick';if(has(o)){c.pt=o;c.stress=0;c.rot=0;sfx('lp_tick',.6);lpMsg(o==='adv_lockpick'?'Advanced lockpick in hand':'Lockpick in hand','',1.4);lpInvTxt()}else lpMsg('No other pick to switch to','',1.2);return}
+  if(k==='f'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)lpSmash();return}
+  if(c.done){e.preventDefault();e.stopImmediatePropagation();return}
+  // any other key ends picking and goes on to the game (movement, inventory, hotbar …)
+  if(LP_PASS.has(k)||k.length===1||k==='tab'||k==='enter'){lpClose('back');return}
+  e.preventDefault();e.stopImmediatePropagation()},true);
+addEventListener('keyup',e=>{const c=LP.cur;if(c&&(e.key||'')===' ')c.tenK=false},true);
+addEventListener('mousedown',e=>{const c=LP.cur;if(!c)return;e.preventDefault();e.stopImmediatePropagation();if(e.button===0)c.tenM=true},true);
+addEventListener('mouseup',e=>{const c=LP.cur;if(c&&e.button===0)c.tenM=false},true);
+addEventListener('mousemove',e=>{const c=LP.cur;if(!c)return;e.stopImmediatePropagation();if(c.done)return;const dx=clamp(+e.movementX||0,-60,60);c.ang=clamp(c.ang+dx*(c.ten?.07:.2),-86,86)},true);
+addEventListener('wheel',e=>{if(!LP.cur)return;e.stopImmediatePropagation();e.preventDefault()},{capture:true,passive:false});
+addEventListener('blur',()=>{if(LP.cur){LP.cur.tenK=LP.cur.tenM=false}});
+
+// ---------- drawing ----------
+function lpDraw(dt){const c=LP.cur,ui=LP.ui;if(!c||!ui)return;const g=ui.g,D=ui.dpr;g.setTransform(D,0,0,D,0,0);g.clearRect(0,0,400,400);
+  const cx=200,cy=210,T=LP_TIER[c.tier],now=c.t;
+  // base plate
+  let gr=g.createRadialGradient(cx,cy-30,20,cx,cy,190);gr.addColorStop(0,'#3b3a36');gr.addColorStop(.7,'#24231f');gr.addColorStop(1,'#151412');
+  g.fillStyle=gr;g.beginPath();g.arc(cx,cy,186,0,7);g.fill();g.lineWidth=3;g.strokeStyle='#4a4740';g.stroke();
+  g.lineWidth=1;g.strokeStyle='rgba(255,240,200,.06)';g.beginPath();g.arc(cx,cy,176,0,7);g.stroke();
+  for(const a of[.785,2.356,3.927,5.498]){const sx=cx+Math.cos(a)*168,sy=cy+Math.sin(a)*168;g.fillStyle='#55524a';g.beginPath();g.arc(sx,sy,5,0,7);g.fill();g.strokeStyle='#2a2925';g.lineWidth=1.4;g.beginPath();g.moveTo(sx-3,sy-1);g.lineTo(sx+3,sy+1);g.stroke()}
+  // dial ticks across the pick arc (-90..90 deg from top)
+  for(let a=-90;a<=90;a+=5){const r=(a-90)*Math.PI/180,big=a%30===0,r0=big?140:146,r1=156;g.strokeStyle=big?'rgba(236,222,190,.55)':'rgba(236,222,190,.22)';g.lineWidth=big?2:1;
+    g.beginPath();g.moveTo(cx+Math.cos(r)*r0,cy+Math.sin(r)*r0);g.lineTo(cx+Math.cos(r)*r1,cy+Math.sin(r)*r1);g.stroke()}
+  // stress meter (bottom arc)
+  const s0=Math.PI*.72,s1=Math.PI*.28;g.lineCap='round';g.lineWidth=5;g.strokeStyle='rgba(0,0,0,.45)';g.beginPath();g.arc(cx,cy,132,s0,s1,true);g.stroke();
+  if(c.stress>.01){g.strokeStyle=c.stress>.7?'#ff5a3a':c.stress>.4?'#ffa040':'#e8c860';g.beginPath();g.arc(cx,cy,132,s0,s0-(s0-s1)*clamp(c.stress,0,1),true);g.stroke()}g.lineCap='butt';
+  // housing
+  g.fillStyle='#1a1917';g.beginPath();g.arc(cx,cy,118,0,7);g.fill();g.lineWidth=6;g.strokeStyle='#5d5a52';g.stroke();g.lineWidth=1.5;g.strokeStyle='#8a867a';g.beginPath();g.arc(cx,cy,121,0,7);g.stroke();
+  // pin chambers (top of the housing)
+  const N=c.tier;for(let i=0;i<N;i++){const a=(-90+(i-(N-1)/2)*20)*Math.PI/180,set=i<c.stage,cur=i===c.stage&&!c.done,px=cx+Math.cos(a)*104,py=cy+Math.sin(a)*104;
+    g.save();g.translate(px,py);g.rotate(a+Math.PI/2);const pop=set?-5:0;
+    g.fillStyle='#0e0d0c';g.fillRect(-6,-12,12,24);
+    if(set){g.shadowColor='#b8e070';g.shadowBlur=10}
+    g.fillStyle=set?'#d6b45a':cur?'#a9b1b5':'#6b6f71';g.fillRect(-4.5,-10+pop,9,(set?13:18));g.shadowBlur=0;
+    if(cur){g.strokeStyle=`rgba(255,220,120,${.35+.35*Math.sin(now*6)})`;g.lineWidth=1.5;g.strokeRect(-7,-13,14,26)}g.restore()}
+  // plug (rotates with the tension bar)
+  const jit=c.ten&&c.stress>.05?(Math.random()-.5)*c.stress*.05:0,pr=c.rot*Math.PI/2+jit+(c.shake?Math.sin(now*60)*c.shake*.03:0);
+  g.save();g.translate(cx,cy);g.rotate(pr);
+  gr=g.createRadialGradient(-20,-24,6,0,0,92);gr.addColorStop(0,'#f1d68a');gr.addColorStop(.55,'#c39a42');gr.addColorStop(1,'#7c5c22');g.fillStyle=gr;g.beginPath();g.arc(0,0,88,0,7);g.fill();
+  g.lineWidth=2;g.strokeStyle='#5a4218';g.stroke();g.strokeStyle='rgba(255,240,190,.25)';g.lineWidth=1;g.beginPath();g.arc(0,0,78,0,7);g.stroke();
+  for(let i=0;i<24;i++){const a=i/24*Math.PI*2;g.strokeStyle='rgba(80,58,20,.35)';g.beginPath();g.moveTo(Math.cos(a)*80,Math.sin(a)*80);g.lineTo(Math.cos(a)*86,Math.sin(a)*86);g.stroke()}
+  // keyway
+  g.fillStyle='#120f0a';g.beginPath();g.arc(0,-22,15,0,7);g.fill();g.beginPath();g.moveTo(-8,-14);g.lineTo(8,-14);g.lineTo(13,46);g.lineTo(-13,46);g.closePath();g.fill();
+  // tension bar
+  g.fillStyle='#2e3133';g.fillRect(-4,30,8,118);g.fillRect(-4,140,74,10);g.fillStyle='#5a6064';g.fillRect(-4,30,2,118);g.fillRect(-4,140,74,2);
+  g.restore();
+  // pick: orbits the dial and points into the keyway
+  const ar=(c.ang-90)*Math.PI/180,sh=c.ten&&c.stress>.2?(Math.random()-.5)*c.stress*3:0,ux=Math.cos(ar),uy=Math.sin(ar),nx=-uy,ny=ux;
+  const tipR=26+c.rot*4,outR=198,col0=[200,208,212],col1=[255,90,58],k=clamp(c.stress,0,1),pc=`rgb(${col0.map((v,i)=>Math.round(v+(col1[i]-v)*k)).join(',')})`;
+  if(c.pt&&c.breakT<=0){g.save();g.translate(sh*nx,sh*ny);
+    g.strokeStyle='rgba(0,0,0,.5)';g.lineWidth=6;g.beginPath();g.moveTo(cx+ux*outR+3,cy+uy*outR+4);g.lineTo(cx+ux*tipR+3,cy+uy*tipR+4);g.stroke();
+    g.strokeStyle=pc;g.lineWidth=3.2;g.beginPath();g.moveTo(cx+ux*outR,cy+uy*outR);g.lineTo(cx+ux*tipR,cy+uy*tipR);g.stroke();
+    g.lineWidth=3;g.beginPath();g.moveTo(cx+ux*tipR,cy+uy*tipR);g.lineTo(cx+ux*(tipR-4)+nx*7,cy+uy*(tipR-4)+ny*7);g.stroke();
+    g.strokeStyle=c.pt==='adv_lockpick'?'#d2a64a':'#4b4f52';g.lineWidth=9;g.lineCap='round';g.beginPath();g.moveTo(cx+ux*outR,cy+uy*outR);g.lineTo(cx+ux*(outR-34),cy+uy*(outR-34));g.stroke();g.lineCap='butt';g.restore()}
+  // particles
+  for(const p of c.fx){p.l-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=380*dt;if(p.l>0){g.globalAlpha=clamp(p.l*2,0,1);g.fillStyle=p.c;g.fillRect(cx+p.x-p.s/2,cy+p.y-p.s/2,p.s,p.s)}}g.globalAlpha=1;c.fx=c.fx.filter(p=>p.l>0);
+  if(c.done){const a=clamp(c.doneT*3,0,1);g.fillStyle=`rgba(184,224,112,${.18*a})`;g.beginPath();g.arc(cx,cy,118,0,7);g.fill();g.fillStyle=`rgba(240,250,220,${a})`;g.font='bold 22px "Roboto Condensed",Arial';g.textAlign='center';g.fillText('UNLOCKED',cx,cy+182)}
+  else{g.fillStyle=T.c;g.font='bold 11px "Roboto Condensed",Arial';g.textAlign='center';g.fillText(c.ten?(c.stress>.15?'FORCING':'TURNING'):'TENSION OFF',cx,cy+182)}}
+
+// ---------- padlocks on locked containers (one instanced mesh, fixed size, built once) ----------
+function lpVisInit(){if(LP.im||typeof THREE==='undefined')return;try{
+  const geo=buildGeo([{g:new THREE.BoxGeometry(.11,.09,.04),c:'#b8902c',j:0},{g:new THREE.TorusGeometry(.034,.009,5,10,Math.PI),c:'#9aa2a6',p:[0,.044,0],j:0},{g:new THREE.BoxGeometry(.02,.03,.044),c:'#2a2418',p:[0,-.01,0],j:0}]);
+  const mat=new THREE.MeshStandardMaterial({vertexColors:true,metalness:.55,roughness:.45});LP.im=new THREE.InstancedMesh(geo,mat,LP_MAXV);LP.im.count=0;LP.im.frustumCulled=false;LP.im.castShadow=false;
+  LP.dm=new THREE.Object3D();scene.add(LP.im)}catch(err){LP.im=null}}
+function lpLockPos(e){const o=LP.dm;let x=e.x,y=(e.y||0)+(e.ph||1)+.1,z=e.z,yaw=0;
+  const loc=(bx,bz,lx,ly,lz,a,f)=>{const cs=Math.cos(a),sn=Math.sin(a);x=bx+cs*lx+sn*lz;z=bz-sn*lx+cs*lz;y=(e.cs?e.cs.y:e.y||0)+ly;yaw=a+(f||0)};
+  if(e.cs&&isFinite(e.cs.yaw)){const c=e.cs;if(c.t==='cabinet')loc(c.x,c.z,.29,.82,.3,c.yaw);else if(c.t==='toolbox')loc(c.x,c.z,0,.15,.175,c.yaw);else if(c.t==='trunk')loc(c.x,c.z,0,.72,.33,c.yaw,Math.PI);else{y=c.y+(e.ph||1)*.6}}
+  else if(e.t==='crate'&&e.obj){yaw=e.obj.rotation.y||0;x=e.x+Math.sin(yaw)*.42;z=e.z+Math.cos(yaw)*.42;y=e.y+.42}
+  o.position.set(x,y,z);o.rotation.set(0,yaw,0);o.scale.setScalar(1.35);o.updateMatrix();return o.matrix}
+function lpVis(){LP.visDirty=false;if(!LP.im)lpVisInit();const im=LP.im;if(!im)return;let n=0;
+  for(const e of LP.reg){if(n>=LP_MAXV)break;if(!lpIsLocked(e)||!e.obj||!e.obj.parent)continue;try{im.setMatrixAt(n,lpLockPos(e));n++}catch(err){}}
+  if(LP.reg.length>LP_MAXV*2)LP.reg=LP.reg.filter(e=>e.obj&&e.obj.parent&&lpIsLocked(e));
+  im.count=n;im.instanceMatrix.needsUpdate=true}
+
+// ---------- multiplayer ----------
+RELAY.add('lp_open');
+function lpApplyState(m){for(const id of m.o||[]){const e=findEnt(id);if(e&&e.lock>0)lpSetOpen(e,false)}LP.claims.clear();for(const [id,by] of m.c||[])LP.claims.set(id,{by,t:S?S.time:0})}
+{const _sw=sendWelcome;sendWelcome=function(conn){_sw.apply(this,arguments);try{conn.send({k:'lp_state',from:NET.myId,seed:NET.seed,o:ents.filter(e=>e&&e.lock>0&&e.lockOpen).map(e=>e.id),c:[...LP.claims].map(([id,cl])=>[id,cl.by])})}catch(err){}}}
+onHook('netMsg',m=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='lp_')return;
+  if(m.k==='lp_state'){if(S&&LP.gseed===m.seed){lpApplyState(m);LP.pend=null}else LP.pend=m;return}
+  if(!S)return;const e=findEnt(m.id);
+  switch(m.k){
+   case 'lp_open':if(e)lpSetOpen(e,false);if(NET.role==='host'&&LP.claims.has(m.id)){LP.claims.delete(m.id);netBroadcast({k:'lp_cl',id:m.id,by:null})}break;
+   case 'lp_claim':if(NET.role!=='host')break;{const cl=LP.claims.get(m.id);
+     if((cl&&cl.by!==m.from)||(e&&e.lockOpen)){sendTo(m.from,{k:'lp_no',id:m.id});break}
+     LP.claims.set(m.id,{by:m.from,t:S.time});sendTo(m.from,{k:'lp_ok',id:m.id});netBroadcast({k:'lp_cl',id:m.id,by:m.from})}break;
+   case 'lp_rel':if(NET.role!=='host')break;{const cl=LP.claims.get(m.id);if(cl&&cl.by===m.from){LP.claims.delete(m.id);netBroadcast({k:'lp_cl',id:m.id,by:null})}}break;
+   case 'lp_cl':if(NET.role==='host')break;if(m.by)LP.claims.set(m.id,{by:m.by,t:S.time});else LP.claims.delete(m.id);break;
+   case 'lp_ok':if(LP.cur&&LP.cur.e.id===m.id)LP.cur.claim='ok';break;
+   case 'lp_no':if(LP.cur&&LP.cur.e.id===m.id&&!LP.cur.done){LP.cur.claim='no';lpClose('busy')}break}});
+
+// ---------- saves: only opened ids (lock assignment is seeded) ----------
+onHook('saveState',w=>{try{w.ext=w.ext||{};const o=[];for(const e of ents)if(e&&e.lock>0&&e.lockOpen&&e.id!==undefined)o.push(e.id);w.ext.lockpick={v:1,o}}catch(err){}});
+onHook('loadState',w=>{const x=w&&w.ext&&w.ext.lockpick;if(!x||!Array.isArray(x.o))return;for(const id of x.o){const e=findEnt(id);if(e&&e.lock>0)lpSetOpen(e,false)}LP.visDirty=true});
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
