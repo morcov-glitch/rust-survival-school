@@ -1,6 +1,8 @@
-# Rust Survival School
+# Outbreak
 
-An unofficial, fan-made first-person tutorial for the survival game Rust. Not affiliated with Facepunch Studios.
+A first-person survival game in the browser: Rust-style gathering, crafting and base building, plus infected, rooftop parkour with a grappling hook, and an original co-op story campaign, "The Lamplight Frequency". Inspired by Rust; unofficial and fan-made, not affiliated with Facepunch Studios.
+
+The first visit plays a narrated intro (also in the menu under "Watch intro").
 
 **Play:** open the GitHub Pages link for this repository.
 
