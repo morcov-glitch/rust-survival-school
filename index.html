@@ -1235,7 +1235,7 @@ function playerInside(){const c=cells.get(ck(Math.floor(P.x/3),Math.floor(P.z/3)
 
 /* ================= DEPLOYABLES ================= */
 const DEPS={bag:{size:[.8,.18,1.9]},tc:{size:[.8,1.4,.55],solid:1},furnace:{size:[1,1.3,1],solid:1},campfire:{size:[1.1,.4,1.1]},box:{size:[1.2,.75,.7],solid:1},wb:{size:[1.8,.9,.9],solid:1},rt:{size:[1.4,1,.8],solid:1}};
-function planDep(id){const type=ITEMS[id].dep;const a=aim(5);if(!a.point||a.kind==='water'||a.kind===null)return{ok:false,reason:'Look at the ground'};let p=a.point.clone();
+function planDep(id){if(typeof bsPlanDepCore==='function')return bsPlanDepCore(id);const type=ITEMS[id].dep;const a=aim(5);if(!a.point||a.kind==='water'||a.kind===null)return{ok:false,reason:'Look at the ground'};let p=a.point.clone();
   if(a.kind==='piece'&&a.e.kind==='foundation')p.y=S.baseY;else if(a.kind==='piece'||a.kind==='door')return{ok:false,point:p,reason:'Place on the ground or a foundation'};
   if(inMon(p.x,p.z,25))return{ok:false,point:p,reason:'Building blocked (monument)'};
   const onF=cells.has(ck(Math.floor(p.x/3),Math.floor(p.z/3)))&&Math.abs(p.y-S.baseY)<.1;
@@ -1643,7 +1643,7 @@ function removePeer(id){const a=avatars[id];if(a){world.remove(a.obj);delete ava
 function wallBoxAt(key,y){const [ax,gx,gz]=key.split(':');const x=+gx*3,z=+gz*3;return ax==='x'?{minx:x-.15,maxx:x+.15,minz:z,maxz:z+3,miny:y,maxy:y+3}:{minx:x,maxx:x+3,minz:z-.15,maxz:z+.15,miny:y,maxy:y+3}}
 function myBuildData(){return{baseY:S.baseY,pieces:pieces.map(p=>({kind:p.kind,gx:p.gx,gz:p.gz,key:p.key,tier:p.tier,min:p.min,door:p.door?{type:p.door.type,open:p.door.open,lock:p.door.lock}:null})),deps:deps.map(d=>({type:d.type,x:+d.x.toFixed(2),y:+d.y.toFixed(2),z:+d.z.toFixed(2),r:+d.obj.rotation.y.toFixed(2)}))}}
 function buildRemote(owner,d){const old=remoteBases[owner];if(old)world.remove(old.g);const g=new THREE.Group();const bx=[];const y=d.baseY;
-  for(const p of d.pieces||[]){const mat=MAT.tier[p.tier]||MAT.tier.twig;
+  for(const p of d.pieces||[]){const y=(typeof p.by==='number'&&isFinite(p.by))?p.by:d.baseY;const mat=MAT.tier[p.tier]||MAT.tier.twig;
     if(p.kind==='foundation'){const h=y-(p.min-.4);g.add(box(3,h,3,mat,p.gx*3+1.5,y-h/2,p.gz*3+1.5));bx.push({minx:p.gx*3,maxx:p.gx*3+3,minz:p.gz*3,maxz:p.gz*3+3,miny:y-h,maxy:y})}
     else if(p.kind==='roof'){g.add(box(3,.25,3,mat,p.gx*3+1.5,y+3.125,p.gz*3+1.5));bx.push({minx:p.gx*3,maxx:p.gx*3+3,minz:p.gz*3,maxz:p.gz*3+3,miny:y+3,maxy:y+3.25})}
     else{const b=wallBoxAt(p.key,y),ax=p.key[0];const along=(a,c,w)=>ax==='x'?{minx:b.minx,maxx:b.maxx,minz:b.minz+a,maxz:b.minz+a+w,miny:y+c[0],maxy:y+c[1]}:{minx:b.minx+a,maxx:b.minx+a+w,minz:b.minz,maxz:b.maxz,miny:y+c[0],maxy:y+c[1]};
@@ -11796,6 +11796,1330 @@ onHook('loadState',w=>{const x=w&&w.ext&&w.ext.wx;if(!x||typeof WX==='undefined'
   if(typeof applyState==='function')return; // already handled by the saves module
   const s=Array.isArray(x.s)?x.s:[],g=Array.isArray(x.g)?x.g:[];if(!s.length&&!g.length)return;
   try{runHook('netMsg',{k:'w_state',seed:WX.seed,s,g})}catch(e){console.error('savefix: town state',e)}});
+
+/* ================= BASES: MULTIPLE BASES, BUILD ANYWHERE, BAG RESPAWNS ================= */
+// Every connected cluster of foundations is its own base with its own floor height (p.by on every piece, p.bid = base id).
+// The global grid maps (cells/edges/roofs/pieces) still hold ALL pieces, so collision, walls hp/collapse, saves and the
+// AI keep working. Per-base logic (base check, upgrade cost, playerInside, TC panel, raid sim) runs the core functions
+// inside bsWith(base,fn), which temporarily swaps those globals for the base's own cached view.
+// S.baseY / S.tc / S.risk = the "current" base (the one you stand in, else the nearest) for old code paths.
+// Build anywhere: only safeZone(x,z), other players' bases, solid map geometry and steep/uneven ground block foundations.
+// Foundations sit on the support height (terrain OR static map boxes: rooftops, streets, parking decks).
+// Co-op: myBuildData pieces carry by/bid + a bases list; buildRemote (patched) and wlRemoteIndex use per-piece heights.
+// Old messages / saves with a single baseY still work (pieces without `by` use baseY).
+// Public: BAS {bases,meta,cur}, bsBases(), bsBaseOfPiece(p), bsBaseAt(x,z,y), bsWith(base,fn), bsRename(id), BAS_MAX.
+const BAS_MAX=5;
+const BAS={bases:new Map(),meta:{},nextId:1,cur:null,dirty:true,n:-1,scope:null,needRB:false,t:0,ver:0,frame:0,
+  pbox:new WeakSet(),pi:{k:'',v:false},hit:null,panel:null,edit:null};
+const BAS_N=[[1,0],[-1,0],[0,1],[0,-1]];
+function bsEsc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function bsNum(v){return typeof v==='number'&&isFinite(v)}
+
+/* ---- heights ---- */
+function bsKeyY(key){try{for(const c of edgeCells(key)){const f=cells.get(ck(c[0],c[1]));if(f&&bsNum(f.by))return f.by}}catch(e){}return S&&bsNum(S.baseY)?S.baseY:0}
+function bsPieceY(p){if(!p)return S?S.baseY:null;if(bsNum(p.by))return p.by;
+  if(p.kind==='foundation')return S?S.baseY:null;
+  if(p.kind==='roof'){const c=cells.get(ck(p.gx,p.gz));if(c&&c!==p&&bsNum(c.by))return c.by;return S?S.baseY:null}
+  if(p.key)return bsKeyY(p.key);return S?S.baseY:null}
+
+/* ---- base clusters ---- */
+function bsRecompute(){if(BAS.scope||!S)return;BAS.dirty=false;BAS.n=pieces.length;BAS.ver++;
+  const comps=[],seen=new Set();
+  for(const [k,c] of cells){if(seen.has(k)||!c)continue;const comp=[],st=[c];seen.add(k);
+    while(st.length){const f=st.pop();comp.push(f);for(const [dx,dz] of BAS_N){const k2=ck(f.gx+dx,f.gz+dz);if(seen.has(k2))continue;const f2=cells.get(k2);if(f2){seen.add(k2);st.push(f2)}}}
+    comps.push(comp)}
+  comps.sort((a,b)=>b.length-a.length);
+  for(const c of comps)for(const f of c)if(f.bid>0&&f.bid>=BAS.nextId)BAS.nextId=f.bid+1;
+  const used=new Set(),out=new Map();
+  for(const comp of comps){const cnt={};for(const f of comp)if(f.bid>0)cnt[f.bid]=(cnt[f.bid]||0)+1;
+    let id=0,best=0;for(const k in cnt)if(!used.has(+k)&&cnt[k]>best){best=cnt[k];id=+k}
+    if(!id)id=BAS.nextId++;used.add(id);const meta=BAS.meta[id]||(BAS.meta[id]={name:'Base '+id});
+    const ys={};for(const f of comp){const y=bsNum(f.by)?f.by:(S&&bsNum(S.baseY)?S.baseY:0);const k=y.toFixed(3);ys[k]=(ys[k]||0)+1}
+    let y=0,yn=-1;for(const k in ys)if(ys[k]>yn){yn=ys[k];y=+k}
+    const b={id,name:meta.name,meta,y,found:comp,pieces:[],cells:new Map(),edges:new Map(),roofs:new Map(),tc:null,minx:1e9,maxx:-1e9,minz:1e9,maxz:-1e9,cx:0,cz:0};
+    for(const f of comp){f.bid=id;if(!bsNum(f.by))f.by=y;b.cells.set(ck(f.gx,f.gz),f);b.minx=Math.min(b.minx,f.gx*3);b.maxx=Math.max(b.maxx,f.gx*3+3);b.minz=Math.min(b.minz,f.gz*3);b.maxz=Math.max(b.maxz,f.gz*3+3);b.cx+=f.gx*3+1.5;b.cz+=f.gz*3+1.5}
+    b.cx/=comp.length;b.cz/=comp.length;out.set(id,b)}
+  const cellBase=k=>{const f=cells.get(k);return f?out.get(f.bid):null};
+  for(const p of pieces){if(!p)continue;let b=null;
+    if(p.kind==='foundation')b=out.get(p.bid)||null;
+    else if(p.kind==='roof'){const k=ck(p.gx,p.gz);b=cellBase(k);if(b&&roofs.get(k)===p)b.roofs.set(k,p)}
+    else if(p.key){for(const c of edgeCells(p.key)){b=cellBase(ck(c[0],c[1]));if(b)break}if(b&&edges.get(p.key)===p)b.edges.set(p.key,p)}
+    if(!b&&p.bid)b=out.get(p.bid)||null; // unsupported piece waiting to collapse
+    if(b){p.bid=b.id;b.pieces.push(p)}}
+  BAS.bases=new Map([...out].sort((u,v)=>u[0]-v[0]));bsRefreshTc();if(BAS.cur&&!out.has(BAS.cur.id))BAS.cur=null;else if(BAS.cur)BAS.cur=out.get(BAS.cur.id);bsPickCur()}
+function bsBases(){if(BAS.dirty)bsRecompute();return [...BAS.bases.values()]}
+function bsRefreshTc(){for(const b of BAS.bases.values())b.tc=null;
+  for(const d of deps){if(!d||d.type!=='tc')continue;const f=cells.get(ck(Math.floor(d.x/3),Math.floor(d.z/3)));if(!f)continue;const b=BAS.bases.get(f.bid);if(b&&!b.tc&&Math.abs(d.y-b.y)<.6)b.tc=d}}
+function bsBaseOfPiece(p){if(!p)return null;if(BAS.dirty)bsRecompute();return BAS.bases.get(p.bid)||null}
+function bsBaseAt(x,z,y){if(!S||!cells.size)return null;const f=cells.get(ck(Math.floor(x/3),Math.floor(z/3)));if(!f)return null;if(y!=null&&bsNum(f.by)&&(y<f.by-3||y>f.by+6))return null;if(BAS.dirty)bsRecompute();return BAS.bases.get(f.bid)||null}
+function bsBaseOfDep(d){if(!d)return null;return bsBaseAt(d.x,d.z,d.y)}
+function bsNearBase(x,z,maxD){let best=null,bd=maxD==null?1e9:maxD;for(const b of BAS.bases.values()){const dx=Math.max(b.minx-x,0,x-b.maxx),dz=Math.max(b.minz-z,0,z-b.maxz),d=Math.hypot(dx,dz);if(d<bd){bd=d;best=b}}return best}
+function bsBaseOfBag(g){if(!g)return null;return bsBaseAt(g.x,g.z,g.y)||(BAS.dirty?(bsRecompute(),null):null)||bsNearBase(g.x,g.z,10)}
+function bsPickCur(){if(!S||!P||BAS.scope)return;let b=bsBaseAt(P.x,P.z,P.y);if(!b)b=bsNearBase(P.x,P.z);BAS.cur=b||null;
+  S.baseY=b?b.y:null;S.tc=b&&b.tc&&deps.includes(b.tc)?b.tc:null;S.risk=b?bsRisk(b):[]}
+function bsDepsOf(b){return deps.filter(d=>d&&d.x>=b.minx-.6&&d.x<=b.maxx+.6&&d.z>=b.minz-.6&&d.z<=b.maxz+.6&&d.y>=b.y-1.5&&d.y<=b.y+4)}
+function bsRisk(b){if(!b)return[];const m=b.meta||{};if(Array.isArray(m.risk))return m.risk;const x=b.cx,z=b.cz,r=[];const W0=typeof WS0==='number'?WS0:1400;
+  try{if(x<W0&&z<W0&&((typeof isCoast==='function'&&isCoast(x,z))||x<180))r.push('the coast')}catch(e){}
+  try{if(typeof ROAD_X==='number'&&z<W0&&Math.abs(x-ROAD_X)<70)r.push('the road')}catch(e){}
+  try{if(typeof inMon==='function'&&inMon(x,z,150))r.push('the monument')}catch(e){}
+  try{if(typeof inTown==='function'&&inTown(x,z,30))r.push(typeof TOWN!=='undefined'&&TOWN.name?TOWN.name:'the town')}catch(e){}
+  try{if(typeof CITY!=='undefined'&&CITY&&typeof CITY.districtAt==='function'){const d=CITY.districtAt(x,z,20);if(d)r.push(d&&d.name?d.name:'the city')}}catch(e){}
+  m.risk=r;return r}
+
+/* ---- scoped view: run core single-base code against one base ---- */
+function bsWith(b,fn,withDeps){if(!b||BAS.scope===b||!S)return fn();if(BAS.dirty&&!BAS.scope)bsRecompute();
+  const sv={cells,edges,roofs,pieces,deps,y:S.baseY,tc:S.tc,risk:S.risk,scope:BAS.scope};const vp=b.pieces,vn=vp.length;const vd=withDeps?bsDepsOf(b):null,vdn=vd?vd.length:0;
+  cells=b.cells;edges=b.edges;roofs=b.roofs;pieces=vp;if(vd)deps=vd;S.baseY=b.y;S.tc=b.tc&&sv.deps.includes(b.tc)?b.tc:null;S.risk=bsRisk(b);BAS.scope=b;
+  try{return fn()}finally{const np=pieces,nd=deps;cells=sv.cells;edges=sv.edges;roofs=sv.roofs;pieces=sv.pieces;deps=sv.deps;S.baseY=sv.y;S.tc=sv.tc;S.risk=sv.risk;BAS.scope=sv.scope;
+    if(np!==vp||vp.length!==vn){const keep=new Set(np),gone=new Set(vp.slice(0,vn).filter(p=>!keep.has(p))),all=new Set(pieces);pieces=pieces.filter(p=>!gone.has(p)).concat(np.filter(p=>!all.has(p)));BAS.dirty=true}
+    if(vd&&(nd!==vd||vd.length!==vdn)){const keep=new Set(nd),gone=new Set(vd.slice(0,vdn).filter(d=>!keep.has(d))),all=new Set(deps);deps=deps.filter(d=>!gone.has(d)).concat(nd.filter(d=>!all.has(d)))}
+    if(BAS.needRB&&!BAS.scope){BAS.needRB=false;rebuildBoxes()}}}
+
+/* ---- placement helpers ---- */
+function bsMapBox(b){return !!(b&&(b.mon||b.wxs)&&!b.rb)}
+// highest walkable surface (terrain or static map geometry) at x,z not above lim
+function bsSurf(x,z,lim){let g=groundH(x,z);for(const b of nearBoxes(x,z,.05)){if(!bsMapBox(b))continue;if(x>=b.minx&&x<=b.maxx&&z>=b.minz&&z<=b.maxz&&b.maxy<=lim&&b.maxy>g)g=b.maxy}return g}
+function bsSamples(gx,gz,fn){const o=[];for(const [a,c] of [[.15,.15],[2.85,.15],[.15,2.85],[2.85,2.85],[1.5,1.5]])o.push(fn(gx*3+a,gz*3+c));return o}
+function bsBlocked(gx,gz,y0,y1){const x0=gx*3+.2,x1=gx*3+2.8,z0=gz*3+.2,z1=gz*3+2.8;
+  for(const b of nearBoxes(gx*3+1.5,gz*3+1.5,3)){if(!b||BAS.pbox.has(b)||b.rb)continue;if(b.maxx<=x0||b.minx>=x1||b.maxz<=z0||b.minz>=z1)continue;if(b.maxy>y0&&b.miny<y1)return bsMapBox(b)?'Blocked by a structure':'Something is in the way'}
+  const cx=gx*3+1.5,cz=gz*3+1.5;
+  if(nearEnts(cx,cz,3).some(e=>e&&e.solid&&Math.abs(e.x-cx)<1.5+(e.r||0)&&Math.abs(e.z-cz)<1.5+(e.r||0)&&(!bsNum(e.y)||(e.y<y1&&e.y+(e.ph||2)>y0-.4))))return 'Something is in the way';
+  return null}
+function bsRemoteNear(gx,gz){const m=1.5,x0=gx*3-m,x1=gx*3+3+m,z0=gz*3-m,z1=gz*3+3+m;
+  for(const k in remoteBases){const B=remoteBases[k];if(!B||!B.bx)continue;for(const b of B.bx)if(b.maxx>x0&&b.minx<x1&&b.maxz>z0&&b.minz<z1)return k}return null}
+function bsSafe(x,z){if(typeof safeZone!=='function')return false;try{return !!safeZone(x,z)}catch(e){return false}}
+function bsSafeCell(gx,gz){for(const [a,c] of [[0,0],[3,0],[0,3],[3,3],[1.5,1.5]])if(bsSafe(gx*3+a,gz*3+c))return true;return false}
+
+/* ---- planPiece (replaces the whole old chain: monument / town / landmark / city / camp blocks) ---- */
+function bsPlanFoundation(a,kind){const p=a.point;const gx=Math.floor(p.x/3),gz=Math.floor(p.z/3);
+  const fail=(reason,y,min)=>({ok:false,reason,kind,gx,gz,y:bsNum(y)?y:p.y,min});
+  const here=cells.get(ck(gx,gz));if(here)return fail('Already a foundation here',bsPieceY(here));
+  if(bsSafeCell(gx,gz))return fail('Building blocked (safe zone)');
+  if(bsRemoteNear(gx,gz))return fail('Too close to another player\'s base');
+  if(BAS.dirty)bsRecompute();
+  const nb=new Map();for(const [dx,dz] of BAS_N){const f=cells.get(ck(gx+dx,gz+dz));if(f){const b=BAS.bases.get(f.bid);if(b)nb.set(b.id,b)}}
+  let top,min,join=0,merge=[];
+  if(nb.size){const arr=[...nb.values()].sort((a,b)=>b.pieces.length-a.pieces.length);const y0=arr[0].y;
+    if(arr.some(b=>Math.abs(b.y-y0)>.05))return fail('Would join two bases at different heights',y0);
+    top=y0;join=arr[0].id;merge=arr.slice(1).map(b=>b.id);
+    if(Math.max(...bsSamples(gx,gz,(x,z)=>groundH(x,z)))>top+.1)return fail('Ground too high',top);
+    min=Math.min(...bsSamples(gx,gz,(x,z)=>bsSurf(x,z,top+.05)));if(min<top-4.5)return fail('Too far above the ground',top,min)}
+  else{if(BAS.bases.size>=BAS_MAX)return fail(`Base limit reached (${BAS_MAX}). Extend a base or demolish one`);
+    const sv=bsSamples(gx,gz,(x,z)=>bsSurf(x,z,p.y+.35));const mx=Math.max(...sv);min=Math.min(...sv);
+    if(mx-min>3)return fail('Too steep or uneven here',mx+.35,min);if(mx<.3)return fail('Can\'t build in water',mx+.35,min);top=mx+.35}
+  const ob=bsBlocked(gx,gz,top+.05,top+2.8);if(ob)return fail(ob,top,min);
+  return{ok:true,kind,gx,gz,y:top,min,join,merge}}
+function bsPlanRoof(kind){const {o,d}=aimRay();const cands=[];let a=null;try{a=aim(7)}catch(e){}
+  if(a&&(a.kind==='piece'||a.kind==='door')&&a.e){const b=bsBaseOfPiece(a.e);if(b)cands.push(b)}
+  const pb=bsBaseAt(P.x,P.z,P.y);if(pb)cands.push(pb);if(BAS.cur)cands.push(BAS.cur);
+  for(const b of [...BAS.bases.values()].sort((u,v)=>dist2(u.cx,u.cz,P.x,P.z)-dist2(v.cx,v.cz,P.x,P.z)))cands.push(b);
+  let first=null;const tried=new Set();
+  for(const b of cands){if(tried.has(b.id))continue;tried.add(b.id);const ty=b.y+3;let gx,gz;const t=Math.abs(d.y)>1e-3?(ty-o.y)/d.y:-1;
+    if(t>0&&t<9){gx=Math.floor((o.x+d.x*t)/3);gz=Math.floor((o.z+d.z*t)/3)}else{gx=Math.floor(P.x/3);gz=Math.floor(P.z/3)}
+    const inB=(x,z)=>{const f=cells.get(ck(x,z));return !!f&&f.bid===b.id};
+    if(!inB(gx,gz)){const px=Math.floor(P.x/3),pz=Math.floor(P.z/3);if(inB(px,pz)&&!roofs.has(ck(px,pz))){gx=px;gz=pz}}
+    let r;if(!inB(gx,gz))r={ok:false,reason:'Roofs go over foundations',kind,gx,gz,y:ty};
+    else if(roofs.has(ck(gx,gz)))r={ok:false,reason:'Already has a roof',kind,gx,gz,y:ty};
+    else if(!edgesOf(gx,gz).some(([k])=>edges.has(k)))r={ok:false,reason:'Needs a wall to support it',kind,gx,gz,y:ty};
+    else return{ok:true,kind,gx,gz,y:ty};
+    if(!first||(first.reason==='Roofs go over foundations'&&r.reason!==first.reason))first=r}
+  return first||{ok:false,reason:'Place a foundation first',kind}}
+function bsPlanEdge(a,kind){const p=a.point;const gx=Math.floor(p.x/3),gz=Math.floor(p.z/3);
+  const fx=p.x/3-gx,fz=p.z/3-gz;const opts=[[fx,'x:'+gx+':'+gz],[1-fx,'x:'+(gx+1)+':'+gz],[fz,'z:'+gx+':'+gz],[1-fz,'z:'+gx+':'+(gz+1)]].sort((u,v)=>u[0]-v[0]);
+  let key=null;for(const [,k] of opts){if(edgeCells(k).some(c=>cells.has(ck(c[0],c[1])))){key=k;break}}
+  if(!key)return{ok:false,reason:'Walls go on foundation edges',kind,y:p.y};const y=bsKeyY(key);
+  if(Math.abs(p.y-(y+1.5))>5)return{ok:false,reason:'Aim at the foundation edge',kind,key,y};
+  if(edges.has(key))return{ok:false,reason:'Already a wall here',kind,key,y};
+  const wb=wallBox(key);if(P.x>wb.minx-.3&&P.x<wb.maxx+.3&&P.z>wb.minz-.3&&P.z<wb.maxz+.3&&P.y<wb.maxy&&P.y>wb.miny-1.8)return{ok:false,reason:'You\'re in the way',kind,key,y};
+  return{ok:true,kind,key,y}}
+function bsPlanPiece(){const kind=S.piece;if(BAS.dirty)bsRecompute();
+  if(kind==='roof'&&cells.size)return bsPlanRoof(kind);
+  const a=aim(7);if(!a.kind||a.kind==='water'||!a.point)return{ok:false,reason:'Look at the ground'};
+  if(kind==='foundation')return bsPlanFoundation(a,kind);
+  const gx=Math.floor(a.point.x/3),gz=Math.floor(a.point.z/3);
+  if(!cells.size)return{ok:false,reason:'Place a foundation first',kind,gx,gz,y:a.point.y};
+  if(kind==='roof')return bsPlanRoof(kind);
+  return bsPlanEdge(a,kind)}
+planPiece=function(){return bsPlanPiece()};
+wallBox=function(key){return wallBoxAt(key,bsKeyY(key))};
+
+placePiece=function(){const pl=planPiece();if(!pl||!pl.ok){feedMsg(pl&&pl.reason||'Can\'t build here');return}const cost=(TIER.twig&&TIER.twig.cost&&TIER.twig.cost.wood)||50;
+  if(!has('wood',cost)){feedMsg('Need '+cost+' wood');return}pay({wood:cost});if(BAS.dirty)bsRecompute();let p;
+  if(pl.kind==='foundation'){let bid=pl.join||0;const isNew=!bid;if(isNew){bid=BAS.nextId++;BAS.meta[bid]={name:'Base '+bid}}
+    p={kind:'foundation',gx:pl.gx,gz:pl.gz,tier:'twig',min:pl.min,by:pl.y,bid};cells.set(ck(pl.gx,pl.gz),p);addPiece(p);
+    for(const id of pl.merge||[])for(const q of pieces)if(q.bid===id)q.bid=bid;
+    if(P.x>pl.gx*3-.3&&P.x<pl.gx*3+3.3&&P.z>pl.gz*3-.3&&P.z<pl.gz*3+3.3&&P.y<pl.y&&P.y>pl.y-3)P.y=pl.y;
+    BAS.dirty=true;bsRecompute();
+    if(isNew){const b=BAS.bases.get(bid);const risky=b?bsRisk(b):[];const nb=BAS.bases.size;
+      if(nb>1)feedMsg(`New base started: ${b?b.name:'Base '+bid} (${nb}/${BAS_MAX})`);
+      if(risky.length)tip('badspot','Risky location','You\'re building close to <b>'+risky.join(' and ')+'</b>. That is allowed, but busy areas mean more people walk past and see your base.',true);
+      else if(nb===1)tip('goodspot','Nice spot','Away from the coast, roads and monuments. Now close it in: walls, a doorway and a roof.',true);
+      if(nb===2)tip('bs_multi','A second base','You can run up to <b>'+BAS_MAX+' bases</b> at once. Each one needs its own Tool Cupboard for upkeep, and a sleeping bag inside lets you respawn there. Press <b>M</b> to see and rename your bases.',true)}}
+  else if(pl.kind==='roof'){const f=cells.get(ck(pl.gx,pl.gz));p={kind:'roof',gx:pl.gx,gz:pl.gz,tier:'twig',by:f?bsPieceY(f):pl.y-3,bid:f?f.bid:0};roofs.set(ck(pl.gx,pl.gz),p);addPiece(p)}
+  else{let bid=0;for(const c of edgeCells(pl.key)){const f=cells.get(ck(c[0],c[1]));if(f){bid=f.bid;break}}p={kind:pl.kind,key:pl.key,tier:'twig',by:bsKeyY(pl.key),bid};edges.set(pl.key,p);addPiece(p)}
+  BAS.dirty=true;sfx('thud');checkObjective()};
+
+/* ---- deployables: core planDep is redirected here (patch): no monument block, one TC per base, safe zones ---- */
+function bsPlanDepCore(id){const type=ITEMS[id].dep;const a=aim(5);if(!a.point||a.kind==='water'||a.kind===null)return{ok:false,reason:'Look at the ground'};const p=a.point.clone();let f=null;
+  if(a.kind==='piece'&&a.e.kind==='foundation'){f=a.e;p.y=bsPieceY(f)}else if(a.kind==='piece'||a.kind==='door')return{ok:false,point:p,reason:'Place on the ground or a foundation'};
+  if(bsSafe(p.x,p.z))return{ok:false,point:p,reason:'Building blocked (safe zone)'};
+  const c=f||cells.get(ck(Math.floor(p.x/3),Math.floor(p.z/3)));const onF=!!c&&Math.abs(p.y-bsPieceY(c))<.1;
+  if(type==='tc'&&!onF)return{ok:false,point:p,reason:'The TC must go on a foundation inside your base'};
+  if(type==='tc'){if(BAS.dirty)bsRecompute();bsRefreshTc();const b=BAS.bases.get(c.bid);if(b&&b.tc)return{ok:false,point:p,reason:'This base already has a TC'}}
+  if(!onF)p.y=a.kind==='terrain'?groundH(p.x,p.z):Math.max(groundH(p.x,p.z),supportH(p.x,p.z,p.y-.1,.02));
+  if(dist2(p.x,p.z,P.x,P.z)<.7)return{ok:false,point:p,reason:'Too close to you'};
+  return{ok:true,point:p,onF}}
+
+/* ---- core wrappers ---- */
+{const _ap=addPiece;addPiece=function(p){if(!p||typeof p!=='object')return _ap.apply(this,arguments);const y=bsPieceY(p);if(bsNum(y))p.by=y;const sv=S.baseY;if(bsNum(p.by))S.baseY=p.by;let r;
+  try{r=_ap.apply(this,arguments)}finally{S.baseY=sv;BAS.dirty=true}try{for(const b of p.boxes||[])BAS.pbox.add(b)}catch(e){}return r}}
+{const _pd=placeDoor;placeDoor=function(){let y=null;try{const a=aim(4);if(a&&(a.kind==='piece'||a.kind==='door')&&a.e)y=bsPieceY(a.e)}catch(e){}if(!bsNum(y))return _pd.apply(this,arguments);
+  const sv=S.baseY;S.baseY=y;try{return _pd.apply(this,arguments)}finally{S.baseY=sv}}}
+{const _rb=rebuildBoxes;rebuildBoxes=function(){BAS.ver++;if(BAS.scope){BAS.needRB=true;return}return _rb.apply(this,arguments)}}
+{const _bc=baseCheck;baseCheck=function(b){if(BAS.scope&&(!b||b===BAS.scope||b===BAS.scope.id))return _bc.call(this);if(BAS.dirty)bsRecompute();
+  let B=b&&typeof b==='object'?b:(b?BAS.bases.get(+b):null);if(!B)B=BAS.cur||bsNearBase(P?P.x:0,P?P.z:0);if(!B)return _bc.call(this);return bsWith(B,()=>_bc.call(this))}}
+{const _uc=upgradeCost;upgradeCost=function(t,b){if(BAS.scope&&!b)return _uc.call(this,t);if(BAS.dirty)bsRecompute();let B=b&&typeof b==='object'?b:(b?BAS.bases.get(+b):null);if(!B)B=BAS.cur;
+  if(!B)return _uc.call(this,t);return bsWith(B,()=>_uc.call(this,t))}}
+{const _pi=playerInside;playerInside=function(){if(!S||!P||!cells.size)return false;if(BAS.scope)return _pi.call(this);
+  const key=BAS.ver+'|'+BAS.frame+'|'+P.x+'|'+P.y+'|'+P.z;if(BAS.pi.k===key)return BAS.pi.v;let v=false;
+  const f=cells.get(ck(Math.floor(P.x/3),Math.floor(P.z/3)));if(f){if(BAS.dirty)bsRecompute();const b=BAS.bases.get(f.bid);v=b?!!bsWith(b,()=>_pi.call(this)):false}
+  BAS.pi={k:key,v};return v}}
+{const _ou=openUpgrade;openUpgrade=function(p){const b=p&&pieces.includes(p)?bsBaseOfPiece(p):null;const r=bsWith(b,()=>_ou.apply(this,arguments));
+  try{if(b&&p&&pieces.includes(p))$('#panelBody').insertAdjacentHTML('afterbegin',`<div class="kv"><span>Base</span><div><b>${bsEsc(b.name)}</b> · ${b.pieces.length} pieces · floor ${b.y.toFixed(1)} m${BAS.bases.size>1?' · upgrade-all only affects this base':''}</div></div>`)}catch(e){}return r}}
+{const _ua=upgradeAll;upgradeAll=function(t){const p=upPiece&&pieces.includes(upPiece)?upPiece:null;if(BAS.dirty)bsRecompute();const b=p?bsBaseOfPiece(p):BAS.cur;if(!p&&b)upPiece=b.pieces[0]||null;
+  return bsWith(b,()=>_ua.apply(this,arguments))}}
+function bsTcOf(){return curDep&&curDep.type==='tc'&&deps.includes(curDep)?curDep:S.tc}
+function bsWithTc(d,fn,withDeps){const b=d?bsBaseOfDep(d):BAS.cur;return bsWith(b,()=>{const st=S.tc;if(d)S.tc=d;try{return fn()}finally{S.tc=st}},withDeps)}
+{const _rtc=renderTC;renderTC=function(){const d=bsTcOf();if(!d)return;const r=bsWithTc(d,()=>_rtc.apply(this,arguments));try{bsTcExtra(d)}catch(e){console.error('bases: tc panel',e)}return r}}
+{const _ta=tcAdd;tcAdd=function(){const d=bsTcOf();if(!d)return;return bsWithTc(d,()=>_ta.apply(this,arguments))}}
+{const _sr=simulateRaid;simulateRaid=function(){if(BAS.dirty)bsRecompute();const pOpen=!$('#panel').classList.contains('hidden');const d=pOpen&&curDep&&curDep.type==='tc'&&deps.includes(curDep)?curDep:null;
+  const b=d?bsBaseOfDep(d):BAS.cur;if(!b){feedMsg('Build a base first');return}
+  const r=bsWith(b,()=>{const st=S.tc;if(d)S.tc=d;try{return _sr.apply(this,arguments)}finally{S.tc=st}},true);
+  try{if(BAS.bases.size>1)$('#raidBody').insertAdjacentHTML('afterbegin',`<div class="lab" style="margin-bottom:6px">Base: <b>${bsEsc(b.name)}</b></div>`)}catch(e){}return r}}
+if(typeof wlRemove==='function'){const _wr=wlRemove;wlRemove=function(){const r=_wr.apply(this,arguments);BAS.dirty=true;return r}}
+
+/* ---- walls module: soft side uses the hit piece's own base centre; remote bases per-piece heights ---- */
+if(typeof wlCentre==='function'){const _wc=wlCentre;wlCentre=function(){const p=BAS.hit;const b=p&&p.bid?bsBaseOfPiece(p):null;if(!b)return _wc.apply(this,arguments);
+  if(b.tc&&deps.includes(b.tc))return{x:b.tc.x,z:b.tc.z};return{x:b.cx,z:b.cz}}}
+if(typeof HIT_EXT!=='undefined'&&HIT_EXT)for(const k of ['piece','door','rpiece','rdoor']){const _h=HIT_EXT[k];if(typeof _h!=='function')continue;
+  HIT_EXT[k]=function(a){const rem=a&&(a.kind==='rpiece'||a.kind==='rdoor');BAS.hit=rem?null:(a&&a.e)||null;let rb=null,oc=null;
+    if(rem&&a.e&&a.e.cen&&typeof WL!=='undefined'&&WL.rb&&WL.rb[a.owner]){rb=WL.rb[a.owner];oc=rb.cen;rb.cen=a.e.cen}
+    try{return _h.apply(this,arguments)}finally{BAS.hit=null;if(rb)rb.cen=oc}}}
+if(typeof wlRemoteIndex==='function'&&typeof WL!=='undefined')wlRemoteIndex=function(owner,d){if(WL.rov[owner]){world.remove(WL.rov[owner]);delete WL.rov[owner]}for(const k in WL.est)if(k.indexOf(owner+'|')===0)delete WL.est[k];
+  if(!d||!Array.isArray(d.pieces)){delete WL.rb[owner];return}const y0=bsNum(d.baseY)?d.baseY:null;const yOf=pd=>bsNum(pd.by)?pd.by:y0;
+  const gid=pd=>pd&&pd.bid!=null?String(pd.bid):'0';const grp={};
+  for(const pd of d.pieces)if(pd&&pd.kind==='foundation'&&yOf(pd)!==null){const g=grp[gid(pd)]||(grp[gid(pd)]={x:0,z:0,n:0,cells:new Set(),tc:null});g.x+=pd.gx*3+1.5;g.z+=pd.gz*3+1.5;g.n++;g.cells.add(pd.gx+','+pd.gz)}
+  const tcs=(d.deps||[]).filter(q=>q&&q.type==='tc');for(const q of tcs){const k=Math.floor(q.x/3)+','+Math.floor(q.z/3);for(const g of Object.values(grp))if(!g.tc&&g.cells.has(k))g.tc={x:q.x,z:q.z}}
+  const gl=Object.values(grp);if(gl.length===1&&!gl[0].tc&&tcs.length)gl[0].tc={x:tcs[0].x,z:tcs[0].z}; // old single-base behaviour
+  const cenOf=g=>g?(g.tc||(g.n?{x:g.x/g.n,z:g.z/g.n}:null)):null;const list=[];let g=null;
+  for(const pd of d.pieces){if(!pd||!WL_HP[pd.tier])continue;const y=yOf(pd);if(y===null)continue;const all=wlPieceBoxes(pd,y);const boxes=all.filter(b=>!b.gap),gap=all.find(b=>b.gap)||null;if(!boxes.length)continue;
+    const e={pid:wlPid(pd),pd,boxes,gap,c:wlCtr(boxes),cen:cenOf(grp[gid(pd)])};list.push(e);
+    const st=pd.hp>=0?wlStage(pd.hp,WL_HP[pd.tier]):0;const dst=pd.door&&pd.door.hp>=0&&gap&&!pd.door.open?wlStage(pd.door.hp,WL_DOORHP[pd.door.type]||200):0;
+    if(st||dst){g=g||new THREE.Group();if(st)for(const b of boxes)g.add(wlOvMesh(b,st));if(dst)g.add(wlOvMesh({minx:gap.minx,maxx:gap.maxx,miny:gap.miny,maxy:gap.maxy,minz:gap.minz,maxz:gap.maxz},dst))}}
+  if(!list.length&&y0===null){delete WL.rb[owner];return}
+  WL.rb[owner]={list,cen:cenOf(gl[0])};if(g){world.add(g);WL.rov[owner]=g}};
+
+/* ---- co-op build sync: per-piece heights + bases list (old receivers still read baseY) ---- */
+{const _mbd=myBuildData;myBuildData=function(){const d=_mbd.apply(this,arguments);try{if(BAS.dirty)bsRecompute();
+  d.pieces.forEach((q,i)=>{const p=pieces[i];if(!p||!q)return;const y=bsPieceY(p);if(bsNum(y))q.by=+y.toFixed(3);if(p.bid)q.bid=p.bid});
+  const bl=[...BAS.bases.values()];d.bases=bl.map(b=>({id:b.id,name:b.name,y:+b.y.toFixed(2)}));
+  const b0=pieces.length?BAS.bases.get(pieces[0].bid):null;if(b0)d.baseY=b0.y;else if(bl.length)d.baseY=bl[0].y}catch(e){console.error('bases: build data',e)}return d}}
+function bsRemoteLabels(d){const grp={};const names={};for(const b of Array.isArray(d.bases)?d.bases:[])if(b&&b.id!=null)names[String(b.id)]=String(b.name||'').slice(0,24);
+  for(const pd of d.pieces||[])if(pd&&pd.kind==='foundation'){const k=pd.bid!=null?String(pd.bid):'0';const g=grp[k]||(grp[k]={x:0,z:0,n:0,name:names[k]||''});g.x+=pd.gx*3+1.5;g.z+=pd.gz*3+1.5;g.n++}
+  return Object.values(grp).map(g=>({x:g.x/g.n,z:g.z/g.n,n:g.n,name:g.name}))}
+{const _brm=buildRemote;buildRemote=function(owner,d){const r=_brm.apply(this,arguments);try{const rb=remoteBases[owner];if(rb&&d)rb.bsl=bsRemoteLabels(d)}catch(e){}return r}}
+
+/* ---- saves: all bases (per-piece by/bid ride along through savPrims) + names; old single-baseY saves load ---- */
+if(typeof savBaseState==='function'){const _sb=savBaseState;savBaseState=function(){const r=_sb.apply(this,arguments);try{if(BAS.dirty)bsRecompute();const bl=[...BAS.bases.values()];
+  r.v=2;r.bases=bl.map(b=>({id:b.id,name:b.name,y:b.y,risk:Array.isArray(b.meta.risk)?b.meta.risk.slice(0,6):null}));r.nextId=BAS.nextId;
+  if(bl.length&&!bsNum(r.baseY))r.baseY=bl[0].y}catch(e){console.error('bases: save',e)}return r}}
+if(typeof savRestoreBase==='function'){const _sr2=savRestoreBase;savRestoreBase=function(b){try{if(b&&typeof b==='object'){
+    if(Array.isArray(b.bases))for(const m of b.bases){if(!m||!(+m.id>0))continue;const id=+m.id;BAS.meta[id]={name:String(m.name||('Base '+id)).replace(/[<>]/g,'').slice(0,24)};if(Array.isArray(m.risk))BAS.meta[id].risk=m.risk.filter(x=>typeof x==='string').slice(0,6);BAS.nextId=Math.max(BAS.nextId,id+1)}
+    if(+b.nextId>0)BAS.nextId=Math.max(BAS.nextId,+b.nextId|0);
+    // old format: one baseY for everything. Make sure the core restore has a height to work with.
+    if(!bsNum(+b.baseY)&&Array.isArray(b.pieces)){const f=b.pieces.find(q=>q&&bsNum(q.by));if(f)b.baseY=f.by}}}catch(e){console.error('bases: restore meta',e)}
+  const r=_sr2.apply(this,arguments);BAS.dirty=true;try{bsRecompute();bsPickCur()}catch(e){console.error('bases: restore',e)}return r}}
+
+/* ---- sleeping bags: respawn menu shows each bag's base; respawn on the bag's real floor height ---- */
+function bsDecorateSpawns(){if(!S||!P||P.alive)return;const box=$('#dSpawns');if(!box||typeof box.querySelectorAll!=='function')return;if(BAS.dirty)bsRecompute();
+  const btns=Array.from(box.querySelectorAll('button')||[]);const bagBtns=[],other=[];let beach=null;
+  for(const bt of btns){const m=/respawn\((-?\d+)\)/.exec(String(bt.getAttribute&&bt.getAttribute('onclick')||''));if(!m){other.push(bt);continue}const i=+m[1];
+    if(i===-1){beach=bt;continue}if(i<0){other.push(bt);continue}const g=S.bags[i];if(!g){other.push(bt);continue}const b=bsBaseOfBag(g);
+    const sp=bt.querySelector&&bt.querySelector('span');if(sp)sp.innerHTML=bsEsc(g.name)+(b?` <small style="opacity:.75">· ${bsEsc(b.name)}</small>`:(isCoast(g.x,g.z)?' (beach)':' <small style="opacity:.6">· outside</small>'));
+    bagBtns.push({bt,b,i})}
+  if(!bagBtns.length)return;bagBtns.sort((u,v)=>(u.b?0:1)-(v.b?0:1)||(u.b&&v.b?u.b.id-v.b.id:0)||u.i-v.i);
+  for(const o of bagBtns)box.appendChild(o.bt);for(const o of other)box.appendChild(o)}
+{const _rs=renderSpawns;renderSpawns=function(){const r=_rs.apply(this,arguments);try{bsDecorateSpawns()}catch(e){console.error('bases: spawns',e)}return r}}
+{const _rsp=respawn;respawn=function(i){const g=typeof i==='number'&&i>=0&&S&&S.bags?S.bags[i]:null;const was=!!(P&&P.alive);const r=_rsp.apply(this,arguments);
+  try{if(g&&P&&P.alive&&!was&&bsNum(g.y)){let y=supportH(P.x,P.z,g.y+.6);if(y<g.y-1){P.x=g.x;P.z=g.z;y=supportH(P.x,P.z,g.y+.6)}if(Math.abs(P.y-y)>.05){P.y=y;P.vy=0;P.airPeak=P.y}
+    const b=bsBaseOfBag(g);if(b)feedMsg('You wake up at '+g.name+' · '+b.name)}}catch(e){console.error('bases: respawn',e)}return r}}
+
+/* ---- per-tick: clusters, current base (S.baseY/S.tc/S.risk), upkeep for every base's TC ---- */
+onHook('anyTick',dt=>{if(!S||!P)return;BAS.frame++;if(BAS.dirty||pieces.length!==BAS.n)bsRecompute();
+  BAS.t-=dt;if(BAS.t<=0){BAS.t=.15;bsRefreshTc();bsPickCur()}
+  for(const b of BAS.bases.values()){const d=b.tc;if(!d||d===S.tc||!d.store||!Object.values(d.store).some(v=>v>0))continue;d._u=(d._u||0)+dt;if(d._u>3){d._u=0;
+    if(!deps.includes(d))continue;const m=bsWith(b,()=>upkeepMat());if(d.store[m]>0)d.store[m]--}}});
+onHook('newGame',()=>{BAS.bases=new Map();BAS.meta={};BAS.nextId=1;BAS.cur=null;BAS.dirty=true;BAS.n=-1;BAS.scope=null;BAS.needRB=false;BAS.pi={k:'',v:false};BAS.hit=null;BAS.edit=null});
+
+/* ---- UI: bases list on the map (rename, piece counts, TC status), labels on the big map, TC panel header ---- */
+{const st=document.createElement('style');st.textContent=`#bsPanel{width:240px;max-height:640px;overflow:auto;font-size:13px;line-height:1.35;text-align:left}
+#bsPanel .bsRow{background:rgba(255,255,255,.05);padding:6px 8px;margin-bottom:6px;border-left:3px solid #e0a040}#bsPanel .bsRow.cur{border-left-color:#3fb0ff}
+#bsPanel .bsRow b{font-size:14px}#bsPanel .lab{font-size:12px}#bsPanel input,.bsIn{width:150px;background:#1c1b19;color:#ece6d6;border:1px solid #6a6458;padding:2px 4px;font:inherit}
+#bsPanel .bsBag{font-size:12px;color:#ffb3a3;margin-top:2px}#bsPanel .mini{padding:1px 6px;font-size:11px;margin-left:4px}`;document.head.appendChild(st)}
+function bsEnsurePanel(){if(BAS.panel)return BAS.panel;try{const bd=document.querySelector('#mapov .bd');if(!bd||typeof bd.appendChild!=='function')return null;const el=document.createElement('div');el.id='bsPanel';bd.appendChild(el);
+  if(bd.style){bd.style.flexWrap='wrap';bd.style.gap='14px'}BAS.panel=el;return el}catch(e){return null}}
+function bsTcText(b){const d=b.tc;if(!d||!deps.includes(d))return '<span class="warn">no TC</span>';const st=d.store||{};const n=['wood','stone','metal_frag'].map(k=>st[k]?st[k]+' '+(ITEMS[k]?ITEMS[k].n:k):'').filter(Boolean);
+  return n.length?'<span class="good">TC stocked</span> ('+n.join(', ')+')':'<span class="warn">TC empty</span>'}
+function bsBagsIn(b){const o=[];(S.bags||[]).forEach((g,i)=>{if(bsBaseOfBag(g)===b)o.push([g,i])});return o}
+function bsRenderPanel(){const el=bsEnsurePanel();if(!el||!S||!P)return;if(BAS.dirty)bsRecompute();const bl=[...BAS.bases.values()];
+  let h=`<div class="sec">Your bases (${bl.length}/${BAS_MAX})</div>`;
+  if(!bl.length)h+='<div class="lab">No bases yet. Place a foundation anywhere outside safe zones with the Building Plan. Separate foundation clusters become separate bases.</div>';
+  for(const b of bl){let chk=null;try{chk=baseCheck(b)}catch(e){}const dd=Math.round(dist2(P.x,P.z,b.cx,b.cz));
+    h+=`<div class="bsRow ${BAS.cur===b?'cur':''}"><div><b data-bsname="${b.id}">${bsEsc(b.name)}</b><button class="btn sm gray mini" onclick="bsRename(${b.id})">Rename</button></div>
+      <div class="lab">${b.pieces.length} pieces · floor ${b.y.toFixed(1)} m · ${dd} m away</div><div class="lab">${bsTcText(b)}${chk?` · weakest ${TIER[chk.minTier]?TIER[chk.minTier].n:'?'}${chk.gaps?` · ${chk.gaps} gap(s)`:''}${chk.noRoof?` · ${chk.noRoof} unroofed`:''}`:''}</div>`;
+    for(const [g,i] of bsBagsIn(b)){const cd=Math.max(0,(g.ready||0)-S.time);h+=`<div class="bsBag">▪ <span data-bsbag="${i}">${bsEsc(g.name)}</span>${cd>0?` (${Math.ceil(cd)}s)`:''}<button class="btn sm gray mini" onclick="bsRenameBag(${i})">Rename</button></div>`}
+    h+='</div>'}
+  const rem=[];for(const k in remoteBases){const rb=remoteBases[k];if(!rb||!rb.bsl||!rb.bsl.length)continue;const who=(NET.names&&NET.names[k])||(String(k).indexOf('off:')===0?String(k).slice(4)+' (offline)':'Teammate');
+    rem.push(`<div class="lab">${bsEsc(who)}: ${rb.bsl.map(l=>bsEsc(l.name||'base')).join(', ')}</div>`)}
+  if(rem.length)h+=`<div class="sec" style="margin-top:8px">Other players</div>${rem.join('')}`;
+  h+=`<div class="lab" style="margin-top:8px">Sleeping bags inside a base show up in the respawn menu under that base's name.</div>`;el.innerHTML=h}
+function bsSetName(id,v){v=String(v||'').replace(/[<>]/g,'').trim().slice(0,24);BAS.edit=null;if(v){const m=BAS.meta[id]||(BAS.meta[id]={});m.name=v;const b=BAS.bases.get(+id);if(b)b.name=v;
+  if(NET.role&&typeof NET.buildT==='number')NET.buildT=Math.min(NET.buildT,.2)}bsRefreshUi()}
+function bsSetBagName(i,v){v=String(v||'').replace(/[<>]/g,'').trim().slice(0,24);BAS.edit=null;const g=S.bags[i];if(g&&v)g.name=v;bsRefreshUi()}
+function bsRefreshUi(){try{if(!$('#mapov').classList.contains('hidden')){bsRenderPanel();drawBigMap()}}catch(e){}try{if(!$('#panel').classList.contains('hidden')&&curDep&&curDep.type==='tc')renderTC()}catch(e){}}
+function bsInlineEdit(sel,val,done){const els=document.querySelectorAll(sel);if(!els||!els.length)return false;const el=els[els.length-1];const inp=document.createElement('input');inp.className='bsIn';inp.maxLength=24;inp.value=val;
+  let fin=false;const commit=ok=>{if(fin)return;fin=true;done(ok?inp.value:'')};inp.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Enter')commit(true);else if(e.key==='Escape')commit(false)});inp.addEventListener('blur',()=>commit(true));
+  el.replaceWith(inp);inp.focus();inp.select();return true}
+function bsRename(id){const b=BAS.bases.get(+id);if(!b)return;if(!bsInlineEdit(`[data-bsname="${b.id}"]`,b.name,v=>bsSetName(b.id,v))){const v=typeof prompt==='function'?prompt('Base name',b.name):null;if(v!=null)bsSetName(b.id,v)}}
+function bsRenameBag(i){const g=S.bags[i];if(!g)return;if(!bsInlineEdit(`[data-bsbag="${i}"]`,g.name,v=>bsSetBagName(i,v))){const v=typeof prompt==='function'?prompt('Bag name',g.name):null;if(v!=null)bsSetBagName(i,v)}}
+function bsUpgradeBase(id,t){if(BAS.dirty)bsRecompute();const b=BAS.bases.get(+id);if(!b||!TIER[t])return;const [k]=Object.keys(TIER[t].cost);const c=upgradeCost(t,b);
+  if(!c){feedMsg(`${b.name} is already ${TIER[t].n} or better`);return}if(!has(k,c)){feedMsg(`Need ${c} ${ITEMS[k].n}`);return}
+  bsWith(b,()=>{pay({[k]:c});const ti=TIERS.indexOf(t);for(const p of pieces.slice())if(TIERS.indexOf(p.tier)<ti)setPieceTier(p,t);afterUpgrade(t)});feedMsg(`${b.name}: upgraded to ${TIER[t].n}`);bsRefreshUi()}
+function bsTcExtra(d){const b=bsBaseOfDep(d);const body=$('#panelBody');if(!b||!body||typeof body.insertAdjacentHTML!=='function')return;const bl=[...BAS.bases.values()];
+  const bags=bsBagsIn(b);body.insertAdjacentHTML('afterbegin',`<div class="kv" style="margin-bottom:8px"><span>Base</span><div><b data-bsname="${b.id}">${bsEsc(b.name)}</b> <button class="btn sm gray" onclick="bsRename(${b.id})">Rename</button>
+    <span class="lab"> · ${b.pieces.length} pieces · floor ${b.y.toFixed(1)} m · base ${bl.indexOf(b)+1} of ${bl.length} · ${bags.length} bag${bags.length===1?'':'s'}</span></div></div>`);
+  const ups=TIERS.slice(1).map(t=>{const [k]=Object.keys(TIER[t].cost);const c=upgradeCost(t,b);return `<button class="btn sm" ${c&&has(k,c)?'':'disabled'} onclick="bsUpgradeBase(${b.id},'${t}')">All to ${TIER[t].n} (${c} ${ITEMS[k].n})</button>`}).join('');
+  body.insertAdjacentHTML('beforeend',`<div class="sec" style="margin-top:14px">Upgrade this base</div><div class="actions">${ups}</div>`)}
+{const _om=openMap;openMap=function(){const r=_om.apply(this,arguments);try{bsRenderPanel()}catch(e){console.error('bases: map panel',e)}return r}}
+onHook('bigmap',(g,s)=>{if(!S)return;try{if(BAS.dirty)bsRecompute();g.save();g.font='bold 13px Roboto Condensed,Arial';
+  for(const b of BAS.bases.values()){const x0=b.minx*s,z0=b.minz*s,w=Math.max(4,(b.maxx-b.minx)*s),h=Math.max(4,(b.maxz-b.minz)*s);g.strokeStyle=BAS.cur===b?'#3fb0ff':'#f0b040';g.lineWidth=2;g.strokeRect(x0-2,z0-2,w+4,h+4);
+    g.fillStyle=b.tc&&deps.includes(b.tc)?'#7fc06a':'#f0b040';g.beginPath();g.arc(b.cx*s,b.cz*s,4,0,7);g.fill();const t=b.name;g.fillStyle='rgba(0,0,0,.65)';g.fillText(t,b.cx*s+8,b.cz*s-5);g.fillStyle='#ffd88a';g.fillText(t,b.cx*s+7,b.cz*s-6)}
+  for(const k in remoteBases){const rb=remoteBases[k];if(!rb||!rb.bsl)continue;const who=(NET.names&&NET.names[k])||'Teammate';for(const l of rb.bsl){g.fillStyle='#c79cff';g.beginPath();g.arc(l.x*s,l.z*s,4,0,7);g.fill();
+    const t=who+(l.name?': '+l.name:'');g.fillStyle='rgba(0,0,0,.65)';g.fillText(t,l.x*s+8,l.z*s-5);g.fillStyle='#e2ccff';g.fillText(t,l.x*s+7,l.z*s-6)}}
+  g.restore()}catch(e){console.error('bases: bigmap',e)}});
+try{if(typeof INFO!=='undefined'&&INFO.dep_tc&&Array.isArray(INFO.dep_tc.rows))INFO.dep_tc.rows.push(['Bases','One TC per base · upkeep and base check cover only its own base'])}catch(e){}
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='bsmulti'))GUIDE.push({id:'bsmulti',t:'Multiple Bases & Respawns',h:`<h2>Multiple Bases &amp; Respawns</h2>
+<p>You can run up to <b>${BAS_MAX} bases</b> at once. Every separate cluster of foundations is its own base with its own floor height. A foundation placed next to a base joins it.</p>
+<h3>Build anywhere</h3><ul><li>Foundations go on terrain, city streets, rooftops and parking decks. They sit on whatever surface is under them.</li><li>Building is blocked only inside safe zones, on top of other players' bases, inside solid structures and on ground that is too steep.</li><li>Busy spots near roads, the coast, monuments or the city are allowed, but more people will see your base there.</li></ul>
+<h3>Per-base</h3><ul><li>Each base needs its own <b>Tool Cupboard</b>. Its panel shows that base's check, upkeep, raid simulation and an <b>upgrade-all</b> for that base only.</li><li>The Hammer's "upgrade whole building" also only touches the base you hit.</li><li>Put a <b>sleeping bag</b> in each base. When you die, the respawn menu lists every bag with its base name. Bag cooldowns still apply.</li><li>Open the map (<b>M</b>) to see your bases, rename them and rename bags.</li></ul>`});
+
+
+/* ================= SKILLS 2: EXPANDED TREES, NODE UI AND PERK EFFECTS ================= */
+// Wave-3 module "skills2". Upgrades the SKILL TREES XP AND SENSE PULSE section in place (same state, same perk ids,
+// same K overlay #skills) instead of replacing it:
+// · Three trees of 16-17 perks each, laid out as node graphs with prerequisites, point costs and level gates.
+//   Levels go to 25 (+1 bonus point every 5th level), then Legend ranks (every 2500 XP, max 20) give small stat boosts
+//   and a point every 4th rank.
+// · Perk effects owned by other wave-3 modules are only DEFINED here (movement: ag_wallrun ag_walljump ag_hookpro
+//   ag_hookswing ag_softland ag_quickclimb pw_groundpound · weapons: pw_takedown pw_heavy(+20%) pw_steady pw_quickdraw
+//   pw_endure sv_tinker · hud: sv_medic quick-heal). pw_heavy +20%, pw_endure and sv_tinker fall back to this module
+//   when the weapons module (wpDurability) is absent. Every other new perk effect is implemented below.
+// · New skill-tree UI on K (tabs, node graph, tooltips, level ring, legend, respec for scrap), Red Mist rage on N.
+// Public API: hasPerk(id) · skHas(id) · gainXP(tree,amount,reason) · skAddXP(tree,amount,reason) · skillXP(tree,amount,reason)
+//   · skillLevel(tree) · skLegend(tree) · skPoints(tree) · SK2_DEFS (perk table)
+// Net: 'sk2p' client->host {sh} (Shadow Walker flag, so the host's infected see that client later).
+// Saves: ch.ext.sk2 {v,resp} (xp/lv/perks are already saved by the saves module as ch.ext.skl).
+const SK2_MAX=25,SK2_LEG_XP=2500,SK2_LEG_MAX=20,SK2_RAGE_KEY='n';
+const SK2_IC={
+ run:'M4 6l6 6-6 6M12 6l6 6-6 6',grip:'M4 4h16M6 20v-9M10 20V8M14 20V8M18 20v-7',wind:'M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h7',
+ feather:'M20 4C11 4 6 9 6 18l-2 2M6 18c6 0 10-4 12-10M9 15h6',roll:'M20 12a8 8 0 1 1-3-6.2M20 4v5h-5',
+ hook:'M14 3v10a5 5 0 1 1-10 0v-1M14 3l4 4M14 3l-4 4',wall:'M3 4h18v16H3zM3 9h18M3 15h18M9 4v5M15 9v6M9 15v5',
+ lungs:'M12 3v8M12 11c-2-2-6-1-7 3s-1 6 1 7 5-1 6-4M12 11c2-2 6-1 7 3s1 6-1 7-5-1-6-4',bolt:'M13 2L4 14h7l-1 8 9-12h-7z',
+ spring:'M4 20h16M7 16l10-2M7 12l10-2M7 8l10-2M12 2v4',wave:'M2 10c3-6 6-6 9 0s6 6 9 0M2 17c3-4 6-4 9 0s6 4 9 0',kickoff:'M4 3v18M4 12l7-4 4 6 6-2',
+ boot:'M7 3v9l-3 4v4h16v-3l-6-2-2-4V3z',target:'M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16M12 1v6M12 17v6M1 12h6M17 12h6',
+ throw:'M6 19c2-8 7-13 14-14M16 3l4 2-2 4M6 16a2 2 0 1 0 0 4a2 2 0 1 0 0-4',hammer:'M14 4l6 6-3 3-6-6zM11 7L3 15l3 3 8-8',
+ shield:'M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z',bone:'M8 16l8-8M6 14a2.5 2.5 0 1 0 1 5 2.5 2.5 0 1 0 5-1M18 10a2.5 2.5 0 1 0-1-5 2.5 2.5 0 1 0-5 1',
+ bow:'M6 3c8 3 11 9 8 18M6 3l8 18M3 12h14M15 10l3 2-3 2',skull:'M12 3a7 7 0 0 0-7 7v4l2 2v4h10v-4l2-2v-4a7 7 0 0 0-7-7zM9 11h.01M15 11h.01M10 20v-3M14 20v-3',
+ drop:'M12 3c4 5 6 8 6 11a6 6 0 1 1-12 0c0-3 2-6 6-11z',impact:'M12 2v6M4 6l4 4M20 6l-4 4M2 20h20M6 20l6-6 6 6',
+ flame:'M12 22c4 0 7-3 7-7 0-5-5-7-5-12-3 2-6 6-5 10-2-1-2-3-2-3-1 2-2 4-2 5 0 4 3 7 7 7z',fist:'M7 11V6a2 2 0 0 1 4 0v4M11 9V5a2 2 0 0 1 4 0v5M15 9a2 2 0 0 1 4 0v4a8 8 0 0 1-8 8H9a5 5 0 0 1-5-5v-3a2 2 0 0 1 3-2',
+ bag:'M5 8h14l-1 13H6zM9 8V6a3 3 0 0 1 6 0v2',gear:'M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2',
+ leaf:'M20 4C10 4 4 10 4 20M4 20c10 0 16-6 16-16M8 16l6-6',coin:'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M15 9h-4a2 2 0 0 0 0 4h2a2 2 0 0 1 0 4H9M12 6v2M12 16v2',
+ clock:'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 7v5l3 2',cross:'M9 3h6v6h6v6h-6v6H9v-6H3V9h6z',
+ eye:'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6',shade:'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM3 3l18 18',
+ lock:'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4',rings:'M12 11a1 1 0 1 0 0 2 1 1 0 1 0 0-2M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14',
+ moon:'M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z',star:'M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.8l6.1-.9z',
+ bowl:'M3 11h18a9 9 0 0 1-18 0zM8 7c0-2 2-2 2-4M13 7c0-2 2-2 2-4',parts:'M4 4h7v7H4zM13 13h7v7h-7zM16.5 4v6M13.5 7h6',
+ wrench:'M15 4a5 5 0 0 0 5 5l-3 3-2-2-8 8-3-3 8-8-2-2z',echo:'M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M12 2v3M12 19v3M4 12H2M22 12h-2M6 6l1.5 1.5M16.5 16.5L18 18M6 18l1.5-1.5M16.5 7.5L18 6'};
+const sk2Svg=k=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${SK2_IC[k]||SK2_IC.star}"/></svg>`;
+// c = column 0..4, r = row 0..5 in the node graph · req = prerequisite ids · by = module that implements the effect
+const SK2_DEFS=[
+ // ---- Agility ----
+ {id:'ag_sprint',tree:'agility',lv:1,cost:1,c:2,r:0,req:[],ic:'run',n:'Long Stride',d:'Sprint 12% faster, and sprinting drains 20% less stamina.'},
+ {id:'ag_climb',tree:'agility',lv:3,cost:1,c:0,r:1,req:['ag_sprint'],ic:'grip',n:'Sure Grip',d:'Ledge climbs take 35% less time (0.55 s down to 0.35 s).'},
+ {id:'ag_wind',tree:'agility',lv:3,cost:1,c:2,r:1,req:['ag_sprint'],ic:'wind',n:'Second Wind',d:'Stamina refills 35% faster once you ease off.'},
+ {id:'ag_silent',tree:'agility',lv:4,cost:1,c:4,r:1,req:['ag_sprint'],ic:'feather',n:'Cat Step',d:'Your footsteps, jumps, landings and swings make 45% less noise for the infected to hear.'},
+ {id:'ag_quickclimb',tree:'agility',lv:7,cost:1,c:0,r:2,req:['ag_climb'],ic:'grip',n:'Quick Climb',d:'Climb ledges and walls 40% faster.',by:'movement'},
+ {id:'ag_roll',tree:'agility',lv:6,cost:1,c:1,r:2,req:['ag_climb'],ic:'roll',n:'Breakfall',d:'Every fall over 4 m ends in a roll: no damage up to 12 m and half damage above that.'},
+ {id:'ag_fleet',tree:'agility',lv:7,cost:2,c:3,r:2,req:['ag_wind'],ic:'run',n:'Fleet Foot',d:'Sprint a further 8% faster on foot (stacks with Long Stride).'},
+ {id:'ag_vaultkick',tree:'agility',lv:8,cost:1,c:4,r:2,req:['ag_silent'],ic:'spring',n:'Springboard',d:'Drop-kicks and slide-kicks deal 60% more damage.'},
+ {id:'ag_grapple',tree:'agility',lv:9,cost:1,c:2,r:3,req:['ag_wind'],ic:'hook',n:'Hook Rigger',d:'Get a free Grapnel Line and learn its recipe. Opens the hook perks.'},
+ {id:'ag_softland',tree:'agility',lv:11,cost:2,c:1,r:3,req:['ag_roll'],ic:'feather',n:'Soft Landing',d:'Take 50% less fall damage.',by:'movement'},
+ {id:'ag_adrenal',tree:'agility',lv:11,cost:2,c:4,r:3,req:['ag_vaultkick'],ic:'bolt',n:'Adrenaline',d:'Every kill instantly restores 25 stamina.'},
+ {id:'ag_wallrun',tree:'agility',lv:14,cost:3,c:0,r:4,req:['ag_quickclimb'],ic:'wall',n:'Wall Run',d:'Sprint-jump alongside a wall to run across it for a short stretch.',by:'movement'},
+ {id:'ag_hookpro',tree:'agility',lv:14,cost:2,c:2,r:4,req:['ag_grapple'],ic:'hook',n:'Long Line',d:'Grapple range +50% and the line reels you in faster.',by:'movement'},
+ {id:'ag_lungs',tree:'agility',lv:14,cost:2,c:3,r:4,req:['ag_fleet'],ic:'lungs',n:'Iron Lungs',d:'Sprinting drains another 30% less stamina.'},
+ {id:'ag_walljump',tree:'agility',lv:18,cost:3,c:0,r:5,req:['ag_wallrun'],ic:'kickoff',n:'Wall Kick',d:'Jump off a wall you are touching to kick up and away from it.',by:'movement'},
+ {id:'ag_hookswing',tree:'agility',lv:18,cost:3,c:2,r:5,req:['ag_hookpro'],ic:'wave',n:'Pendulum',d:'Your grapple keeps its swing momentum, so you can fling yourself onward.',by:'movement'},
+ {id:'ag_freerun',tree:'agility',lv:20,cost:3,c:4,r:5,req:['ag_adrenal'],ic:'wave',n:'Flow State',d:'Every vault, climb or slide starts 3 s of flow: +12% move speed and no sprint stamina drain.'},
+ // ---- Power ----
+ {id:'pw_kick',tree:'power',lv:1,cost:1,c:2,r:0,req:[],ic:'boot',n:'Iron Boot',d:'Kicks deal double damage with 80% more knockback.'},
+ {id:'pw_stamina',tree:'power',lv:3,cost:1,c:0,r:1,req:['pw_kick'],ic:'lungs',n:'Steady Breath',d:'Melee swings cost 30% less stamina.'},
+ {id:'pw_crit',tree:'power',lv:3,cost:1,c:2,r:1,req:['pw_kick'],ic:'target',n:'Weak Spot',d:'Every melee hit on a creature has a 12% chance to crit for double damage.'},
+ {id:'pw_throw',tree:'power',lv:4,cost:1,c:4,r:1,req:['pw_kick'],ic:'throw',n:'Strong Arm',d:'Throwables leave your hand 25% faster and fly about 50% farther.'},
+ {id:'pw_endure',tree:'power',lv:8,cost:2,c:0,r:2,req:['pw_stamina'],ic:'lungs',n:'Endurance',d:'Melee stamina costs drop by another 25%.',by:'weapons'},
+ {id:'pw_heavy',tree:'power',lv:6,cost:2,c:1,r:2,req:['pw_stamina'],ic:'hammer',n:'Heavy Hitter',d:'Hold attack to wind up a ×2 heavy blow, and every melee hit deals 20% more damage.'},
+ {id:'pw_thick',tree:'power',lv:6,cost:1,c:3,r:2,req:['pw_crit'],ic:'shield',n:'Thick Skin',d:'Take 15% less damage from infected, animals and hostile survivors.'},
+ {id:'pw_steady',tree:'power',lv:6,cost:1,c:4,r:2,req:['pw_throw'],ic:'target',n:'Steady Aim',d:'Much less weapon sway and recoil while aiming or drawing a bow.',by:'weapons'},
+ {id:'pw_stomp',tree:'power',lv:12,cost:2,c:0,r:3,req:['pw_endure'],ic:'boot',n:'Boot Drop',d:'Kicking a knocked-down infected deals ×4 damage, which is usually fatal.'},
+ {id:'pw_knock',tree:'power',lv:11,cost:2,c:1,r:3,req:['pw_heavy'],ic:'bone',n:'Bone Breaker',d:'30% of your melee hits on infected land as staggering blows with a 55% knockdown chance.'},
+ {id:'pw_tough',tree:'power',lv:9,cost:2,c:2,r:3,req:['pw_crit'],ic:'fist',n:'Heavy Hands',d:'Every melee hit deals 15% more damage.'},
+ {id:'pw_quickdraw',tree:'power',lv:10,cost:2,c:4,r:3,req:['pw_steady'],ic:'bow',n:'Quick Draw',d:'Draw bows and reload crossbows noticeably faster.',by:'weapons'},
+ {id:'pw_takedown',tree:'power',lv:14,cost:3,c:1,r:4,req:['pw_knock'],ic:'skull',n:'Finisher',d:'Execute knocked-down enemies with a brutal finishing move.',by:'weapons'},
+ {id:'pw_blood',tree:'power',lv:14,cost:2,c:3,r:4,req:['pw_thick'],ic:'drop',n:'Bloodrush',d:'Every kill heals you for 8 HP.'},
+ {id:'pw_groundpound',tree:'power',lv:18,cost:3,c:0,r:5,req:['pw_stomp'],ic:'impact',n:'Ground Pound',d:'Slam down from mid-air to hurt and knock back everything around your landing spot.',by:'movement'},
+ {id:'pw_rage',tree:'power',lv:20,cost:3,c:2,r:5,req:['pw_tough'],ic:'flame',n:'Red Mist',d:'Press N for 12 s of fury: +40% melee damage, 25% less damage taken and half-cost swings. 75 s cooldown.'},
+ // ---- Survivor ----
+ {id:'sv_scavenge',tree:'survivor',lv:1,cost:1,c:2,r:0,req:[],ic:'bag',n:'Magpie',d:'Containers, crates and bodies give 40-50% more loot.'},
+ {id:'sv_crafter',tree:'survivor',lv:3,cost:1,c:0,r:1,req:['sv_scavenge'],ic:'gear',n:'Double Batch',d:'Crafted throwables come out two at a time.'},
+ {id:'sv_forager',tree:'survivor',lv:3,cost:1,c:2,r:1,req:['sv_scavenge'],ic:'leaf',n:'Forager',d:'Harvest 25% more wood, stone and ore with every hit.'},
+ {id:'sv_haggle',tree:'survivor',lv:4,cost:1,c:4,r:1,req:['sv_scavenge'],ic:'coin',n:'Silver Tongue',d:'Traders sell to you 20% cheaper and pay you 20% more.'},
+ {id:'sv_quick',tree:'survivor',lv:6,cost:1,c:0,r:2,req:['sv_crafter'],ic:'clock',n:'Quick Hands',d:'Your crafting queue runs 35% faster.'},
+ {id:'sv_medic',tree:'survivor',lv:7,cost:2,c:1,r:2,req:['sv_crafter'],ic:'cross',n:'Field Medic',d:'Healing items restore 30% more health and are applied faster.',by:'hud'},
+ {id:'sv_pulse',tree:'survivor',lv:6,cost:2,c:2,r:2,req:['sv_forager'],ic:'rings',n:'Deep Echo',d:'Sense pulse reaches 80 m instead of 40 m, and its marks last 12 s instead of 8 s.'},
+ {id:'sv_shadow',tree:'survivor',lv:8,cost:2,c:3,r:2,req:['sv_haggle'],ic:'shade',n:'Shadow Walker',d:'The infected spot you from 30% shorter distances.'},
+ {id:'sv_locksmith',tree:'survivor',lv:8,cost:2,c:4,r:2,req:['sv_haggle'],ic:'lock',n:'Light Touch',d:'Lock sweet spots are 40% wider and lockpicks break 30% less often.'},
+ {id:'sv_spare',tree:'survivor',lv:10,cost:2,c:0,r:3,req:['sv_quick'],ic:'parts',n:'Spare Parts',d:'Every finished craft has a 20% chance to give one extra item for free.'},
+ {id:'sv_stomach',tree:'survivor',lv:10,cost:1,c:1,r:3,req:['sv_medic'],ic:'bowl',n:'Iron Stomach',d:'Food and drink give 30% more calories and hydration, and raw meat poisons you half as much.'},
+ {id:'sv_echo',tree:'survivor',lv:11,cost:2,c:2,r:3,req:['sv_pulse'],ic:'echo',n:'Quick Echo',d:'Sense pulse recharges in 11 s instead of 18 s and reaches 20 m further.'},
+ {id:'sv_lucky',tree:'survivor',lv:12,cost:2,c:4,r:3,req:['sv_locksmith'],ic:'star',n:'Lucky Find',d:'15% chance that anything you loot also holds a bonus crafting component.'},
+ {id:'sv_tinker',tree:'survivor',lv:14,cost:3,c:0,r:4,req:['sv_spare'],ic:'wrench',n:'Tinkerer',d:'Weapons and tools lose 35% less durability.',by:'weapons'},
+ {id:'sv_cateye',tree:'survivor',lv:14,cost:2,c:2,r:4,req:['sv_echo'],ic:'eye',n:'Dark Adapted',d:'Nights look brighter to you and you see twice as far through the night haze.'},
+ {id:'sv_nightowl',tree:'survivor',lv:19,cost:3,c:2,r:5,req:['sv_cateye'],ic:'moon',n:'Night Owl',d:'The night XP bonus rises from ×2 to ×2.5 for all three trees.'}];
+// rebuild the old perk table in place (other modules hold references to SKL_PERKS / SKL_P)
+try{SKL_PERKS.length=0;for(const k of Object.keys(SKL_P))delete SKL_P[k];for(const p of SK2_DEFS){p.prev=p.req[0]||null;SKL_PERKS.push(p);SKL_P[p.id]=p}}catch(e){console.error('skills2: perk table',e)}
+const SK2_ROWLV={};for(const p of SK2_DEFS){const k=p.tree+p.r;SK2_ROWLV[k]=Math.min(SK2_ROWLV[k]||99,p.lv)}
+const SK2_LEGTXT={agility:r=>`+${(r*.4).toFixed(1)}% sprint speed`,power:r=>`+${r}% melee damage`,survivor:r=>`+${r*2}% loot`};
+const SK2_SRC={agility:['Sprinting, climbing, vaulting, sliding','Grappling, gliding, ziplines and jumps'],
+ power:['Kills (tougher enemies pay more)','Melee hits, kicks and kill streaks'],
+ survivor:['Crafting, gathering and looting','Searching, trading, fishing, sense pulse']};
+const SK2={tab:'agility',hover:null,just:null,confirm:null,confirmT:0,rage:{on:false,end:0,ready:0},flowEnd:-1,lastAct:null,streak:0,streakT:-99,
+ remote:{},shSent:-1,shT:0,wasNight:null,nightRun:null,gather:false,tipEl:null,rageEl:null,rageFx:null,rageQ:'',rageDeg:-1,layT:0};
+const sk2T=()=>S?S.time:0;
+const sk2NoWeapons=()=>typeof wpDurability!=='function';
+
+// ---- level maths (reassigns the old module's function declarations) ----
+sklNeed=function(L){return L<=0?0:L<=12?25*L*L+75*L:4500+(L-12)*750};
+sklLevelOf=function(xp){let L=0;while(L<SK2_MAX&&xp>=sklNeed(L+1))L++;return L};
+function sk2Legend(t){const s=sklS();if(!s)return 0;t=SKL_ALIAS[t]||t;const over=(s.xp[t]||0)-sklNeed(SK2_MAX);return over>0?Math.min(SK2_LEG_MAX,Math.floor(over/SK2_LEG_XP)):0}
+const sk2EarnedAt=(lv,lg)=>lv+Math.floor(lv/5)+Math.floor((lg||0)/4);
+function sk2Earned(t){const s=sklS();return s?sk2EarnedAt(s.lv[t]||0,sk2Legend(t)):0}
+function sk2Spent(t){const s=sklS();if(!s)return 0;let n=0;for(const p of SK2_DEFS)if(p.tree===t&&s.perks[p.id])n+=p.cost;return n}
+sklPoints=function(t){return Math.max(0,sk2Earned(t)-sk2Spent(t))};
+sklPerkState=function(p){const s=sklS();if(!s)return'lv';if(s.perks[p.id])return'own';if((s.lv[p.tree]||0)<p.lv)return'lv';if(p.req.some(r=>!s.perks[r]))return'prev';return sklPoints(p.tree)>=p.cost?'avail':'nopts'};
+function skHas(id){return hasPerk(id)}
+function skAddXP(tree,amount,reason){return gainXP(tree,amount,reason||'')}
+function skillXP(tree,amount,reason){return gainXP(tree,amount,reason||'Story')}
+function skLegend(tree){return sk2Legend(tree)}
+function skPoints(tree){return sklPoints(SKL_ALIAS[tree]||tree)}
+const sk2NightMul=()=>hasPerk('sv_nightowl')?2.5:2;
+
+// ---- XP (night ×2, ×2.5 with Night Owl) + Legend ranks ----
+gainXP=function(tree,amount,reason){const s=sklS();if(!s)return 0;const t=SKL_ALIAS[tree]||tree;if(!SKL_T[t])return 0;amount=+amount;if(!(amount>0)||!isFinite(amount))return 0;
+  const night=isNight(),add=Math.min(amount,5000)*(night?sk2NightMul():1),before=s.lv[t],lg0=sk2Legend(t);s.xp[t]+=add;const after=sklLevelOf(s.xp[t]);s.lv[t]=after;
+  s.dirty=true;s.flash[t]=1;sklUI.panelDirty=true;
+  if(night){const ni=Math.floor(S.time/S.dayLen-.05);if(s.nightIdx!==ni){s.nightIdx=ni;sklNoteMsg(`NIGHT BONUS · ×${sk2NightMul()} XP`,'#d7c4ff','night');sklTip('skl_night',...SKL_TIPS.night)}}
+  sklNote(t,add,reason,night);if(after>before)sklLevelUp(t,before,after);const lg1=sk2Legend(t);if(lg1>lg0)sklToastQ.push({t,legend:lg1});return add};
+sklXpHtml=function(n){const T=SKL_T[n.tree];return `<b style="color:${SKL_COL[n.tree]}">+${Math.floor(n.acc)}</b>${T.n.toUpperCase()}${n.reason?`<small>${sklEsc(n.reason)}</small>`:''}${n.night?`<em>×${sk2NightMul()}</em>`:''}`};
+sklToastShow=function(q){const T=SKL_T[q.t],el=sklUI.toast;el.className='sk-'+T.k;
+  if(q.legend){el.innerHTML=`<div class="k">${T.n.toUpperCase()} · LEGEND</div><div class="v">RANK ${q.legend}</div><div class="ln"></div><div class="s">${SK2_LEGTXT[q.t](q.legend)}${q.legend%4===0?' · +1 skill point — press <kbd>K</kbd>':''}</div>`}
+  else{const lg=sk2Legend(q.t),pts=sk2EarnedAt(q.lv,lg)-sk2EarnedAt(q.lv-q.n,lg),bonus=Math.floor(q.lv/5)>Math.floor((q.lv-q.n)/5),max=q.lv>=SK2_MAX;
+    el.innerHTML=`<div class="k">${T.n.toUpperCase()} ${max?'MASTERED':'LEVEL UP'}</div><div class="v">LEVEL ${q.lv}</div><div class="ln"></div><div class="s">${pts>1?'+'+pts+' skill points':'+1 skill point'}${bonus?' <b style="color:#ffd77a">(bonus!)</b>':''} — press <kbd>K</kbd> to spend${max?'<br>Keep earning XP for Legend ranks':''}</div>`}
+  void el.offsetWidth;el.classList.add('on');sklSfx('level');sklTip('skl_k',...SKL_TIPS.skills)};
+sklStripTick=function(s){const now=sklNow();if(now>sklUI.nightT){sklUI.nightT=now+.5;const n=isNight();sklUI.xp.classList.toggle('night',n);const nx=sklUI.xp.querySelector&&sklUI.xp.querySelector('.nx');if(nx&&n){const tx='×'+sk2NightMul();if(nx.textContent!==tx)nx.textContent=tx}}
+  if(!s.dirty)return;s.dirty=false;
+  for(const T of SKL_TREES){const e=sklUI.strip[T.id];if(!e)continue;const xp=s.xp[T.id],lv=s.lv[T.id],max=lv>=SK2_MAX,a=max?sklNeed(SK2_MAX)+sk2Legend(T.id)*SK2_LEG_XP:sklNeed(lv),b=max?a+SK2_LEG_XP:sklNeed(lv+1);
+    const pct=max&&sk2Legend(T.id)>=SK2_LEG_MAX?100:clamp((xp-a)/(b-a)*100,0,100);const lab=max?T.s+' ★'+sk2Legend(T.id):T.s+' '+lv;if(e.lab!==lab){e.lab=lab;e.b.textContent=lab}
+    e.u.style.width=pct.toFixed(1)+'%';e.el.classList.toggle('pt',sklTreeBuy(T.id));
+    if(s.flash[T.id]){s.flash[T.id]=0;e.el.classList.remove('up');void e.el.offsetWidth;e.el.classList.add('up')}}};
+
+// ---- extra XP sources: kill streaks, surviving a whole night, trading ----
+function sk2OnKill(t){const now=sk2T();
+  if(hasPerk('ag_adrenal')&&P.stam>=0){P.stam=Math.min(100,P.stam+25);if(P.exhausted&&P.stam>=30)P.exhausted=false}
+  if(hasPerk('pw_blood')&&P.hp<100){const h=Math.min(100,P.hp+8)-P.hp;P.hp+=h;if(h>=1)sklNoteMsg(`+${Math.round(h)} HP <small>Bloodrush</small>`,'#ff6a4a','blood')}
+  SK2.streak=now-SK2.streakT<6?SK2.streak+1:1;SK2.streakT=now;if(SK2.streak>=2)gainXP('power',Math.min(25,5*(SK2.streak-1)),'Streak ×'+SK2.streak)}
+{const _ck=sklCreditKill;sklCreditKill=function(t){const fresh=!!t&&typeof t==='object'&&!sklCredited.has(t);const r=_ck.apply(this,arguments);if(fresh&&P&&P.alive)try{sk2OnKill(t)}catch(e){console.error('skills2 kill',e)}return r}}
+function sk2NightTick(){const n=isNight();if(SK2.wasNight===null){SK2.wasNight=n;return}if(n===SK2.wasNight)return;SK2.wasNight=n;
+  if(n)SK2.nightRun={ok:!!(P&&P.alive)};
+  else{const run=SK2.nightRun;SK2.nightRun=null;if(run&&run.ok&&P&&P.alive){for(const T of SKL_TREES)gainXP(T.id,50,'Survived the night');sklNoteMsg('DAWN · you made it through the night','#ffd77a','dawn')}}}
+
+// ---- Agility effects ----
+const sk2Flow=()=>S&&sk2T()<SK2.flowEnd;
+function sk2Stride(dt,x0,z0){if(!P||!P.alive||!(dt>0)||dt>.1||!P.onGround||P.swim||P.vehicle)return;const A=typeof PK!=='undefined'&&PK?PK.act:null;if(A)return;
+  const dx=P.x-x0,dz=P.z-z0,sp=Math.hypot(dx,dz)/dt;let b=0;
+  if(sp>6.2&&keys.shift){if(hasPerk('ag_fleet'))b+=.08;b+=.004*sk2Legend('agility')}
+  if(sp>3&&sk2Flow())b+=.12;if(!(b>0)||sp>30)return;
+  const o={x:P.x+dx*b,z:P.z+dz*b,blocked:0};if(typeof pkCollideP==='function')pkCollideP(o,P.y,P.crouch?1.25:1.75);else collide(o,.35,P.y,1.75);
+  if(isFinite(o.x)&&isFinite(o.z)){P.x=clamp(o.x,6,WS-6);P.z=clamp(o.z,6,WS-6)}}
+if(typeof pkMove==='function'){const _pm=pkMove;pkMove=function(dt){const x0=P?P.x:0,z0=P?P.z:0;const r=_pm.apply(this,arguments);try{sk2Stride(dt,x0,z0)}catch(e){}return r}}
+if(typeof pkStamTick==='function'){const _st=pkStamTick;pkStamTick=function(dt,sprinting){const s0=P?P.stam:0;const r=_st.apply(this,arguments);if(!P||!(dt>0)||!(s0>=0))return r;const d=P.stam-s0;
+  if(d<0&&sprinting){const f=Math.min(1,(hasPerk('ag_lungs')?.3:0)+(sk2Flow()?1:0));if(f>0)P.stam=Math.min(100,P.stam-d*f)}
+  else if(d>0&&!sprinting&&hasPerk('ag_wind'))P.stam=Math.min(100,P.stam+d*.35);return r}}
+{const _nz=noise;noise=function(x,z,r){if(P&&r>0&&r<=30&&Math.abs(x-P.x)<1.5&&Math.abs(z-P.z)<1.5&&hasPerk('ag_silent'))r*=.55;return _nz.call(this,x,z,r)}}
+function sk2FlowTick(){const A=typeof PK!=='undefined'&&PK?PK.act:null;if(A===SK2.lastAct)return;SK2.lastAct=A;
+  if(A&&(A.type==='vault'||A.type==='climb'||A.type==='slide')&&hasPerk('ag_freerun')){const had=sk2Flow();SK2.flowEnd=sk2T()+3;if(!had)sklNoteMsg('FLOW','#5fb0ec','flow')}}
+
+// ---- Power effects ----
+function sk2MeleeMul(){let m=1;if(SK2.rage.on)m*=1.4;const lg=sk2Legend('power');if(lg)m*=1+.01*lg;if(hasPerk('pw_heavy')&&sk2NoWeapons())m*=1.2;return m}
+const SK2_HARV={tree:1,stone:1,metal:1,sulfur:1};
+{const _mh=meleeHit;meleeHit=function(m,id){if(!m||!P||!(m.dmg>0))return _mh.apply(this,arguments);let a=null;try{a=aim((m.reach||2)+.6)}catch(e){}const k=a&&a.kind;
+  if(k==='ent'&&a.e&&SK2_HARV[a.e.t]&&hasPerk('sv_forager')){SK2.gather=true;try{return _mh.apply(this,arguments)}finally{SK2.gather=false}}
+  if(k!=='z'&&k!=='npc'&&k!=='animal')return _mh.apply(this,arguments);
+  let mul=sk2MeleeMul(),crit=false;if(hasPerk('pw_crit')&&Math.random()<.12){mul*=2;crit=true}
+  const m2=Object.assign({},m,{dmg:Math.max(1,Math.round(m.dmg*mul))});if(k==='z'&&hasPerk('pw_knock')&&!m2.heavy&&Math.random()<.3)m2.heavy=true;
+  const r=_mh.call(this,m2,id);if(r&&crit){sklNoteMsg('CRITICAL HIT ×2','#ffd24a','crit');sk2Sfx('crit')}return r}}
+{const _da=damageAny;damageAny=function(t,dmg,src,opts){if(t&&t!==P&&dmg>0&&src==='player'&&opts&&(opts.wname==='Kick'||opts.wname==='Dropkick')){let k=1;
+    if(typeof PK!=='undefined'&&PK&&(PK.kickAir||PK.kickSlide)&&hasPerk('ag_vaultkick'))k*=1.6;
+    if(t.t==='z'&&t.state==='down'&&hasPerk('pw_stomp')){k*=4;sklNoteMsg('BOOT DROP','#ff6a4a','stomp')}
+    if(SK2.rage.on)k*=1.4;if(k!==1){const a=Array.prototype.slice.call(arguments);a[1]=dmg*k;return _da.apply(this,a)}}
+  return _da.apply(this,arguments)}}
+const SK2_ATK={infected:1,animal:1,npc:1,player:1};
+{const _h=hurt;hurt=function(dmg,cause){if(P&&P.alive&&dmg>0&&SK2_ATK[cause]){let k=1;if(hasPerk('pw_thick'))k*=.85;if(SK2.rage.on)k*=.75;if(k<1){const a=Array.prototype.slice.call(arguments);a[0]=dmg*k;return _h.apply(this,a)}}return _h.apply(this,arguments)}}
+if(typeof pkCostMul==='function'){const _cm=pkCostMul;pkCostMul=function(){let m=_cm.apply(this,arguments);if(SK2.rage.on)m*=.5;if(hasPerk('pw_endure')&&sk2NoWeapons())m*=.75;return m}}
+if(typeof ixThrowStart==='function'){const _ts=ixThrowStart;ixThrowStart=function(){const o=_ts.apply(this,arguments);if(o&&hasPerk('pw_throw')){o.vx*=1.25;o.vy*=1.25;o.vz*=1.25}return o}}
+function sk2RageTry(){const R=SK2.rage,now=sk2T();if(!hasPerk('pw_rage')){sklNoteMsg('Learn <b>Red Mist</b> (Power) to rage with N','#a59e91','rage0');return false}
+  if(R.on)return false;if(now<R.ready){sklSfx('deny');sklNoteMsg(`Red Mist recharging · ${Math.ceil(R.ready-now)}s`,'#a59e91','rcd');return false}
+  R.on=true;R.end=now+12;R.ready=now+12+75;sk2Sfx('rage');P.camShake=Math.max(P.camShake||0,.3);sklNoteMsg('RED MIST · +40% melee · −25% damage taken','#ff6a4a','rage');
+  if(SK2.rageFx)SK2.rageFx.classList.add('on');return true}
+function sk2RageEnd(){const R=SK2.rage;if(!R.on)return;R.on=false;if(SK2.rageFx)SK2.rageFx.classList.remove('on')}
+function sk2RageTick(){const R=SK2.rage,now=sk2T();if(R.on&&(now>=R.end||!P||!P.alive))sk2RageEnd();if(R.ready-now>200)R.ready=now; // clock jumped backwards (load)
+  const el=SK2.rageEl;if(!el)return;const own=hasPerk('pw_rage');el.style.display=own?'flex':'none';if(!own)return;
+  const left=R.on?R.end-now:R.ready-now,frac=R.on?left/12:clamp(left/87,0,1),deg=Math.round(frac*360);
+  const st=R.on?'on':left>0?'cd':'rdy';if(st!==SK2.rageQ){SK2.rageQ=st;el.className='sk2rage '+st}
+  if(deg!==SK2.rageDeg){SK2.rageDeg=deg;el.firstChild.style.background=left>0?`conic-gradient(${R.on?'rgba(255,90,60,.55)':'rgba(0,0,0,.66)'} ${deg}deg,rgba(0,0,0,0) 0)`:'none'}
+  const t=R.on?Math.ceil(left)+'s':left>0?Math.ceil(left)+'s':'RAGE';if(el.lastChild.textContent!==t)el.lastChild.textContent=t}
+
+// ---- Survivor effects ----
+{const _g=gain;gain=function(id,n,silent){if(SK2.gather&&n>0&&!silent){const x=n*.25;n=n+Math.floor(x)+(Math.random()<x-Math.floor(x)?1:0)}return _g.call(this,id,n,silent)}}
+{const _uq=updateQueue;updateQueue=function(dt){return _uq.call(this,hasPerk('sv_quick')?dt*1.35:dt)}}
+onHook('craft',id=>{if(hasPerk('sv_spare')&&ITEMS[id]&&Math.random()<.2){gain(id,1,true);if(typeof feed==='function')feed(id,1);sklNoteMsg('SPARE PARTS · +1 '+sklEsc(ITEMS[id].n),'#a4c35a','spare')}});
+{const _e=eat;eat=function(id){if(!P||!hasPerk('sv_stomach'))return _e.apply(this,arguments);const c0=P.cal,h0=P.hyd,p0=P.poison||0;const r=_e.apply(this,arguments);
+  const dc=P.cal-c0,dh=P.hyd-h0,dp=(P.poison||0)-p0;if(dc>0)P.cal=Math.min(500,P.cal+dc*.3);if(dh>0)P.hyd=Math.min(250,P.hyd+dh*.3);if(dp>0)P.poison=Math.max(0,P.poison-dp*.5);return r}}
+if(typeof rollLoot==='function'){const _rl=rollLoot;rollLoot=function(kind,mult){let m=mult>0?mult:1;const lg=sk2Legend('survivor');if(lg)m*=1+.02*lg;const out=_rl.call(this,kind,m);
+  if(out&&typeof out==='object'&&hasPerk('sv_lucky')&&Math.random()<.15){const L=COMP.filter(x=>ITEMS[x]);if(L.length){const c=pick(L);out[c]=(out[c]||0)+1;sklNoteMsg('LUCKY FIND · '+sklEsc(ITEMS[c].n),'#ffd24a','lucky')}}return out}}
+if(typeof ixWear==='function'){const _w=ixWear;ixWear=function(id,amt){if(amt>0&&hasPerk('sv_tinker')&&sk2NoWeapons())amt*=.65;return _w.call(this,id,amt)}}
+// Field Medic on the use-item path. The hud module may own a quick-heal version: it can set window.sk2MedicExternal=true to switch this one off.
+sklMedic=function(h0,g0){if(!hasPerk('sv_medic')||!P.alive||(typeof window!=='undefined'&&window.sk2MedicExternal===true))return;const mx=P.maxHp||100;let extra=0;const dh=P.hp-h0;
+  if(dh>0){const nh=Math.min(mx,P.hp+dh*.3);extra+=nh-P.hp;P.hp=nh}const dg=(P.regen||0)-g0;if(dg>0){P.regen+=dg*.3;extra+=dg*.3}
+  if(extra>=1)sklNoteMsg(`+${Math.round(extra)} HP <small>${SKL_P.sv_medic.n}</small>`,'#a4c35a','medic')};
+// trader: Silver Tongue prices (DF_BUY / DF_SELL from the defense module) + a little Survivor XP per trade
+function sk2Prices(){const on=hasPerk('sv_haggle');if(typeof DF_BUY!=='undefined'&&Array.isArray(DF_BUY))for(const b of DF_BUY){if(b.p0===undefined)b.p0=b.p;b.p=on?Math.max(1,Math.round(b.p0*.8)):b.p0}
+  if(typeof DF_SELL!=='undefined'&&Array.isArray(DF_SELL))for(const x of DF_SELL){if(x.p0===undefined)x.p0=x.p;x.p=on?Math.ceil(x.p0*1.2):x.p0}}
+if(typeof dfRenderTrader==='function'){const _r=dfRenderTrader;dfRenderTrader=function(){sk2Prices();const r=_r.apply(this,arguments);
+  if(hasPerk('sv_haggle')){const f=document.querySelector('#panelBody .dft-foot');if(f&&!f.querySelector('.sk2hg'))f.insertAdjacentHTML('beforeend',' · <b class="sk2hg" style="color:#a4c35a">Silver Tongue: buy −20%, sell +20%</b>')}return r};
+  for(const nm of['dfBuy','dfSell']){const f0=nm==='dfBuy'?dfBuy:dfSell;const w=function(){sk2Prices();const sc=P.inv.scrap||0;const r=f0.apply(this,arguments);if((P.inv.scrap||0)!==sc)gainXP('survivor',2,'Trading');return r};if(nm==='dfBuy')dfBuy=w;else dfSell=w}}
+// Shadow Walker: the host scales the detection distance for itself and for clients that report the perk
+if(typeof zmSees==='function'){const _zs=zmSees;zmSees=function(zb,K,t,d){if(t&&(t===P?hasPerk('sv_shadow'):t.t==='rplayer'&&SK2.remote[t.id]&&SK2.remote[t.id].sh))d*=1.43;return _zs.call(this,zb,K,t,d)}}
+function sk2ShSync(force){if(NET.role!=='client')return;const v=hasPerk('sv_shadow')?1:0,now=sklNow();if(!force&&v===SK2.shSent&&now<SK2.shT)return;SK2.shSent=v;SK2.shT=now+15;try{hostSend({k:'sk2p',sh:v})}catch(e){}}
+onHook('netMsg',m=>{if(m&&m.k==='sk2p'&&NET.role==='host'&&m.from)SK2.remote[m.from]={sh:m.sh?1:0}});
+// Dark Adapted: lift the night ambient and push the night fog out (runs after the sky/light update every frame)
+onHook('render',()=>{if(!S||!P||!hasPerk('sv_cateye'))return;const L=S.light;if(!(L>=0))return;const dk=clamp((.55-L)/.43,0,1);if(dk<=0)return;
+  hemi.intensity+=.14*dk;const f=scene.fog;if(f&&f.far<120)f.far=lerp(f.far,f.far*2,dk)});
+// sense pulse: Deep Echo range/duration + Quick Echo recharge/range
+const sk2PulseR=()=>(hasPerk('sv_pulse')?80:40)+(hasPerk('sv_echo')?20:0),sk2PulseDur=()=>hasPerk('sv_pulse')?12:8,sk2PulseCD=()=>hasPerk('sv_echo')?11:SKL_PULSE_CD;
+sklTryPulse=function(){const now=sklNow();if(now<sklPulseReady){sklSfx('deny');sklBump(sklUI.q,'no');sklNoteMsg(`Pulse recharging · ${Math.ceil(sklPulseReady-now)}s`,'#a59e91','pcd');return false}
+  sklPulseReady=now+sk2PulseCD();sklUI.qArmed=true;sklPulse(now);return true};
+sklPulse=function(now){const rad=sk2PulseR();sklRevEnd();
+  Object.assign(sklRev,{on:true,t0:now,end:now+sk2PulseDur(),R:rad,ox:P.x,oy:P.y,oz:P.z,chkT:now+.3,sum:false,thr:false});
+  const L=sklCollect(rad);L.forEach((m,i)=>{m.tr=1.3*(1-Math.cbrt(Math.max(0,1-m.d/rad)));m.p=sklUI.pool[i];m.p.el.className='mk '+m.cat;m.p.b.textContent=''});sklRev.list=L;
+  const r=sklUI.ring;r.classList.remove('go');void r.offsetWidth;r.classList.add('go');sklUI.sense.classList.add('on');sklBump(sklUI.q,'go');
+  sklSfx('ping');gainXP('survivor',1,'Sense pulse');S.shown.skl_pulse=1};
+sklQTick=function(){const now=sklNow(),left=sklPulseReady-now,q=sklUI.q,cd=sk2PulseCD();
+  if(now>sklUI.qLeftT){sklUI.qLeftT=now+1;const mm=$('#minimap');if(mm&&mm.offsetWidth)q.style.left=(mm.offsetLeft+mm.offsetWidth+12)+'px';sklLayout();
+    if(SK2.rageEl&&q.offsetWidth){const l=(q.offsetLeft||0)+58+'px';if(SK2.rageEl.style.left!==l)SK2.rageEl.style.left=l}}
+  if(left>0){const deg=Math.round(clamp(left/cd,0,1)*360);if(deg!==sklUI.qDeg){sklUI.qDeg=deg;sklUI.qcd.style.background=`conic-gradient(rgba(0,0,0,.66) ${deg}deg,rgba(0,0,0,0) 0)`}
+    const t=Math.ceil(left)+'s';if(t!==sklUI.qTxt){sklUI.qTxt=t;sklUI.qt.textContent=t}if(sklUI.qRdy!==false){sklUI.qRdy=false;q.classList.remove('rdy')}}
+  else if(sklUI.qRdy!==true){sklUI.qRdy=true;q.classList.add('rdy');sklUI.qcd.style.background='none';sklUI.qDeg=-1;sklUI.qTxt='';sklUI.qt.textContent='PULSE';if(sklUI.qArmed){sklUI.qArmed=false;sklSfx('ready')}}};
+
+// ---- sounds ----
+function sk2Sfx(type,vol=1){try{if(muted||!ac())return;if(AC.state==='suspended')AC.resume();const t=AC.currentTime+.01;let d;
+  switch(type){
+   case 'crit':d=bus(null,.4*vol,.25);tn(t,'triangle',1480,1320,.22,.003,.16,d);tn(t,'sine',220,90,.3,.004,.18,d);nz(t,.08,'highpass',2600,.8,.18,.002,.07,d);break;
+   case 'rage':d=bus(null,.6*vol,.6);tn(t,'sawtooth',62,48,.32,.02,1.1,bp(d,320,1.2));tn(t,'sine',98,52,.5,.01,.9,d);tn(t+.32,'sine',70,44,.42,.01,.5,d);tn(t+.62,'sine',70,44,.38,.01,.5,d);nz(t,1,'lowpass',500,.8,.22,.05,.9,d);break;
+   case 'respec':d=bus(null,.4*vol,.5);[784,659,523,392].forEach((f,i)=>tn(t+i*.07,'triangle',f,f*.99,.22,.004,.35,d));nz(t,.5,'bandpass',1200,1,.08,.02,.4,d,3000);break;
+   case 'tab':d=bus(null,.18*vol,.15);tn(t,'sine',660,700,.12,.003,.08,d);break}}catch(e){}}
+
+// ---- styles ----
+{const st=document.createElement('style');st.textContent=`
+#skills .win.sk2w{width:1260px;height:min(880px,calc(100vh - 32px));background:linear-gradient(180deg,rgba(40,38,33,.985),rgba(24,23,20,.985))}
+#skills .win.sk2w .bd{padding:12px 14px 12px;overflow:auto;user-select:none}
+.sk2{display:flex;flex-direction:column;gap:10px;min-height:100%}
+.sk2tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.sk2tab{position:relative;display:flex;align-items:center;gap:10px;padding:9px 12px 13px;border:0;cursor:pointer;text-align:left;color:var(--text);font:inherit;background:rgba(0,0,0,.28);box-shadow:inset 0 -2px 0 rgba(255,255,255,.04);transition:background .15s,transform .15s}
+.sk2tab:hover{background:rgba(255,255,255,.06)}
+.sk2tab.on{background:linear-gradient(180deg,var(--cb),rgba(0,0,0,.2));box-shadow:inset 0 3px 0 var(--c),0 0 24px rgba(0,0,0,.35)}
+.sk2tab .ic{width:38px;height:38px;flex:none;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4);box-shadow:inset 0 0 0 2px var(--c)}
+.sk2tab .ic svg{width:20px;height:20px;fill:var(--c)}
+.sk2tab .tx b{display:block;font-size:16px;letter-spacing:.16em;color:var(--c)}
+.sk2tab .tx small{display:block;font-size:11.5px;letter-spacing:.1em;color:var(--dim);margin-top:1px}
+.sk2tab .tx small i{font-style:normal;color:#ffd77a}
+.sk2tab .pts{margin-left:auto;min-width:30px;height:30px;padding:0 8px;border-radius:15px;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;color:#77716a;background:rgba(0,0,0,.35)}
+.sk2tab .pts.on{color:#14130f;background:var(--c);box-shadow:0 0 14px var(--cg);animation:sk2Pts 1.6s ease-in-out infinite}
+@keyframes sk2Pts{50%{box-shadow:0 0 2px var(--cg)}}
+.sk2tab .bar{position:absolute;left:12px;right:12px;bottom:5px;height:3px;background:rgba(255,255,255,.08)}
+.sk2tab .bar u{position:absolute;left:0;top:0;bottom:0;background:var(--c);box-shadow:0 0 6px var(--cg)}
+.sk2tab kbd{position:absolute;right:6px;top:4px;font:700 9px/12px "Roboto Condensed",Arial,sans-serif;color:#77716a}
+.sk2main{flex:1;display:flex;gap:12px;min-height:560px}
+.sk2tree{position:relative;flex:1;min-width:0;overflow:hidden;background:radial-gradient(ellipse at 50% 0%,var(--cb),rgba(0,0,0,0) 60%),repeating-linear-gradient(0deg,rgba(255,255,255,.018) 0 1px,rgba(0,0,0,0) 1px 26px),repeating-linear-gradient(90deg,rgba(255,255,255,.018) 0 1px,rgba(0,0,0,0) 1px 26px),rgba(0,0,0,.3);box-shadow:inset 0 0 60px rgba(0,0,0,.55)}
+.sk2tree:after{content:'';position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(0,0,0,.4))}
+.sk2row{position:absolute;left:0;right:0;height:0;border-top:1px dashed rgba(255,255,255,.05)}
+.sk2row span{position:absolute;left:8px;top:-9px;font-size:10px;font-weight:700;letter-spacing:.14em;color:#5f5a52;background:rgba(18,17,15,.85);padding:1px 5px}
+.sk2row.ok span{color:var(--c);box-shadow:inset 2px 0 0 var(--c)}
+.sk2links{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.sk2links path{fill:none;vector-effect:non-scaling-stroke}
+.sk2links .l0{stroke:rgba(255,255,255,.1);stroke-width:2;stroke-dasharray:4 5}
+.sk2links .l1{stroke:var(--c);stroke-opacity:.35;stroke-width:2;stroke-dasharray:6 6;animation:sk2Flow 1s linear infinite}
+.sk2links .l2{stroke:var(--c);stroke-width:3}
+.sk2links .lg{stroke:var(--c);stroke-opacity:.22;stroke-width:9}
+@keyframes sk2Flow{to{stroke-dashoffset:-12}}
+.sk2n{position:absolute;width:60px;height:60px;margin:-30px 0 0 -30px;padding:0;border:0;background:none;color:#6b665d;cursor:default;font:inherit;z-index:2}
+.sk2n.cap{width:72px;height:72px;margin:-36px 0 0 -36px}
+.sk2n .dm{position:absolute;inset:9px;transform:rotate(45deg);background:linear-gradient(135deg,#2c2a26,#1b1a17);border:2px solid #47433c;box-shadow:0 4px 10px rgba(0,0,0,.6);transition:transform .15s,box-shadow .2s}
+.sk2n.cap .dm{inset:10px;border-width:3px}
+.sk2n.cap .dm:before{content:'';position:absolute;inset:-8px;border:1px solid rgba(255,255,255,.08)}
+.sk2n .ig{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+.sk2n .ig svg{width:22px;height:22px}
+.sk2n.cap .ig svg{width:27px;height:27px}
+.sk2n b{position:absolute;left:50%;top:calc(100% + 1px);transform:translateX(-50%);white-space:nowrap;font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#8d877c;text-shadow:0 1px 2px #000}
+.sk2n em{position:absolute;left:50%;top:calc(100% + 16px);transform:translateX(-50%);white-space:nowrap;font-style:normal;font-size:9.5px;font-weight:700;letter-spacing:.12em;color:#6b665d}
+.sk2n em i{display:inline-block;width:6px;height:6px;margin:0 1.5px;transform:rotate(45deg);background:currentColor;vertical-align:1px}
+.sk2n.own{color:#15130f}
+.sk2n.own .dm{background:linear-gradient(135deg,var(--c),var(--c2));border-color:var(--c);box-shadow:0 0 18px var(--cg),0 4px 10px rgba(0,0,0,.6)}
+.sk2n.own b{color:var(--c)}
+.sk2n.avail{color:var(--c);cursor:pointer}
+.sk2n.avail .dm{border-color:var(--c);background:linear-gradient(135deg,rgba(60,56,50,.95),#1f1d1a);animation:sk2Avail 1.5s ease-in-out infinite}
+.sk2n.avail b{color:#f1e9da}
+.sk2n.avail em{color:var(--c)}
+.sk2n.avail:hover .dm{transform:rotate(45deg) scale(1.1)}
+@keyframes sk2Avail{50%{box-shadow:0 0 0 4px rgba(0,0,0,0),0 0 22px var(--cg)}}
+.sk2n.nopts{color:#a39c90}
+.sk2n.nopts .dm{border-color:var(--c2)}
+.sk2n.nopts b{color:#b0a99c}
+.sk2n.lock{opacity:.62}
+.sk2n.lock em{color:#a85a48}
+.sk2n:hover .dm{box-shadow:0 0 0 2px rgba(255,255,255,.25),0 4px 10px rgba(0,0,0,.6)}
+.sk2n.own:hover .dm{box-shadow:0 0 26px var(--cg),0 0 0 2px rgba(255,255,255,.35)}
+.sk2n .ext{position:absolute;right:-1px;top:-1px;width:9px;height:9px;border-radius:50%;background:#2a2824;box-shadow:inset 0 0 0 2px #6b665d;display:none}
+.sk2n.just .dm{animation:sk2Just .9s ease-out}
+@keyframes sk2Just{0%{transform:rotate(45deg) scale(1.45);box-shadow:0 0 0 0 var(--cg),0 0 60px var(--c)}100%{transform:rotate(45deg) scale(1)}}
+.sk2side{width:310px;flex:none;display:flex;flex-direction:column;gap:9px}
+.sk2card{background:rgba(0,0,0,.26);padding:11px 13px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.03)}
+.sk2card h4{margin:0 0 7px;font-size:11px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase}
+.sk2lvl{display:flex;align-items:center;gap:13px}
+.sk2ring{position:relative;width:86px;height:86px;flex:none;border-radius:50%;background:conic-gradient(var(--c) var(--p),rgba(255,255,255,.07) 0);box-shadow:0 0 22px var(--cb)}
+.sk2ring:before{content:'';position:absolute;inset:6px;border-radius:50%;background:radial-gradient(circle at 50% 35%,#34312b,#191815)}
+.sk2ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:700;color:var(--c);text-shadow:0 0 14px var(--cg);padding-bottom:9px}
+.sk2ring small{position:absolute;left:0;right:0;bottom:19px;text-align:center;font-size:9px;letter-spacing:.2em;color:var(--dim)}
+.sk2lvl .nm{font-size:20px;font-weight:700;letter-spacing:.16em;color:var(--c);text-transform:uppercase}
+.sk2lvl .xp{font-size:12.5px;color:#cfc7b8;margin-top:2px}
+.sk2lvl .xp b{color:var(--text)}
+.sk2lvl .lg{font-size:11.5px;color:#ffd77a;margin-top:4px;letter-spacing:.04em}
+.sk2pts{display:flex;align-items:center;gap:12px}
+.sk2pts .n{font-size:38px;font-weight:700;line-height:1;color:#6f695f;min-width:44px;text-align:center}
+.sk2pts .n.on{color:var(--c);text-shadow:0 0 16px var(--cg)}
+.sk2pts .t{font-size:12.5px;color:#cfc7b8;line-height:1.4}
+.sk2pts .t b{color:var(--text)}
+.sk2chips{display:flex;flex-wrap:wrap;gap:4px}
+.sk2chips span{font-size:11px;padding:2px 7px;background:var(--cb);color:var(--c);box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);letter-spacing:.03em}
+.sk2chips .no{background:none;color:var(--dim);padding:0}
+.sk2src{margin:0;padding:0 0 0 15px;font-size:12.5px;color:#cfc7b8;line-height:1.5}
+.sk2src li::marker{color:var(--c)}
+.sk2resp{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#b8b0a2;line-height:1.4}
+.sk2resp button{border:0;padding:7px 10px;font:700 12px "Roboto Condensed",Arial,sans-serif;letter-spacing:.1em;text-transform:uppercase;cursor:pointer;background:rgba(255,255,255,.07);color:var(--text)}
+.sk2resp button:hover:not([disabled]){background:rgba(255,255,255,.13)}
+.sk2resp button.warn{background:var(--red2);color:#fff;animation:sk2Pts 1s ease-in-out infinite}
+.sk2resp button[disabled]{opacity:.4;cursor:default}
+.sk2foot{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--dim);letter-spacing:.03em}
+.sk2foot b{color:var(--text)}
+.sk2foot .nt{color:#d7c4ff}
+.sk2foot kbd{background:#e3dccf;color:#111;padding:0 5px;font:700 10.5px/15px "Roboto Condensed",Arial,sans-serif}
+#sk2tip{position:fixed;left:0;top:0;z-index:40;width:290px;pointer-events:none;display:none;background:linear-gradient(180deg,rgba(38,36,31,.985),rgba(22,21,18,.985));box-shadow:0 14px 34px rgba(0,0,0,.75),inset 0 3px 0 var(--c);padding:12px 14px 11px;color:#e3dccf;font-size:13px;line-height:1.42}
+#sk2tip .h{font-size:17px;font-weight:700;letter-spacing:.08em;color:var(--c);text-transform:uppercase}
+#sk2tip .k{font-size:10.5px;font-weight:700;letter-spacing:.14em;color:var(--dim);margin:1px 0 7px;text-transform:uppercase}
+#sk2tip .d{color:#e9e1d2}
+#sk2tip .rq{margin-top:8px;font-size:12px;color:#b8b0a2}
+#sk2tip .rq div{display:flex;gap:6px}
+#sk2tip .rq .y{color:#a4c35a}
+#sk2tip .rq .x{color:#e07a62}
+#sk2tip .s{margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,.08);font-size:11.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+#sk2tip .s.own{color:var(--c)}#sk2tip .s.avail{color:#fff}#sk2tip .s.lock{color:#e07a62}#sk2tip .s.nopts{color:#d8b24a}
+.sk2rage{position:absolute;left:250px;bottom:22px;width:44px;height:44px;border-radius:50%;background:rgba(20,20,18,.75);color:#8f897d;display:none;align-items:center;justify-content:center}
+.sk2rage i{position:absolute;inset:0;border-radius:50%;z-index:1}
+.sk2rage svg{position:relative;width:20px;height:20px}
+.sk2rage kbd{position:absolute;right:-6px;top:-6px;z-index:2;background:#e3dccf;color:#111;font:700 10px/14px "Roboto Condensed",Arial,sans-serif;padding:0 4px}
+.sk2rage span{position:absolute;left:-14px;right:-14px;top:100%;margin-top:2px;text-align:center;font-size:9.5px;font-weight:700;letter-spacing:.12em;color:#9b9488;text-shadow:0 1px 2px #000}
+.sk2rage.rdy{color:#ff6a4a;box-shadow:0 0 0 2px rgba(255,106,74,.6),0 0 16px rgba(255,80,50,.35)}
+.sk2rage.rdy span{color:#ff8a6a}
+.sk2rage.on{color:#ffd0c0;background:rgba(120,20,10,.8);box-shadow:0 0 0 2px #ff6a4a,0 0 26px rgba(255,60,30,.7);animation:sk2Beat .55s ease-in-out infinite}
+@keyframes sk2Beat{50%{transform:scale(1.08)}}
+#sk2RageFx{position:fixed;inset:0;pointer-events:none;z-index:3;opacity:0;transition:opacity .6s;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 42%,rgba(150,12,4,.28) 75%,rgba(90,0,0,.6) 100%)}
+#sk2RageFx.on{opacity:1;animation:sk2Vig 1.1s ease-in-out infinite}
+@keyframes sk2Vig{50%{opacity:.7}}
+body.phm-on #sk2RageFx,body.phm-on #sk2tip{display:none!important}
+`;document.head.appendChild(st)}
+
+// ---- DOM: window class, tooltip, rage gauge + vignette, controls row ----
+{const w=sklUI.ov&&sklUI.ov.querySelector('.win');if(w)w.classList.add('sk2w');
+  SK2.tipEl=sklEl('div','',document.body);SK2.tipEl.id='sk2tip';
+  const hud=$('#hud');SK2.rageEl=sklEl('div','sk2rage',hud,`<i></i>${sk2Svg('flame')}<kbd>${SK2_RAGE_KEY.toUpperCase()}</kbd><span>RAGE</span>`);SK2.rageEl.title='Red Mist (N)';
+  SK2.rageFx=sklEl('div','',document.body);SK2.rageFx.id='sk2RageFx';
+  const pt=$('#pause table');if(pt)pt.insertAdjacentHTML('beforeend',`<tr><td>${SK2_RAGE_KEY.toUpperCase()}</td><td>Red Mist rage (Power perk) · 1 / 2 / 3 switch skill trees while K is open</td></tr>`)}
+
+// ---- skill-tree panel ----
+const sk2X=c=>12+c*19,sk2Y=r=>7+r*16.2;
+function sk2Render(){const body=sklUI.body,s=sklS();if(!body||!s)return;if(!SKL_T[SK2.tab])SK2.tab='agility';const T=SKL_T[SK2.tab],tid=T.id,night=isNight();
+  const hd=$('#sklHdInfo');if(hd)hd.innerHTML=night?`<b>NIGHT BONUS ACTIVE · ALL XP ×${sk2NightMul()}</b>`:'Experience is doubled at night';
+  let h='<div class="sk2"><div class="sk2tabs">';
+  SKL_TREES.forEach((X,i)=>{const lv=s.lv[X.id],pts=sklPoints(X.id),max=lv>=SK2_MAX,lg=sk2Legend(X.id),xp=s.xp[X.id],a=max?sklNeed(SK2_MAX)+lg*SK2_LEG_XP:sklNeed(lv),b=max?a+SK2_LEG_XP:sklNeed(lv+1),pct=max&&lg>=SK2_LEG_MAX?100:clamp((xp-a)/(b-a)*100,0,100);
+    h+=`<button class="sk2tab sk-${X.k}${X.id===tid?' on':''}" data-sk2tab="${X.id}"><span class="ic">${X.icon}</span><span class="tx"><b>${X.n.toUpperCase()}</b><small>LEVEL ${lv} / ${SK2_MAX}${lg?` · <i>★ ${lg}</i>`:''}</small></span><span class="pts${pts?' on':''}">${pts}</span><i class="bar"><u style="width:${pct.toFixed(1)}%"></u></i><kbd>${i+1}</kbd></button>`});
+  h+=`</div><div class="sk2main sk-${T.k}"><div class="sk2tree">`;
+  const defs=SK2_DEFS.filter(p=>p.tree===tid),lv=s.lv[tid];
+  for(let r=0;r<6;r++){const L=SK2_ROWLV[tid+r];if(!L)continue;h+=`<div class="sk2row${lv>=L?' ok':''}" style="top:${sk2Y(r)}%"><span>LV ${L}</span></div>`}
+  h+='<svg class="sk2links" viewBox="0 0 1000 1000" preserveAspectRatio="none">';
+  for(const p of defs)for(const rid of p.req){const q=SKL_P[rid];if(!q)continue;const x1=sk2X(q.c)*10,y1=sk2Y(q.r)*10,x2=sk2X(p.c)*10,y2=sk2Y(p.r)*10,my=(y1+y2)/2;
+    const d=x1===x2?`M${x1} ${y1}V${y2}`:`M${x1} ${y1}V${my}H${x2}V${y2}`;const po=!!s.perks[q.id],co=!!s.perks[p.id],cls=po&&co?'l2':po?'l1':'l0';
+    if(cls==='l2')h+=`<path class="lg" d="${d}"/>`;h+=`<path class="${cls}" d="${d}"/>`}
+  h+='</svg>';
+  for(const p of defs){const st=sklPerkState(p),cls=st==='own'?'own':st==='avail'?'avail':st==='nopts'?'nopts':'lock',cap=p.r>=5;
+    const em=st==='own'?'':st==='lv'?`LV ${p.lv}`:'<i></i>'.repeat(p.cost);
+    h+=`<button class="sk2n ${cls}${cap?' cap':''}${SK2.just===p.id?' just':''}" data-sk2="${p.id}" style="left:${sk2X(p.c)}%;top:${sk2Y(p.r)}%"><span class="dm"></span><span class="ig">${sk2Svg(st==='lv'||st==='prev'?'lock':p.ic)}</span><b>${p.n}</b>${em?`<em>${em}</em>`:''}</button>`}
+  h+='</div><div class="sk2side">';
+  // level ring + xp
+  {const xp=s.xp[tid],max=lv>=SK2_MAX,lg=sk2Legend(tid),a=max?sklNeed(SK2_MAX)+lg*SK2_LEG_XP:sklNeed(lv),b=max?a+SK2_LEG_XP:sklNeed(lv+1),pct=max&&lg>=SK2_LEG_MAX?100:clamp((xp-a)/(b-a)*100,0,100);
+    h+=`<div class="sk2card"><div class="sk2lvl"><div class="sk2ring" style="--p:${pct.toFixed(1)}%"><b>${lv}</b><small>LEVEL</small></div><div><div class="nm">${T.n}</div>`+
+      `<div class="xp">${max?(lg>=SK2_LEG_MAX?'Legend maxed':`<b>${Math.floor(xp-a)}</b> / ${SK2_LEG_XP} XP to legend rank ${lg+1}`):`<b>${Math.floor(xp-a)}</b> / ${b-a} XP to level ${lv+1}`}</div>`+
+      `<div class="xp">${Math.floor(xp)} XP total</div>${lg?`<div class="lg">★ Legend ${lg} · ${SK2_LEGTXT[tid](lg)}</div>`:max?'<div class="lg">Mastered · Legend ranks every 2500 XP</div>':''}</div></div></div>`}
+  {const pts=sklPoints(tid),earned=sk2Earned(tid),spent=sk2Spent(tid);
+    h+=`<div class="sk2card"><div class="sk2pts"><div class="n${pts?' on':''}">${pts}</div><div class="t"><b>Skill point${pts===1?'':'s'} to spend</b><br>${spent} of ${earned} earned are in use. Each level gives 1 point, every 5th level a bonus point.</div></div></div>`}
+  {const own=defs.filter(p=>s.perks[p.id]);h+=`<div class="sk2card"><h4>Learned · ${own.length} / ${defs.length}</h4><div class="sk2chips">${own.length?own.map(p=>`<span>${p.n}</span>`).join(''):'<span class="no">Nothing yet. Click a glowing node.</span>'}</div></div>`}
+  h+=`<div class="sk2card"><h4>Earn ${T.n} XP</h4><ul class="sk2src">${SK2_SRC[tid].map(x=>`<li>${x}</li>`).join('')}<li>Surviving a whole night (+50 every tree)</li><li>Everything at night pays <b>×${sk2NightMul()}</b></li></ul></div>`;
+  {const cost=sk2RespCost(tid),sc=P&&P.inv?P.inv.scrap||0:0,conf=SK2.confirm===tid&&sklNow()<SK2.confirmT;
+    h+=`<div class="sk2card sk2resp"><h4 style="margin:0">Respec ${T.n}</h4>${cost?`Refund all ${sk2Spent(tid)} points in this tree for <b style="color:${sc>=cost?'#e3dccf':'#e07a62'}">${cost} scrap</b> (you have ${sc}).`:'No points spent in this tree.'}`+
+      `<button data-sk2resp="${tid}" class="${conf?'warn':''}" ${cost&&sc>=cost?'':'disabled'}>${conf?'Click again to confirm':'Reset tree'}</button></div>`}
+  h+=`</div></div><div class="sk2foot"><span>Click a glowing node to learn it</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> switch trees</span><span>Sense pulse <b>${sk2PulseR()} m</b> · ${sk2PulseDur()} s · recharge ${sk2PulseCD()} s</span>${night?`<span class="nt">Night: all XP ×${sk2NightMul()}</span>`:''}<span>Total level <b>${s.lv.agility+s.lv.power+s.lv.survivor}</b> / ${SK2_MAX*3}</span><span>Perks <b>${Object.keys(s.perks).filter(k=>SKL_P[k]).length}</b> / ${SK2_DEFS.length}</span></div></div>`;
+  body.innerHTML=h;SK2.just=null;sklUI.panelDirty=false;if(SK2.hover){const el=body.querySelector(`[data-sk2="${SK2.hover}"]`);if(el)sk2TipShow(el);else sk2TipHide()}}
+sklRender=sk2Render;
+function sk2RespCost(t){const sp=sk2Spent(t);return sp?20+sp*8:0}
+function sk2Respec(t){const s=sklS();if(!s||!SKL_T[t])return;const cost=sk2RespCost(t);if(!cost)return;
+  if(SK2.confirm!==t||sklNow()>SK2.confirmT){SK2.confirm=t;SK2.confirmT=sklNow()+4;sklSfx('deny',.4);sk2Render();return}
+  SK2.confirm=null;if(!has('scrap',cost)){sklSfx('deny');feedMsg('Not enough scrap to respec');sk2Render();return}
+  take('scrap',cost);if(typeof feed==='function')feed('scrap',-cost);let n=0;for(const p of SK2_DEFS)if(p.tree===t&&s.perks[p.id]){delete s.perks[p.id];n++}
+  s.resp=s.resp||{};s.resp[t]=(s.resp[t]||0)+1;s.dirty=true;sk2Prices();sk2ShSync(true);sk2Sfx('respec');feedMsg(`${SKL_T[t].n} tree reset: ${n} perk${n===1?'':'s'} refunded`);runHook('perk','respec:'+t);sk2Render()}
+sklBuy=function(id){const p=SKL_P[id],s=sklS();if(!p||!s)return false;if(sklPerkState(p)!=='avail'){sklSfx('deny');return false}
+  s.perks[id]=true;s.dirty=true;SK2.just=id;sklSfx('perk');feedMsg('Perk learned: '+p.n);
+  if(id==='ag_grapple'&&ITEMS.grapple){if(S.bps&&!S.bps.includes('grapple')){S.bps.push('grapple');feedMsg('New recipe: '+ITEMS.grapple.n)}gain('grapple',1,true);if(typeof feed==='function')feed('grapple',1)}
+  if(id==='sv_haggle')sk2Prices();if(id==='pw_rage')sklTip('sk2_rage','Red Mist','Press <b>N</b> to enter a rage: 12 seconds of +40% melee damage, 25% less damage taken and half-cost swings. It recharges in 75 seconds (the red gauge next to the pulse gauge).');
+  runHook('perk',id);sk2ShSync(true);sklUI.panelDirty=true;sk2Render();return true};
+sklOpen=function(){if(!P||!P.alive)return;for(const k of['inv','panel','guide','raid','mapov']){const e=$('#'+k);if(e)e.classList.add('hidden')}if(S)S.shown.skl_k=1;
+  if(!sklPoints(SK2.tab)){const t=SKL_TREES.find(X=>sklTreeBuy(X.id));if(t)SK2.tab=t.id}SK2.hover=null;SK2.confirm=null;sk2TipHide();sk2Render();openOverlay('#skills');sklSfx('open')};
+function sk2Tab(t){if(!SKL_T[t]||SK2.tab===t)return;SK2.tab=t;SK2.hover=null;SK2.confirm=null;sk2TipHide();sk2Sfx('tab');sk2Render()}
+// tooltip
+function sk2TipShow(el){const id=el.getAttribute('data-sk2'),p=SKL_P[id],s=sklS(),tip=SK2.tipEl;if(!p||!s||!tip)return;SK2.hover=id;const st=sklPerkState(p),T=SKL_T[p.tree];
+  const lab={own:'Learned',avail:`Click to learn · ${p.cost} point${p.cost>1?'s':''}`,nopts:`Needs ${p.cost} point${p.cost>1?'s':''} · you have ${sklPoints(p.tree)}`,lv:`Unlocks at ${T.n} level ${p.lv}`,prev:'Learn the linked perk first'}[st];
+  const cls=st==='own'?'own':st==='avail'?'avail':st==='nopts'?'nopts':'lock';
+  let rq='';if(p.req.length||st==='lv'){rq='<div class="rq">';rq+=`<div class="${(s.lv[p.tree]||0)>=p.lv?'y':'x'}">${(s.lv[p.tree]||0)>=p.lv?'✓':'✗'} ${T.n} level ${p.lv}</div>`;
+    for(const r of p.req){const q=SKL_P[r];if(q)rq+=`<div class="${s.perks[r]?'y':'x'}">${s.perks[r]?'✓':'✗'} ${q.n}</div>`}rq+='</div>'}
+  tip.className='sk-'+T.k;tip.innerHTML=`<div class="h">${p.n}</div><div class="k">${T.n} · tier ${p.r+1} · cost ${p.cost}</div><div class="d">${p.d}</div>${rq}<div class="s ${cls}">${lab}</div>`;
+  tip.style.display='block';const r=el.getBoundingClientRect(),tw=tip.offsetWidth||290,th=tip.offsetHeight||150;let x=r.right+12,y=r.top+r.height/2-th/2;
+  if(x+tw>innerWidth-8)x=r.left-tw-12;y=clamp(y,8,innerHeight-th-8);tip.style.left=Math.round(x)+'px';tip.style.top=Math.round(y)+'px'}
+function sk2TipHide(){SK2.hover=null;if(SK2.tipEl)SK2.tipEl.style.display='none'}
+if(sklUI.body){const B=sklUI.body;
+  B.addEventListener('click',e=>{const t=e.target&&e.target.closest?e.target:null;if(!t)return;const tab=t.closest('[data-sk2tab]');if(tab){sk2Tab(tab.getAttribute('data-sk2tab'));return}
+    const n=t.closest('[data-sk2]');if(n){sklBuy(n.getAttribute('data-sk2'));return}const rs=t.closest('[data-sk2resp]');if(rs&&!rs.disabled)sk2Respec(rs.getAttribute('data-sk2resp'))});
+  B.addEventListener('mouseover',e=>{const n=e.target&&e.target.closest?e.target.closest('[data-sk2]'):null;if(n){if(SK2.hover!==n.getAttribute('data-sk2')||SK2.tipEl.style.display!=='block')sk2TipShow(n)}else if(SK2.hover)sk2TipHide()});
+  B.addEventListener('mouseleave',()=>sk2TipHide())}
+addEventListener('keydown',e=>{if(e.target&&e.target.tagName==='INPUT')return;if(!inGame()||!S)return;const k=(e.key||'').toLowerCase();
+  if(sklOpenNow()){if(k==='1'||k==='2'||k==='3'){e.preventDefault();sk2Tab(SKL_TREES[+k-1].id)}return}
+  if(k===SK2_RAGE_KEY&&!e.repeat&&S.active&&P&&P.alive&&!anyOpen())sk2RageTry()});
+
+// ---- hooks ----
+onHook('playerTick',()=>{if(!sklS())return;sk2FlowTick();sk2NightTick()});
+onHook('hud',()=>{if(!S)return;sk2RageTick();if(!sklOpenNow()&&SK2.tipEl&&SK2.tipEl.style.display==='block')sk2TipHide();
+  if(SK2.confirm&&sklNow()>SK2.confirmT&&sklOpenNow()){SK2.confirm=null;sk2Render()}});
+onHook('clientTick',()=>sk2ShSync(false));
+onHook('death',()=>{sk2RageEnd();SK2.flowEnd=-1;if(SK2.nightRun)SK2.nightRun.ok=false});
+onHook('newGame',()=>{sk2RageEnd();SK2.rage.ready=0;SK2.flowEnd=-1;SK2.lastAct=null;SK2.streak=0;SK2.streakT=-99;SK2.remote={};SK2.shSent=-1;SK2.wasNight=null;SK2.nightRun=null;SK2.confirm=null;sk2TipHide();sk2Prices()});
+onHook('saveChar',ch=>{const s=sklS();if(s&&ch&&ch.ext)ch.ext.sk2={v:1,resp:Object.assign({},s.resp||{}),tab:SK2.tab}});
+onHook('loadChar',ch=>{const s=sklS();if(!s)return;const x=ch&&ch.ext&&ch.ext.sk2;if(x&&typeof x==='object'){if(x.resp&&typeof x.resp==='object')s.resp=Object.assign({},x.resp);if(SKL_T[x.tab])SK2.tab=x.tab}
+  for(const T of SKL_TREES){const xp=+s.xp[T.id];s.xp[T.id]=isFinite(xp)&&xp>0?xp:0;s.lv[T.id]=sklLevelOf(s.xp[T.id])} // levels follow the new curve
+  s.dirty=true;sklUI.panelDirty=true;sk2Prices();sk2ShSync(true)});
+
+/* ================= HUD OVERHAUL: COMPASS BAR, LOCAL MINIMAP, VITALS AND QUICK HEAL ================= */
+// Wave-3 "hud" module. Rebuilds the in-game HUD in one visual language (dark glass panels, amber accent):
+//  · Top compass bar: smooth heading tape (cardinals, 5°/15° ticks, heading box) with markers + distance for quest
+//    waypoints, bases (TC / S.bases), sleeping bags, teammates, crash site, airdrop, nearest safe zone and the dog.
+//    Clock, day, day/night icon, weather and temperature sit in the bar's end caps.
+//  · Local minimap (~100 m radius) bottom-left, heading-up or north-up (N). Sharp 128 m tiles (2 px/m) are rendered
+//    from the terrain samplers (groundH / forest / onRoad), district pads and the static collision boxes (building
+//    footprints shaded by height) in small time slices, cached (LRU) and blitted at ~10 Hz; between redraws the
+//    canvas is moved/rotated with a CSS transform so it stays smooth at 60 fps. Other modules' 'minimap' hooks run on
+//    top in WORLD METRES (s = 1) — the old 170 px map used s = 170/WS, so their pixel sizes become metre sizes.
+//  · Vitals panel (next to the minimap): HP with damage-lag ghost bar and heal-over-time preview, healing item counts,
+//    stamina, food, water, skills XP strip; status icons (radiation, bleeding, poison, cold, wet).
+//  · H = quick heal: best of medkit > syringe > bandage through primary() (anim2's use animations play, sv_medic and
+//    other primary() wrappers apply), then switches back. J = hide objective / hints (was H). N = minimap rotation.
+//  · Weapon panel (name, ammo, durability via wpDurability(id) when weapons provides it, else weaponDurability).
+//  · Quest tracker + toasts (API below), restyled tutorial objective, damage direction arcs, hit marker, low-HP pulse.
+//  · Adds a craftable Field Medkit (id 'medkit') when no medkit item exists, and implements the sv_medic perk effect
+//    (+30% from healing items, used 30% faster; replaces the old skills module's +50% bonus so it doesn't stack).
+// Public API (all safe to call any time):
+//   HUD.setQuest({title,step,text}) · HUD.clearQuest() · HUD.setWaypoint(id,{x,z,label,color,icon}) · HUD.clearWaypoint(id)
+//   HUD.toast(text,kind)  kind: 'info'|'good'|'warn'|'bad'|'quest'
+//   hudSetObjective({title,text,x,z,label}) · hudClearObjective() · hudMarker(id,{x,z,label,color,icon}) · hudMarkerRemove(id) · hudToast(text,kind)
+// Optional input: a global safeZoneList() -> [{x,z,r,name}] (story) adds safe zones to the compass / minimap.
+const HX={built:false,rot:true,range:100,SPAN:150,wp:new Map(),quest:null,hideTrk:false,el:{},cmp:{},cw:0,ppd:0,hd:0,
+  mk:[],mkT:0,slowT:0,layT:0,lastT:0,qh:null,qhWant:0,dmg:[],hits:0,
+  vit:{ghost:100,hold:0,last:100,hpTxt:'',cls:'',meds:'',st:''},
+  mm:{cv:null,ctx:null,px:null,D:0,S:0,N:0,M:18,dpr:1,k:1,cx:0,cz:0,drawT:0,tiles:new Map(),job:null,grid:null,gridN:-1,gridT:0,bind:new Map(),hookN:-1,hooks:[],img:null,sc:null,loc:'',locT:0}};
+try{if(localStorage.getItem('hx_mmRot')==='0')HX.rot=false}catch(e){}
+const HX_T=128,HX_RES=2,HX_CARD={0:'N',45:'NE',90:'E',135:'SE',180:'S',225:'SW',270:'W',315:'NW'};
+const hxEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const hxDist=d=>d<1000?Math.round(d)+'m':(d/1000).toFixed(d<9950?1:0)+'km';
+function hxHeading(){return P?((-(P.yaw||0)*180/Math.PI)%360+360)%360:0}
+
+// ---------------- icons (24x24, currentColor) ----------------
+const HXI={
+  heart:{f:'M12 21s-7.6-4.6-9.7-9.4C.9 8 3.1 4.5 6.6 4.5c2.1 0 3.6 1.1 4.4 2.6.8-1.5 2.3-2.6 4.4-2.6 3.5 0 5.7 3.5 4.3 7.1C19.6 16.4 12 21 12 21z'},
+  bolt:{f:'M13.5 2 4.5 13.5h6L9.5 22l9-12h-6z'},
+  food:{f:'M6.5 2v7.5c0 1.1.7 2 1.7 2.4V22h2.1V11.9c1-.4 1.7-1.3 1.7-2.4V2h-1.5v6h-1V2H8v6H7V2zM17 2c-2 0-3.5 2.6-3.5 6.5V14h2.2v8H18V2z'},
+  drop:{f:'M12 2.5S5 10.3 5 14.6a7 7 0 0 0 14 0C19 10.3 12 2.5 12 2.5z'},
+  blood:{f:'M10 3S4.5 9.4 4.5 13a5.5 5.5 0 0 0 11 0C15.5 9.4 10 3 10 3zM18 11s-2.6 3-2.6 4.6a2.6 2.6 0 0 0 5.2 0C20.6 14 18 11 18 11z'},
+  flask:{f:'M9 2h6v2h-1v4.6l5.4 9.6A2.5 2.5 0 0 1 17.2 22H6.8a2.5 2.5 0 0 1-2.2-3.8L10 8.6V4H9zm-1.7 14h9.4l-2.4-4.4H9.7z'},
+  cold:{s:'M12 2v20M3.4 7l17.2 10M3.4 17 20.6 7M9.5 3.5 12 6l2.5-2.5M9.5 20.5 12 18l2.5 2.5',w:1.9},
+  wet:{f:'M8 4S3.5 9 3.5 11.8a4.5 4.5 0 0 0 9 0C12.5 9 8 4 8 4zm8.5 6s-3 3.4-3 5.4a3 3 0 0 0 6 0c0-2-3-5.4-3-5.4z'},
+  medkit:{f:'M9 3h6a1 1 0 0 1 1 1v2h4a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4V4a1 1 0 0 1 1-1zm1 3h4V5h-4zm1 4v3H8v2.4h3v3h2.4v-3h3V13h-3v-3z'},
+  syringe:{s:'M18.5 2.5l3 3M20 4l-3.2 3.2M17.4 6.6 7.5 16.5 4 17l.5-3.5 9.9-9.9zM4 20l2.2-2.2M10.5 9.5l1.6 1.6M13 7l1.6 1.6',w:1.9},
+  bandage:{f:'M3.6 15.3 15.3 3.6a3.4 3.4 0 0 1 4.8 0l.3.3a3.4 3.4 0 0 1 0 4.8L8.7 20.4a3.4 3.4 0 0 1-4.8 0l-.3-.3a3.4 3.4 0 0 1 0-4.8zm6.4-3.2a.9.9 0 1 0 1.3 1.3.9.9 0 0 0-1.3-1.3zm2.6-2.6a.9.9 0 1 0 1.3 1.3.9.9 0 0 0-1.3-1.3zm0 5.2a.9.9 0 1 0 1.3 1.3.9.9 0 0 0-1.3-1.3zm2.6-2.6a.9.9 0 1 0 1.3 1.3.9.9 0 0 0-1.3-1.3z'},
+  wp:{f:'M12 1.5 20.5 12 12 22.5 3.5 12zm0 5.5L8 12l4 5 4-5z'},
+  base:{f:'M12 2.5 1.5 11h3v10h6v-6h3v6h6V11h3z'},
+  bag:{f:'M12 3 2 21h20zm0 7.5L7.8 19h8.4z'},
+  mate:{f:'M12 2.5a4.2 4.2 0 1 1 0 8.4 4.2 4.2 0 0 1 0-8.4zM4 21.5c0-4.5 3.5-8 8-8s8 3.5 8 8z'},
+  fire:{f:'M12.5 1.5c.8 4.2 6.5 6.4 6.5 12.6a7 7 0 0 1-14 0c0-3.4 2-5.6 3.3-6.6-.1 2.2.9 3.6 2.2 3.8-.6-3.4 0-6.9 2-9.8z'},
+  drop2:{f:'M2 11.5a10 8.5 0 0 1 20 0c-1.2-1-2.4-1-3.4 0-1.1-1-2.3-1-3.4 0-1.1-1-2.3-1-3.2-.1-1-.9-2.1-.9-3.2.1-1.1-1-2.3-1-3.4 0-1.1-1-2.3-1-3.4 0zM9.5 16h5v6h-5z',s:'M3.5 12 10 16.5M20.5 12 14 16.5',w:1.3},
+  safe:{f:'M12 1.8 3.5 5v6.2c0 5.3 3.6 9.6 8.5 11 4.9-1.4 8.5-5.7 8.5-11V5zm-1.2 14.8-4-4 1.7-1.7 2.3 2.3 5-5 1.7 1.7z'},
+  paw:{f:'M7.2 9.6a2.1 2.6 0 1 1 0-5.2 2.1 2.6 0 0 1 0 5.2zm9.6 0a2.1 2.6 0 1 1 0-5.2 2.1 2.6 0 0 1 0 5.2zM4 14.4a2 2.4 0 1 1 0-4.8 2 2.4 0 0 1 0 4.8zm16 0a2 2.4 0 1 1 0-4.8 2 2.4 0 0 1 0 4.8zM12 11c3 0 6 4.2 6 7.2 0 2.1-2 3.2-3.6 2.6-1-.4-1.6-.8-2.4-.8s-1.4.4-2.4.8C8 21.4 6 20.3 6 18.2 6 15.2 9 11 12 11z'},
+  sun:{f:'M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z',s:'M12 1.5v2.6M12 19.9v2.6M1.5 12h2.6M19.9 12h2.6M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8',w:1.8},
+  moon:{f:'M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5a8.6 8.6 0 1 0 11.1 11.1z'},
+  cloud:{f:'M7 18.5a4.5 4.5 0 0 1-.6-9A6.2 6.2 0 0 1 18.2 8a5.2 5.2 0 0 1-.4 10.5z'},
+  rain:{f:'M7 14.5a4.2 4.2 0 0 1-.6-8.4A6 6 0 0 1 17.8 5a4.8 4.8 0 0 1-.3 9.5z',s:'M8 17.5l-1 3M12.5 17.5l-1 3M17 17.5l-1 3',w:1.7},
+  storm:{f:'M7 13.5a4.2 4.2 0 0 1-.6-8.4A6 6 0 0 1 17.8 4a4.8 4.8 0 0 1-.3 9.5h-2.2l-3.8 5h2.6l-3 5 1-4H9.5l2-6z'},
+  redmoon:{f:'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zm-2.5 4.5a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2zm5 6a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z'},
+  arrow:{f:'M12 1.8 20.4 21.5 12 16.6 3.6 21.5z'},
+  ammo:{f:'M8 3h3v4H8zm5 0h3v4h-3zM7 8h5v13H7zm6 0h5v13h-5z'},
+};
+{const p=(r,a)=>(12+r*Math.cos(a)).toFixed(2)+' '+(12+r*Math.sin(a)).toFixed(2),bl=c=>{const a0=(c-30)*Math.PI/180,a1=(c+30)*Math.PI/180;
+  return `M${p(3.4,a0)}L${p(10.2,a0)}A10.2 10.2 0 0 1 ${p(10.2,a1)}L${p(3.4,a1)}A3.4 3.4 0 0 0 ${p(3.4,a0)}Z`};
+ HXI.rad={f:'M12 10.3a1.7 1.7 0 1 1 0 3.4 1.7 1.7 0 0 1 0-3.4z'+bl(90)+bl(210)+bl(330)}}
+function hxSvg(n,cls){const d=HXI[n];if(!d)return'';return `<svg class="hxi${cls?' '+cls:''}" viewBox="0 0 24 24" aria-hidden="true">${d.f?`<path d="${d.f}" fill="currentColor" fill-rule="evenodd"/>`:''}${d.s?`<path d="${d.s}" fill="none" stroke="currentColor" stroke-width="${d.w||2}" stroke-linecap="round" stroke-linejoin="round"/>`:''}</svg>`}
+const HX_P2D={};function hxP2D(n){if(n in HX_P2D)return HX_P2D[n];let r=null;try{if(typeof Path2D==='function'&&HXI[n]){const d=HXI[n];r={f:d.f?new Path2D(d.f):null,s:d.s?new Path2D(d.s):null,w:d.w||2}}}catch(e){r=null}HX_P2D[n]=r;return r}
+
+// ---------------- CSS ----------------
+{const st=document.createElement('style');st.textContent=`
+#hud{--mm:clamp(160px,21vh,260px);--hx-cw:clamp(460px,44vw,860px);--hx-sw:clamp(84px,7.4vw,126px);--hx-vw:clamp(214px,17vw,282px);--hx-ww:clamp(206px,15.5vw,256px);
+ --hx-bg:linear-gradient(180deg,rgba(22,23,24,.82),rgba(12,13,14,.72));--hx-bd:rgba(255,255,255,.085);--hx-acc:#f2b84b;--hx-txt:#efe8da;--hx-dim:#9d968a}
+.hxi{width:1em;height:1em;display:inline-block;vertical-align:middle;flex:none;overflow:visible}
+.hx-pn{background:var(--hx-bg);border:1px solid var(--hx-bd);border-radius:4px;box-shadow:0 6px 22px rgba(0,0,0,.36),inset 0 1px 0 rgba(255,255,255,.045)}
+#hud kbd.hxk{display:inline-block;min-width:15px;text-align:center;font:700 10px/14px "Roboto Condensed",Arial,sans-serif;background:#e9e1d1;color:#15120c;padding:0 4px;border-radius:2px;box-shadow:0 2px 0 #7d715d}
+#compass,#clock,#dirind,#hitm{display:none!important}
+#hud #netinfo{top:60px}
+/* compass bar */
+#hxCmp{position:absolute;left:50%;top:8px;transform:translateX(-50%);width:var(--hx-cw);height:34px;display:flex;z-index:1}
+#hxCmp .sd{flex:none;width:var(--hx-sw);display:flex;align-items:center;gap:7px;padding:0 10px;color:var(--hx-txt);white-space:nowrap;overflow:hidden}
+#hxCmp .sd.r{justify-content:flex-end;text-align:right}
+#hxCmp .sd .hxi{font-size:19px}
+#hxCmp .sd b{display:block;font-size:15.5px;line-height:15px;font-variant-numeric:tabular-nums;letter-spacing:.04em}
+#hxCmp .sd small{display:block;font-size:9.5px;line-height:11px;letter-spacing:.16em;color:var(--hx-dim);font-weight:700;margin-top:2px;text-transform:uppercase}
+#hxCmp .dn{color:#ffcf6e;filter:drop-shadow(0 0 5px rgba(255,190,80,.45))}#hxCmp .dn.nt{color:#b8c6ff;filter:drop-shadow(0 0 5px rgba(150,170,255,.4))}#hxCmp .dn.dk{color:#ff9e6a}
+#hxCmp .wi{color:#d4dbe2}#hxCmp .wi.rain{color:#8cc2ff}#hxCmp .wi.storm{color:#c7b6ff}#hxCmp .wi.red{color:#ff5038;filter:drop-shadow(0 0 6px rgba(255,40,20,.7))}
+#hxCmp .wx.red b{color:#ff6a50}
+#hxCmp .tp{position:relative;flex:1;overflow:hidden;border-left:1px solid var(--hx-bd);border-right:1px solid var(--hx-bd);-webkit-mask-image:linear-gradient(90deg,transparent,#000 11%,#000 89%,transparent);mask-image:linear-gradient(90deg,transparent,#000 11%,#000 89%,transparent)}
+#hxCmp .st{position:absolute;left:0;top:0;bottom:0;width:1px;will-change:transform}
+#hxCmp .st i{position:absolute;bottom:0;width:1px;height:4px;margin-left:-.5px;background:rgba(239,232,218,.38)}
+#hxCmp .st i.m{height:6px;background:rgba(239,232,218,.62)}#hxCmp .st i.c{height:9px;width:2px;margin-left:-1px;background:var(--hx-txt)}
+#hxCmp .st b{position:absolute;top:13px;transform:translateX(-50%);font-size:10px;line-height:11px;color:rgba(239,232,218,.5);font-weight:700;font-variant-numeric:tabular-nums}
+#hxCmp .st b.c{top:11px;font-size:13.5px;line-height:14px;color:var(--hx-txt);letter-spacing:.04em}#hxCmp .st b.n{color:var(--hx-acc);text-shadow:0 0 8px rgba(242,184,75,.55)}
+#hxCmp .ctr{position:absolute;left:50%;top:10px;bottom:0;width:2px;margin-left:-1px;background:linear-gradient(180deg,rgba(242,184,75,.9),rgba(242,184,75,.1));z-index:2}
+#hxCmp .hd{position:absolute;left:50%;top:0;transform:translateX(-50%);z-index:3;background:var(--hx-acc);color:#17130a;font-size:10px;line-height:11px;font-weight:700;padding:0 5px 1px;border-radius:0 0 3px 3px;font-variant-numeric:tabular-nums;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+#hxCmp .mk{position:absolute;inset:0;z-index:4}
+#hxCmp .hm{position:absolute;left:0;top:1px;width:16px;height:16px;margin-left:-8px;display:none;filter:drop-shadow(0 1px 1px rgba(0,0,0,.95)) drop-shadow(0 0 2px rgba(0,0,0,.6));will-change:transform}
+#hxCmp .hm .hxi{width:16px;height:16px}
+#hxCmp .hm.q{animation:hxBob 1.6s ease-in-out infinite}
+@keyframes hxBob{50%{margin-top:2px}}
+#hxCmp .dr{position:absolute;top:100%;height:15px;pointer-events:none;z-index:1}
+#hxCmp .dl{position:absolute;left:0;top:3px;display:none;white-space:nowrap;font-size:10.5px;line-height:12px;font-weight:700;letter-spacing:.03em;color:var(--hx-txt);text-shadow:0 1px 2px #000,0 0 4px #000,0 0 8px rgba(0,0,0,.6);font-variant-numeric:tabular-nums;will-change:transform}
+#hxCmp .dl.c{color:#fff;font-size:11.5px}
+/* minimap */
+#hxMM{position:absolute;left:16px;bottom:16px;width:var(--mm);height:var(--mm)}
+#hxMM .cl{position:absolute;inset:0;border-radius:50%;overflow:hidden;background:#183447;box-shadow:0 0 0 1px rgba(0,0,0,.7),0 8px 26px rgba(0,0,0,.45)}
+#hxMM #minimap{position:absolute;left:50%;top:50%;bottom:auto;right:auto;border:0;background:none;opacity:1;transform-origin:50% 50%;will-change:transform}
+#hxMM .vg{position:absolute;inset:0;border-radius:50%;box-shadow:inset 0 0 22px 6px rgba(0,0,0,.42);pointer-events:none}
+#hxMM .r50{position:absolute;inset:25%;border-radius:50%;border:1px dashed rgba(255,255,255,.16)}
+#hxMM .cone{position:absolute;inset:6%;border-radius:50%;background:conic-gradient(from -37deg,rgba(255,236,190,.2) 0deg 74deg,rgba(0,0,0,0) 74deg 360deg);-webkit-mask-image:radial-gradient(circle,#000 0,rgba(0,0,0,.55) 42%,rgba(0,0,0,0) 70%);mask-image:radial-gradient(circle,#000 0,rgba(0,0,0,.55) 42%,rgba(0,0,0,0) 70%);will-change:transform}
+#hxMM .me{position:absolute;left:50%;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;color:#fff;filter:drop-shadow(0 0 1px #000) drop-shadow(0 1px 2px rgba(0,0,0,.8));will-change:transform}
+#hxMM .me .hxi{width:18px;height:18px}
+#hxMM .rg{position:absolute;inset:-3px;border-radius:50%;border:3px solid rgba(16,17,18,.9);box-shadow:0 0 0 1px rgba(242,184,75,.38),inset 0 0 0 1px rgba(242,184,75,.18);pointer-events:none;transition:box-shadow .6s,border-color .6s}
+#hxMM.red .rg{border-color:rgba(70,6,3,.92);box-shadow:0 0 0 1px rgba(255,60,30,.7),0 0 14px rgba(255,40,20,.55)}
+#hxMM .tk{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;will-change:transform}
+#hxMM .cd{position:absolute;left:50%;top:50%;width:16px;height:14px;margin:-7px 0 0 -8px;text-align:center;font-size:10.5px;line-height:14px;font-weight:700;color:#e9e1d2;text-shadow:0 0 3px #000,0 1px 2px #000;will-change:transform}
+#hxMM .cd.n{background:var(--hx-acc);color:#17130a;border-radius:3px;text-shadow:none;box-shadow:0 1px 3px rgba(0,0,0,.6)}
+#hxMM .lb{position:absolute;left:2px;bottom:100%;margin-bottom:7px;max-width:calc(var(--mm) - 30px);display:flex;gap:6px;align-items:baseline;white-space:nowrap;overflow:hidden;font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--hx-txt);text-shadow:0 1px 3px #000}
+#hxMM .lb small{font-size:10px;letter-spacing:.1em;color:var(--hx-dim)}
+#hxMM .lb .rm{color:var(--hx-acc)}
+#hud #sklQ{left:calc(16px + var(--mm)*.5 + (var(--mm)*.5 + 12px)*.7071 - 22px)!important;bottom:calc(16px + var(--mm)*.5 + (var(--mm)*.5 + 12px)*.7071 - 22px)!important}
+#hud #sklQ .t{left:100%;right:auto;top:50%;margin:-6px 0 0 7px;text-align:left;white-space:nowrap}
+#hud #chat{bottom:calc(var(--mm) + 50px)}
+#hud #kfeed{bottom:calc(var(--mm) + 92px)}
+/* vitals */
+#hud #vitals{left:calc(30px + var(--mm));right:auto;bottom:16px;width:var(--hx-vw);display:grid;grid-template-columns:1fr 1fr;column-gap:12px;row-gap:5px;padding:9px 11px 8px;
+ background:var(--hx-bg);border:1px solid var(--hx-bd);border-radius:4px;box-shadow:0 6px 22px rgba(0,0,0,.36),inset 0 1px 0 rgba(255,255,255,.045)}
+#vitals>*{grid-column:1/-1;order:6}
+#vitals .vbar{height:14px;background:none;position:relative;display:block}
+#vitals .vbar .ic{position:absolute;left:0;top:0;width:14px;height:14px;font-size:7.5px;line-height:14px;text-align:center;color:var(--hx-dim);overflow:hidden}
+#vitals .vbar .ic .hxi{width:13px;height:13px;vertical-align:top;margin-top:.5px}
+#vitals .vbar .fill{position:absolute;left:19px;right:31px;top:5px;bottom:auto;height:4px;background:rgba(255,255,255,.09);border-radius:2px;overflow:hidden}
+#vitals .vbar .fill i{height:100%;border-radius:2px;transition:width .25s}
+#vitals .vbar .val{position:absolute;left:auto;right:0;top:0;width:29px;text-align:right;font-size:11.5px;line-height:14px;font-weight:700;color:var(--hx-txt);text-shadow:none;font-variant-numeric:tabular-nums}
+#vitals .vbar.hx-hp{height:22px;order:1}
+#vitals .hx-hp .ic{width:18px;height:22px;color:#ff6b57;line-height:22px}#vitals .hx-hp .ic .hxi{width:17px;height:17px;margin-top:2.5px}
+#vitals .hx-hp .fill{left:24px;right:44px;top:6px;height:10px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(255,255,255,.05)}
+#vitals .hx-hp .val{display:none}
+#vitals .hx-hp .fill i#bHp{position:relative;z-index:2;background:linear-gradient(90deg,#5c9a2c,#a2d85e)!important;box-shadow:0 0 8px rgba(155,211,90,.3);transition:width .12s}
+#vitals .hx-hp.mid .fill i#bHp{background:linear-gradient(90deg,#b98a22,#f0c94c)!important}
+#vitals .hx-hp.low .fill i#bHp{background:linear-gradient(90deg,#a32616,#ff5a40)!important;animation:hxHpBlink .9s ease-in-out infinite}
+@keyframes hxHpBlink{50%{filter:brightness(1.5)}}
+#vitals .hx-hp .fill:after{content:'';position:absolute;inset:0;z-index:3;background:repeating-linear-gradient(90deg,rgba(0,0,0,0) 0 calc(10% - 1px),rgba(10,10,10,.45) calc(10% - 1px) 10%);pointer-events:none}
+#vitals .hx-gh{position:absolute;left:0;top:0;bottom:0;width:0;background:#f6e2b8;opacity:.8;z-index:1;border-radius:2px}
+#vitals .hx-rg{position:absolute;left:0;top:0;bottom:0;width:0;z-index:1;background:repeating-linear-gradient(-45deg,rgba(162,216,94,.6) 0 3px,rgba(162,216,94,.18) 3px 6px);animation:hxRg 1s linear infinite;background-size:8.5px 8.5px}
+@keyframes hxRg{to{background-position:8.5px 0}}
+#vitals .hx-hpv{position:absolute;right:0;top:0;width:42px;text-align:right;font-size:19px;line-height:22px;font-weight:700;color:var(--hx-txt);font-variant-numeric:tabular-nums;text-shadow:0 1px 3px rgba(0,0,0,.6)}
+#vitals .hx-hp.low .hx-hpv{color:#ff7058}
+#vitals .hx-meds{order:2;display:flex;align-items:center;gap:7px;height:17px;font-size:11px;font-weight:700;color:var(--hx-txt);padding-left:1px}
+#vitals .hx-meds .lb{font-size:9.5px;letter-spacing:.16em;color:var(--hx-dim);margin-right:auto}
+#vitals .hx-meds .m{display:flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums;transition:opacity .3s}
+#vitals .hx-meds .m .hxi{width:14px;height:14px}
+#vitals .hx-meds .m.z{opacity:.28}#vitals .hx-meds .m.k{color:#ff7a66}#vitals .hx-meds .m.s{color:#9fd8ff}#vitals .hx-meds .m.b{color:#efe3c8}
+#vitals .hx-meds.none .lb{color:#c77a6a}
+#vitals .hx-meds.go{animation:hxGo .5s ease-out}
+@keyframes hxGo{0%{filter:brightness(2)}100%{filter:none}}
+#vitals .pk-sta,#vitals .hx-sta{order:3}
+#vitals .hx-cal,#vitals .hx-hyd{order:4;grid-column:auto}
+#vitals .hx-cal .fill,#vitals .hx-hyd .fill{right:27px}#vitals .hx-cal .val,#vitals .hx-hyd .val{width:26px}
+#vitals .hx-cal .ic{color:#ee9a43}#vitals .hx-hyd .ic{color:#4fb0f0}#vitals .pk-sta .ic,#vitals .hx-sta .ic{color:#f2c94c}
+#vitals .hx-cal .fill i{background:linear-gradient(90deg,#b8641f,#f0a24c)!important}
+#vitals .hx-hyd .fill i{background:linear-gradient(90deg,#2a78b8,#62c0ff)!important}
+#vitals .hx-cal.lo .fill i,#vitals .hx-hyd.lo .fill i{animation:hxHpBlink .9s ease-in-out infinite}
+#vitals .hx-st{order:0;display:flex;gap:4px;flex-wrap:wrap}
+#vitals .hx-st:empty{display:none}
+#vitals .hx-st span{display:flex;align-items:center;gap:3px;padding:0 6px 0 4px;height:17px;border-radius:9px;font-size:10px;font-weight:700;letter-spacing:.08em;background:rgba(0,0,0,.4);border:1px solid currentColor;font-variant-numeric:tabular-nums}
+#vitals .hx-st span .hxi{width:12px;height:12px}
+#vitals .hx-st .rad{color:#ffd24a}#vitals .hx-st .rad.hi{animation:hxBlink .8s steps(2) infinite}#vitals .hx-st .bld{color:#ff5a48;animation:hxBlink 1.1s ease-in-out infinite}
+#vitals .hx-st .poi{color:#a6e05a}#vitals .hx-st .cld{color:#8fd0ff}#vitals .hx-st .wet{color:#7fb8ff}
+@keyframes hxBlink{50%{opacity:.45}}
+#hud #vitals #sklXp{position:relative;left:auto;right:auto;top:auto;margin-top:1px;order:8;height:11px}
+/* weapon panel */
+#hxWpn{position:absolute;right:16px;bottom:16px;width:var(--hx-ww);padding:8px 12px 9px;display:flex;flex-direction:column;gap:3px}
+#hxWpn .tp{display:flex;align-items:center;gap:6px;font-size:9.5px;font-weight:700;letter-spacing:.18em;color:var(--hx-dim);text-transform:uppercase}
+#hxWpn .tp i{width:9px;height:9px;border-radius:2px;flex:none;box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+#hxWpn .tp .ky{margin-left:auto}
+#hxWpn .mn{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;min-height:24px}
+#hxWpn .nm{font-size:16px;line-height:20px;font-weight:700;color:var(--hx-txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hxWpn .am{white-space:nowrap;font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:3px;color:var(--hx-txt)}
+#hxWpn .am b{font-size:25px;line-height:24px}#hxWpn .am small{font-size:13px;color:var(--hx-dim)}#hxWpn .am .hxi{font-size:12px;color:var(--hx-dim);align-self:center}
+#hxWpn .am.lo b{color:#ff7a5a}#hxWpn .am.no b{color:#ff5a40;animation:hxBlink .8s steps(2) infinite}
+#hxWpn .du{display:flex;align-items:center;gap:6px;font-size:9.5px;color:var(--hx-dim);font-weight:700;letter-spacing:.12em}
+#hxWpn .du .b{flex:1;height:3px;background:rgba(255,255,255,.09);border-radius:2px;overflow:hidden}#hxWpn .du .b i{display:block;height:100%;transition:width .3s}
+#hxWpn .du.brk{color:#ff6a50}
+#hxWpn .ht{font-size:10.5px;color:var(--hx-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hxWpn.sw{animation:hxSw .25s ease-out}@keyframes hxSw{from{transform:translateY(6px);opacity:.4}}
+body.vhdrive #hxWpn{visibility:hidden}
+/* other modules' / core pieces, restyled to match */
+#hud #status span{border-radius:3px;background:rgba(14,15,16,.76);border:1px solid var(--hx-bd);letter-spacing:.04em}
+#hud .pick,#hud .qi{border-radius:3px;background:rgba(16,17,18,.8)}
+#hud .hslot{background:linear-gradient(180deg,rgba(26,27,28,.78),rgba(14,15,16,.7));border-radius:4px;border:2px solid rgba(255,255,255,.06)}
+#hud .hslot.on{border-color:var(--hx-acc);background:linear-gradient(180deg,rgba(242,184,75,.22),rgba(40,32,18,.7));box-shadow:0 0 14px rgba(242,184,75,.28)}
+#hud #info{background:var(--hx-bg);border:1px solid var(--hx-bd);border-top:3px solid var(--yellow);border-radius:4px;box-shadow:0 6px 22px rgba(0,0,0,.36)}
+#hud #tip{border-radius:4px;background:linear-gradient(180deg,rgba(40,38,34,.97),rgba(28,27,24,.96))}
+/* tracker column */
+#hxTrk{position:absolute;left:16px;top:16px;width:clamp(260px,22vw,330px);max-width:calc(100vw - 32px);display:flex;flex-direction:column;gap:8px}
+#hud #hxTrk #objective{position:relative;left:auto;top:auto;width:auto;max-width:none;background:var(--hx-bg);border:1px solid var(--hx-bd);border-left:3px solid var(--hx-acc);border-radius:4px;padding:9px 12px 10px;box-shadow:0 6px 22px rgba(0,0,0,.36)}
+#hxTrk #objective .k{color:var(--hx-acc);font-size:10px;letter-spacing:.2em}
+#hxTrk #objective .t{font-size:16px;line-height:1.2;margin:3px 0 4px}
+#hxTrk #objective .d{font-size:13px;color:#d4ccbd}
+#hxTrk #objective .prog{color:var(--hx-acc);font-weight:700;font-variant-numeric:tabular-nums}
+#hxTrk #objective .keys{color:#80796e;font-size:10.5px;letter-spacing:.04em}
+#hxQuest{padding:9px 12px 10px;border-left:3px solid #ffd24a}
+#hxQuest .k{display:flex;align-items:center;gap:6px;font-size:10px;font-weight:700;letter-spacing:.2em;color:#ffd24a}
+#hxQuest .k .hxi{font-size:12px}
+#hxQuest .k .sp{margin-left:auto;background:rgba(255,210,74,.14);border:1px solid rgba(255,210,74,.4);color:#ffe39a;padding:0 6px;border-radius:8px;letter-spacing:.12em;font-size:9.5px;line-height:14px}
+#hxQuest .t{font-size:16px;font-weight:700;line-height:1.2;margin:4px 0 3px;color:var(--hx-txt)}
+#hxQuest .d{font-size:13px;line-height:1.38;color:#d4ccbd}
+#hxQuest .w{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;font-weight:700;color:#ffe39a;font-variant-numeric:tabular-nums}
+#hxQuest .w:empty{display:none}
+#hxQuest .w .ar{display:inline-block;width:14px;height:14px;transition:transform .2s}
+#hxQuest.up{animation:hxQUp .9s ease-out}
+@keyframes hxQUp{0%{box-shadow:0 0 0 2px rgba(255,210,74,.9),0 0 26px rgba(255,210,74,.5);transform:translateX(6px)}100%{box-shadow:0 6px 22px rgba(0,0,0,.36)}}
+#hxTrk.off #hxQuest{display:none}
+#hxToasts{display:flex;flex-direction:column;gap:5px;align-items:flex-start}
+.hxt{display:flex;align-items:center;gap:8px;max-width:100%;padding:6px 11px 6px 9px;font-size:13px;font-weight:700;color:var(--hx-txt);border-left:3px solid var(--c,#f2b84b);background:linear-gradient(90deg,rgba(18,19,20,.9),rgba(18,19,20,.62));border-radius:0 4px 4px 0;animation:hxTIn .25s ease-out;box-shadow:0 4px 14px rgba(0,0,0,.3)}
+.hxt .hxi{color:var(--c,#f2b84b);font-size:14px}
+.hxt.out{animation:hxTOut .45s forwards}
+@keyframes hxTIn{from{opacity:0;transform:translateX(-16px)}}@keyframes hxTOut{to{opacity:0;transform:translateX(-12px)}}
+/* combat feedback */
+#hxDmg{position:absolute;left:50%;top:50%;width:0;height:0;pointer-events:none}
+#hxDmg i{position:absolute;left:-125px;top:-125px;width:250px;height:250px;border-radius:50%;border:5px solid transparent;border-top-color:rgba(255,58,36,.95);opacity:0;filter:drop-shadow(0 0 7px rgba(255,30,10,.85));-webkit-mask-image:linear-gradient(90deg,transparent 24%,#000 42%,#000 58%,transparent 76%);mask-image:linear-gradient(90deg,transparent 24%,#000 42%,#000 58%,transparent 76%);will-change:transform,opacity}
+#hxHm{position:absolute;left:50%;top:50%;width:0;height:0;opacity:0;pointer-events:none}
+#hxHm i{position:absolute;left:-1px;top:-5px;width:2px;height:7px;background:#fff;box-shadow:0 0 2px rgba(0,0,0,.9)}
+#hxHm i:nth-child(1){transform:rotate(45deg) translateY(-10px)}#hxHm i:nth-child(2){transform:rotate(135deg) translateY(-10px)}#hxHm i:nth-child(3){transform:rotate(225deg) translateY(-10px)}#hxHm i:nth-child(4){transform:rotate(315deg) translateY(-10px)}
+#hxHm.hd i{background:#ff4a3a;height:9px}
+#hxLow{position:fixed;inset:0;pointer-events:none;z-index:4;opacity:0;transition:opacity .5s}
+#hxLow i{position:absolute;inset:0;background:radial-gradient(ellipse at center,rgba(120,0,0,0) 46%,rgba(150,12,5,.38) 78%,rgba(90,0,0,.72) 100%)}
+#hxLow i+i{opacity:0;background:radial-gradient(ellipse at center,rgba(160,0,0,0) 40%,rgba(200,20,10,.42) 76%,rgba(130,0,0,.8) 100%);animation:hxBeat var(--bt,1.2s) ease-in-out infinite}
+@keyframes hxBeat{0%,100%{opacity:0}10%{opacity:1}22%{opacity:.25}32%{opacity:.85}55%{opacity:0}}
+`;document.head.appendChild(st)}
+
+// ---------------- DOM ----------------
+function hxBuild(){if(HX.built)return;HX.built=true;const hud=$('#hud');if(!hud)return;const E=HX.el;E.hud=hud;
+  const mk=(tag,id,cls,html,parent)=>{const e=document.createElement(tag);if(id)e.id=id;if(cls)e.className=cls;if(html)e.innerHTML=html;(parent||hud).appendChild(e);return e};
+  // compass bar
+  const c=mk('div','hxCmp','hx-pn','<div class="sd l"><span class="dn"></span><div class="tm"><b>--:--</b><small>DAY 1</small></div></div><div class="tp"><div class="st"></div><div class="ctr"></div><div class="hd">000</div><div class="mk"></div></div><div class="sd r"><div class="wx"><b>CLEAR</b><small>--°C</small></div><span class="wi"></span></div><div class="dr"></div>');
+  const C=HX.cmp;C.el=c;C.tp=c.querySelector('.tp');C.st=c.querySelector('.st');C.hd=c.querySelector('.hd');C.mk=c.querySelector('.mk');C.dr=c.querySelector('.dr');
+  C.dn=c.querySelector('.dn');C.tm=c.querySelector('.tm b');C.day=c.querySelector('.tm small');C.wx=c.querySelector('.wx');C.wxB=c.querySelector('.wx b');C.wxS=c.querySelector('.wx small');C.wi=c.querySelector('.wi');C.pool=[];C.last={};
+  // minimap
+  const m=mk('div','hxMM','');m.innerHTML='<div class="cl"><div class="r50"></div><div class="cone"></div><div class="me">'+hxSvg('arrow')+'</div><div class="vg"></div></div><svg class="tk" viewBox="0 0 100 100" aria-hidden="true"></svg><div class="rg"></div><div class="cd n">N</div><div class="cd">E</div><div class="cd">S</div><div class="cd">W</div><div class="lb"><span class="nm"></span><small class="gr"></small></div>';
+  const cv=$('#minimap');const cl=m.querySelector('.cl');if(cv&&cl)cl.insertBefore(cv,cl.firstChild);
+  {let t='';for(let a=0;a<360;a+=10){const r=a%90===0?0:a%30===0?1:2;if(r===0)continue;const s=Math.sin(a*Math.PI/180),k=-Math.cos(a*Math.PI/180),r0=r===1?45.6:47.2;t+=`<line x1="${(50+s*r0).toFixed(2)}" y1="${(50+k*r0).toFixed(2)}" x2="${(50+s*49.3).toFixed(2)}" y2="${(50+k*49.3).toFixed(2)}" stroke="rgba(255,255,255,${r===1?.55:.28})" stroke-width="${r===1?.7:.45}"/>`}
+    const tk=m.querySelector('.tk');if(tk)tk.innerHTML=t}
+  const MM=HX.mm;MM.el=m;MM.cv=cv;MM.cone=m.querySelector('.cone');MM.me=m.querySelector('.me');MM.tk=m.querySelector('.tk');MM.cds=[...m.querySelectorAll('.cd')];MM.lbN=m.querySelector('.lb .nm');MM.lbG=m.querySelector('.lb .gr');
+  // tracker column (quest + tutorial objective + toasts)
+  const trk=mk('div','hxTrk','');E.trk=trk;E.quest=mk('div','hxQuest','hx-pn hidden','<div class="k">'+hxSvg('wp')+'<span>QUEST</span><span class="sp hidden"></span></div><div class="t"></div><div class="d"></div><div class="w"></div>',trk);
+  const ob=$('#objective');if(ob)trk.appendChild(ob);E.toasts=mk('div','hxToasts','','',trk);
+  // weapon panel
+  E.wpn=mk('div','hxWpn','hx-pn hidden','<div class="tp"><i></i><span class="ct"></span><span class="ky"></span></div><div class="mn"><div class="nm"></div><div class="am"></div></div><div class="du"><span class="dl">COND</span><div class="b"><i></i></div><span class="dv"></span></div><div class="ht"></div>');
+  E.wSw=E.wpn.querySelector('.tp i');E.wCt=E.wpn.querySelector('.tp .ct');E.wKy=E.wpn.querySelector('.tp .ky');E.wNm=E.wpn.querySelector('.nm');E.wAm=E.wpn.querySelector('.am');E.wDu=E.wpn.querySelector('.du');E.wDuB=E.wpn.querySelector('.du .b i');E.wDuV=E.wpn.querySelector('.du .dv');E.wHt=E.wpn.querySelector('.ht');E.wLast={};
+  // combat feedback
+  E.dmg=mk('div','hxDmg','');for(let i=0;i<6;i++){const a=document.createElement('i');E.dmg.appendChild(a);HX.dmg.push({el:a,on:false,x:0,z:0,t0:0,op:-1})}
+  E.hm=mk('div','hxHm','','<i></i><i></i><i></i><i></i>');
+  E.low=document.createElement('div');E.low.id='hxLow';E.low.innerHTML='<i></i><i></i>';document.body.appendChild(E.low);
+  // vitals: tag the bars, swap labels for icons, add ghost/regen layers, HP value, meds row and status icons
+  const vit=$('#vitals');E.vit=vit;
+  const tag=(sel,cls,icon)=>{const b=$(sel);const v=b&&b.closest?b.closest('.vbar'):null;if(!v)return null;v.classList.add(cls);const ic=v.querySelector('.ic');if(ic&&icon)ic.innerHTML=hxSvg(icon);return v};
+  const hp=tag('#bHp','hx-hp','heart');tag('#bCal','hx-cal','food');tag('#bHyd','hx-hyd','drop');tag('#bSta','hx-sta','bolt');E.hpRow=hp;E.calRow=$('#bCal')&&$('#bCal').closest?$('#bCal').closest('.vbar'):null;E.hydRow=$('#bHyd')&&$('#bHyd').closest?$('#bHyd').closest('.vbar'):null;
+  if(hp){const f=hp.querySelector('.fill');if(f){E.gh=document.createElement('b');E.gh.className='hx-gh';E.rg=document.createElement('b');E.rg.className='hx-rg';f.insertBefore(E.rg,f.firstChild);f.insertBefore(E.gh,f.firstChild)}
+    E.hpv=document.createElement('div');E.hpv.className='hx-hpv';hp.appendChild(E.hpv)}
+  if(vit){E.st=document.createElement('div');E.st.className='hx-st';vit.insertBefore(E.st,vit.firstChild);
+    E.meds=document.createElement('div');E.meds.className='hx-meds';E.meds.title='Quick heal (H): uses your best healing item';
+    E.meds.innerHTML='<kbd class="hxk">H</kbd><span class="lb">HEAL</span><span class="m k">'+hxSvg('medkit')+'<b>0</b></span><span class="m s">'+hxSvg('syringe')+'<b>0</b></span><span class="m b">'+hxSvg('bandage')+'<b>0</b></span>';vit.appendChild(E.meds);
+    E.medN=[...E.meds.querySelectorAll('.m')]}
+  // controls table
+  try{const tb=document.querySelector('#pause table tbody')||document.querySelector('#pause table');if(tb&&tb.insertAdjacentHTML)tb.insertAdjacentHTML('beforeend','<tr><td>H</td><td>Quick heal: your best medkit, syringe or bandage</td></tr><tr><td>J / U</td><td>Hide objective &amp; hints · Minimap: rotate / north-up</td></tr>')}catch(e){}
+  addEventListener('resize',()=>{HX.cw=0;HX.mm.D=0});
+}
+
+// ---------------- compass ----------------
+function hxBuildStrip(){const C=HX.cmp;if(!C.tp)return false;const W=C.tp.clientWidth|0;if(W<40)return false;HX.cw=W;HX.ppd=W/HX.SPAN;const p=HX.ppd;let h='';
+  for(let d=-270;d<=630;d+=5){const a=((d%360)+360)%360,x=((d+270)*p).toFixed(1);
+    if(a%45===0)h+=`<i class="c" style="left:${x}px"></i><b class="c${a===0?' n':''}" style="left:${x}px">${HX_CARD[a]}</b>`;
+    else if(a%15===0)h+=`<i class="m" style="left:${x}px"></i>${p>=2.3?`<b style="left:${x}px">${a}</b>`:''}`;else h+=`<i style="left:${x}px"></i>`}
+  C.st.innerHTML=h;const off=C.tp.offsetLeft|0;C.dr.style.left=off+'px';C.dr.style.width=W+'px';return true}
+function hxCmpPool(i){const C=HX.cmp;let o=C.pool[i];if(o)return o;const hm=document.createElement('div');hm.className='hm';C.mk.appendChild(hm);const dl=document.createElement('div');dl.className='dl';C.dr.appendChild(dl);
+  o=C.pool[i]={hm,dl,ic:'',col:'',txt:'',vis:false,cls:''};return o}
+function hxCompassFrame(){const C=HX.cmp;if(!C.st)return;if(!HX.cw&&!hxBuildStrip())return;const W=HX.cw,p=HX.ppd,hd=HX.hd;
+  C.st.style.transform=`translateX(${(W/2-(hd+270)*p).toFixed(1)}px)`;const hr=String(Math.round(hd)%360).padStart(3,'0');if(hr!==C.last.hd){C.last.hd=hr;C.hd.textContent=hr}
+  const half=HX.SPAN/2;let i=0;
+  for(;i<HX.mk.length&&i<18;i++){const m=HX.mk[i],o=hxCmpPool(i);const dx=m.x-P.x,dz=m.z-P.z,d=Math.hypot(dx,dz);
+    const rel=((Math.atan2(dx,-dz)*180/Math.PI-hd)%360+540)%360-180;let x=W/2+rel*p,edge=false;
+    if(Math.abs(rel)>half-2){if(!m.clamp){if(o.vis){o.vis=false;o.hm.style.display='none';o.dl.style.display='none'}continue}edge=true;x=rel<0?W*.09:W*.91}
+    if(!o.vis){o.vis=true;o.hm.style.display='block';o.dl.style.display='block'}
+    if(o.ic!==m.ic){o.ic=m.ic;o.hm.innerHTML=hxSvg(m.ic)}if(o.col!==m.c){o.col=m.c;o.hm.style.color=m.c;o.dl.style.color=m.c}
+    const cls='hm'+(m.q?' q':'');if(o.cls!==cls){o.cls=cls;o.hm.className=cls}
+    o.hm.style.transform=`translateX(${x.toFixed(1)}px)`;
+    const near=!edge&&Math.abs(rel)<7;const txt=(near&&m.lab?m.lab+' · ':'')+hxDist(d)+(edge?(rel<0?' ◂':' ▸'):'');
+    if(txt!==o.txt){o.txt=txt;o.dl.textContent=txt;o.dl.className='dl'+(near?' c':'')}
+    o.x=x;o.w=txt.length*(near?6.2:5.6)+6;o.pri=i;
+    const op=edge?.85:clamp(1-(Math.abs(rel)-half*.62)/(half*.38),.15,1);o.dl.style.opacity=op.toFixed(2)}
+  for(let j=i;j<C.pool.length;j++){const o=C.pool[j];if(o.vis){o.vis=false;o.hm.style.display='none';o.dl.style.display='none'}}
+  // distance labels: higher-priority markers keep row 1, overlapping ones drop to rows 2-3
+  const vis=C.pool.slice(0,i).filter(o=>o.vis).sort((a,b)=>a.pri-b.pri),rows=[[],[],[]];
+  for(const o of vis){let r=0;for(;r<3;r++){if(!rows[r].some(q=>Math.abs(q.x-o.x)<(q.w+o.w)/2))break}r=Math.min(r,2);rows[r].push(o);
+    o.dl.style.transform=`translate(${o.x.toFixed(1)}px,${r*12}px) translateX(-50%)`}}
+// gather compass markers (4 Hz)
+function hxZones(){const z=[];if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready)z.push({x:CAMP.x,z:CAMP.z,r:CAMP.r||40,name:CAMP.name||'Safe zone'});
+  if(typeof safeZoneList==='function'){try{const L=safeZoneList();if(Array.isArray(L))for(const q of L)if(q&&isFinite(q.x)&&isFinite(q.z))z.push({x:+q.x,z:+q.z,r:+q.r||40,name:q.name||'Safe zone'})}catch(e){}}return z}
+function hxGatherMarkers(){const L=[];const px=P.x,pz=P.z,dd=(x,z)=>Math.hypot(x-px,z-pz);
+  for(const w of HX.wp.values())L.push({x:w.x,z:w.z,c:w.color||'#ffd24a',ic:w.icon&&HXI[w.icon]?w.icon:'wp',lab:w.label,clamp:!w.marker,q:!w.marker,pri:w.marker?2:0});
+  try{for(const a of Object.values(avatars)){if(!a||!a.init||a.alive===false)continue;L.push({x:a.x,z:a.z,c:'#5fd8ff',ic:'mate',lab:(NET.names&&NET.names[a.id])||'Friend',clamp:true,pri:1})}}catch(e){}
+  try{const B=[];if(S.tc&&isFinite(S.tc.x))B.push({x:S.tc.x,z:S.tc.z,n:'Base'});if(Array.isArray(S.bases))for(const b of S.bases)if(b&&isFinite(b.x)&&isFinite(b.z)&&!B.some(q=>Math.hypot(q.x-b.x,q.z-b.z)<8))B.push({x:b.x,z:b.z,n:b.name||'Base'});
+    for(const b of B)L.push({x:b.x,z:b.z,c:'#f3e6c4',ic:'base',lab:b.n,pri:2})}catch(e){}
+  try{if(Array.isArray(S.bags)){const bs=S.bags.filter(b=>b&&isFinite(b.x)).map(b=>[dd(b.x,b.z),b]).filter(q=>q[0]>6&&q[0]<1500).sort((a,b)=>a[0]-b[0]).slice(0,3);for(const [,b] of bs)L.push({x:b.x,z:b.z,c:'#ff7a5e',ic:'bag',lab:b.name||'Sleeping bag',pri:3})}}catch(e){}
+  try{if(typeof CRASH!=='undefined'&&CRASH&&isFinite(CRASH.x)&&(!CRASH.impact||!Array.isArray(CRASH.crates)||CRASH.crates.some(e=>!e.taken)))L.push({x:CRASH.x,z:CRASH.z,c:'#ff8a3a',ic:'fire',lab:'Crash site',pri:1})}catch(e){}
+  try{if(drop&&isFinite(drop.x))L.push({x:drop.x,z:drop.z,c:'#c68cff',ic:'drop2',lab:'Airdrop',pri:1})}catch(e){}
+  try{const Z=hxZones();let best=null,bd=1e9;for(const z of Z){const d=dd(z.x,z.z);if(d<bd){bd=d;best=z}}if(best&&bd>best.r)L.push({x:best.x,z:best.z,c:'#8fe08a',ic:'safe',lab:best.name,pri:2})}catch(e){}
+  try{if(typeof myDog==='function'){const d=myDog();if(d&&!d.hidden&&isFinite(d.x)&&dd(d.x,d.z)>25)L.push({x:d.x,z:d.z,c:'#ffb84a',ic:'paw',lab:d.name||'Dog',pri:3})}}catch(e){}
+  for(const m of L)m.d=dd(m.x,m.z);L.sort((a,b)=>a.pri-b.pri||a.d-b.d);HX.mk=L.slice(0,18)}
+function hxClockTick(){const C=HX.cmp;if(!C.tm||!S||!S.dayLen)return;const p=dayP(),h=(6+p*24)%24;const t=String(Math.floor(h)).padStart(2,'0')+':'+String(Math.floor((h%1)*60)).padStart(2,'0'),day='DAY '+(Math.floor(S.time/S.dayLen)+1);
+  if(t!==C.last.t){C.last.t=t;C.tm.textContent=t}if(day!==C.last.day){C.last.day=day;C.day.textContent=day}
+  const nt=isNight(),dusk=!nt&&(p>.6||p<.05);const dn=nt?'moon':'sun',dc='dn'+(nt?' nt':dusk?' dk':'');if(dn!==C.last.dn){C.last.dn=dn;C.dn.innerHTML=hxSvg(dn)}if(dc!==C.last.dc){C.last.dc=dc;C.dn.className=dc}
+  let w='CLEAR',ic=nt?'moon':'sun',wc='wi';const red=typeof redMoon==='function'&&redMoon(),storm=typeof stormActive==='function'&&stormActive();
+  if(red){w='RED MOON';ic='redmoon';wc='wi red'}else if(storm){w='STORM';ic='storm';wc='wi storm'}else if((S.rain||0)>.35){w='RAIN';ic='rain';wc='wi rain'}else if((S.rain||0)>.08){w='CLOUDY';ic='cloud'}
+  if(w!==C.last.w){C.last.w=w;C.wxB.textContent=w;C.wx.className='wx'+(red?' red':'')}if(ic!==C.last.ic){C.last.ic=ic;C.wi.innerHTML=hxSvg(ic)}if(wc!==C.last.wc){C.last.wc=wc;C.wi.className=wc}
+  const tp=isFinite(P.temp)?Math.round(P.temp)+'°C':'';if(tp!==C.last.tp){C.last.tp=tp;C.wxS.textContent=tp}}
+
+// ---------------- local minimap ----------------
+function hxMMLayout(){const m=HX.mm;if(!m.el||!m.cv)return false;const D=m.el.offsetWidth|0;if(D<40)return false;const dpr=Math.min(2,Math.max(1,+devicePixelRatio||1));
+  const M=Math.round(D*.08)+8,S2=D+2*M,N=Math.round(S2*dpr);m.D=D;m.M=M;m.S=S2;m.dpr=dpr;m.N=N;m.k=(D/2)/HX.range;
+  if(m.cv.width!==N){m.cv.width=N;m.cv.height=N}m.cv.style.width=S2+'px';m.cv.style.height=S2+'px';m.cv.style.margin='0';
+  if(!m.ctx)m.ctx=m.cv.getContext('2d');if(m.ctx&&!m.px&&typeof Proxy==='function'){const ctx=m.ctx,fake={width:0,height:0};
+    m.px=new Proxy(ctx,{get(t,k){if(k==='canvas')return fake;const v=t[k];if(typeof v==='function'){let b=m.bind.get(k);if(!b){b=v.bind(t);m.bind.set(k,b)}return b}return v},set(t,k,v){t[k]=v;return true}})}
+  m.force=true;return true}
+// static boxes (map geometry) in a 32 m bucket grid, rebuilt when the box list changes (throttled)
+function hxGrid(now){const m=HX.mm;if(m.grid&&(m.gridN===boxes.length||now-m.gridT<4000))return m.grid;m.gridT=now;m.gridN=boxes.length;const G=new Map(),C=32;
+  for(const b of boxes){if(!b||!b.mon)continue;const i0=Math.floor(b.minx/C),i1=Math.floor(b.maxx/C),j0=Math.floor(b.minz/C),j1=Math.floor(b.maxz/C);if(i1-i0>6||j1-j0>6)continue;
+    for(let i=i0;i<=i1;i++)for(let j=j0;j<=j1;j++){const k=(i+64)*4096+(j+64);let a=G.get(k);if(!a)G.set(k,a=[]);a.push(b)}}
+  m.grid=G;return G}
+function hxBoxesIn(x0,z0,x1,z1,now){const G=hxGrid(now),C=32,out=[],seen=new Set();
+  for(let i=Math.floor(x0/C);i<=Math.floor(x1/C);i++)for(let j=Math.floor(z0/C);j<=Math.floor(z1/C);j++){const a=G.get((i+64)*4096+(j+64));if(!a)continue;for(const b of a)if(!seen.has(b)){seen.add(b);out.push(b)}}return out}
+function hxWorldW(){return typeof WS==='number'&&WS>0?WS:2400}
+function hxNextTile(){const m=HX.mm,T=HX_T,W=hxWorldW(),R=HX.range*1.35+90;const L=[];
+  for(let tx=Math.floor((P.x-R)/T);tx<=Math.floor((P.x+R)/T);tx++)for(let tz=Math.floor((P.z-R)/T);tz<=Math.floor((P.z+R)/T);tz++){if(tx<0||tz<0||tx*T>=W||tz*T>=W)continue;
+    const key=tx+','+tz;if(m.tiles.has(key))continue;L.push([Math.hypot(tx*T+T/2-P.x,tz*T+T/2-P.z),tx,tz,key])}
+  if(!L.length)return null;L.sort((a,b)=>a[0]-b[0]);return L[0]}
+function hxTileJob(budget){const m=HX.mm;const t0=performance.now();let j=m.job;
+  if(!j){const n=hxNextTile();if(!n)return;j=m.job={key:n[3],tx:n[1],tz:n[2],row:-1,H:m.bH||(m.bH=new Float32Array(130*130)),F:m.bF||(m.bF=new Float32Array(128*128)),Rd:m.bR||(m.bR=new Uint8Array(128*128))}}
+  const x0=j.tx*HX_T,z0=j.tz*HX_T,H=j.H,F=j.F,Rd=j.Rd;
+  while(j.row<=128){const r=j.row,z=z0+r+.5,o=(r+1)*130+1;for(let c=-1;c<=128;c++)H[o+c]=groundH(x0+c+.5,z);
+    if(r>=0&&r<128){const q=r*128;for(let c=0;c<128;c++){const x=x0+c+.5;F[q+c]=forest(x,z);Rd[q+c]=onRoad(x,z)?1:0}}
+    j.row++;if(performance.now()-t0>budget)return}
+  m.job=null;try{hxTileFinish(j)}catch(e){m.tiles.set(j.key,{ready:false,used:performance.now(),fail:1})}}
+function hxTileFinish(j){const m=HX.mm,now=performance.now();if(!m.sc){m.sc=document.createElement('canvas');m.sc.width=m.sc.height=128;m.scx=m.sc.getContext('2d');m.img=m.scx.createImageData(128,128)}
+  const d=m.img.data,H=j.H,F=j.F,Rd=j.Rd,x0=j.tx*HX_T,z0=j.tz*HX_T,x1=x0+HX_T,z1=z0+HX_T;
+  const pads=[];try{if(typeof CITY!=='undefined'&&CITY&&Array.isArray(CITY.districts))for(const p of CITY.districts)if(p.x1>x0&&p.x0<x1&&p.z1>z0&&p.z0<z1)pads.push(p)}catch(e){}
+  const town=typeof TOWN!=='undefined'&&TOWN&&TOWN.x1>x0&&TOWN.x0<x1&&TOWN.z1>z0&&TOWN.z0<z1?TOWN:null;const mon=typeof MON!=='undefined'&&MON&&Math.hypot(MON.x-(x0+64),MON.z-(z0+64))<(MON.pad||60)+100?MON:null;
+  for(let r=0;r<128;r++)for(let c=0;c<128;c++){const i=r*128+c,o=(r+1)*130+c+1,h=H[o],x=x0+c+.5,z=z0+r+.5;let R,G,B;
+    if(Rd[i]&&h>-.3){R=84;G=82;B=78}
+    else if(h<0){const k=clamp(-h/6,0,1);R=60-36*k;G=126-66*k;B=142-58*k;if(h>-.28){R+=46;G+=40;B+=30}}
+    else if(h<.55){R=170;G=154;B=114}else if(h<2.4){R=198;G=180;B=136}
+    else{let pd=null;for(const p of pads)if(x>p.x0&&x<p.x1&&z>p.z0&&z<p.z1){pd=p;break}
+      if(pd){if(pd.dense){R=74;G=74;B=73}else{R=96;G=104;B=82}}else if(town&&x>town.x0&&x<town.x1&&z>town.z0&&z<town.z1){R=80;G=79;B=75}
+      else if(mon&&Math.hypot(x-mon.x,z-mon.z)<(mon.pad||60)){R=118;G=116;B=108}
+      else{const fk=smooth(.42,.68,F[i]);R=94-40*fk;G=122-44*fk;B=60-18*fk}}
+    if(h>=0){const s=clamp(1+((H[o+1]-H[o-1])+(H[o+130]-H[o-130]))*.085,.7,1.24);R*=s;G*=s;B*=s;
+      if(h>2.6&&!Rd[i]){const q=Math.floor(h/8);if(Math.floor(H[o+1]/8)!==q||Math.floor(H[o+130]/8)!==q){R*=.84;G*=.84;B*=.84}}}
+    const p=i*4;d[p]=R;d[p+1]=G;d[p+2]=B;d[p+3]=255}
+  m.scx.putImageData(m.img,0,0);
+  const cv=document.createElement('canvas');cv.width=cv.height=HX_T*HX_RES;const g=cv.getContext('2d');g.imageSmoothingEnabled=true;try{g.imageSmoothingQuality='high'}catch(e){}g.drawImage(m.sc,0,0,cv.width,cv.height);
+  // building footprints from the static collision boxes, roofs lighter the taller they are, with a soft drop shadow
+  const arr=[];for(const b of hxBoxesIn(x0-2,z0-2,x1+2,z1+2,now)){const w=b.maxx-b.minx,dz=b.maxz-b.minz;if(w>140||dz>140||w*dz<.06)continue;const gh=groundH((b.minx+b.maxx)/2,(b.minz+b.maxz)/2),rel=b.maxy-gh;if(rel<.85||b.maxy<-.5)continue;arr.push([b,rel])}
+  arr.sort((a,b)=>a[0].maxy-b[0].maxy);const K=HX_RES;
+  g.fillStyle='rgba(0,0,0,.32)';for(const [b,rel] of arr){const s=Math.min(6,1+rel*.14);g.fillRect((b.minx-x0)*K+s,(b.minz-z0)*K+s,(b.maxx-b.minx)*K,(b.maxz-b.minz)*K)}
+  g.lineWidth=1;g.strokeStyle='rgba(18,18,20,.55)';
+  for(const [b,rel] of arr){const t=clamp(rel/24,0,1),v=Math.round(112+t*80);g.fillStyle=`rgb(${v+6},${v+2},${v-4})`;const X=(b.minx-x0)*K,Y=(b.minz-z0)*K,W=(b.maxx-b.minx)*K,Hh=(b.maxz-b.minz)*K;g.fillRect(X,Y,W,Hh);if(W>3&&Hh>3)g.strokeRect(X+.5,Y+.5,W-1,Hh-1)}
+  m.tiles.set(j.key,{cv,ready:true,used:now});
+  if(m.tiles.size>40){let ok=null,ot=1e18;for(const [k,t] of m.tiles)if(t.used<ot){ot=t.used;ok=k}if(ok)m.tiles.delete(ok)}}
+const HX_TIER={twig:'#c9a36a',wood:'#9a7448',stone:'#aaa69c',metal:'#7f8b94'};
+function hxIcon(g,n,x,y,sz,fill,stroke){const p=hxP2D(n);if(!p){g.fillStyle=fill;g.beginPath();g.arc(x,y,sz*.4,0,7);g.fill();return}
+  g.save();g.translate(x-sz/2,y-sz/2);g.scale(sz/24,sz/24);if(stroke){g.lineWidth=3.2;g.strokeStyle=stroke;g.lineJoin='round';if(p.f)g.stroke(p.f);if(p.s)g.stroke(p.s)}
+  g.fillStyle=fill;g.strokeStyle=fill;if(p.f)g.fill(p.f,'evenodd');if(p.s){g.lineWidth=p.w;g.lineCap='round';g.stroke(p.s)}g.restore()}
+function hxMMDraw(now){const m=HX.mm,g=m.ctx;if(!g||!m.N)return;const N=m.N,c=N/2,kd=m.k*m.dpr,cx=P.x,cz=P.z,dpr=m.dpr;m.cx=cx;m.cz=cz;
+  g.setTransform(1,0,0,1,0,0);g.globalAlpha=1;g.fillStyle='#183447';g.fillRect(0,0,N,N);
+  const half=c/kd,T=HX_T,W=hxWorldW();g.imageSmoothingEnabled=true;const mi=typeof mmImg!=='undefined'?mmImg:null,ms=mi&&mi.width?mi.width/W:0;
+  for(let tx=Math.floor((cx-half)/T);tx<=Math.floor((cx+half)/T);tx++)for(let tz=Math.floor((cz-half)/T);tz<=Math.floor((cz+half)/T);tz++){
+    if(tx<0||tz<0||tx*T>=W||tz*T>=W)continue;const X0=Math.floor(c+(tx*T-cx)*kd),Y0=Math.floor(c+(tz*T-cz)*kd),X1=Math.ceil(c+((tx+1)*T-cx)*kd),Y1=Math.ceil(c+((tz+1)*T-cz)*kd);
+    const t=m.tiles.get(tx+','+tz);if(t&&t.ready){g.drawImage(t.cv,X0,Y0,X1-X0,Y1-Y0);t.used=now}else if(ms)g.drawImage(mi,tx*T*ms,tz*T*ms,T*ms,T*ms,X0,Y0,X1-X0,Y1-Y0)}
+  const nk=clamp(1-(isFinite(S.dayF)?S.dayF:1),0,1);if(nk>.02){g.fillStyle=`rgba(6,12,28,${(.34*nk).toFixed(3)})`;g.fillRect(0,0,N,N)}
+  // world-space layer (1 unit = 1 m): own base pieces, then every other module's 'minimap' hook with s = 1
+  g.setTransform(kd,0,0,kd,c-cx*kd,c-cz*kd);const R2=half+6,near=(x,z)=>Math.abs(x-cx)<R2&&Math.abs(z-cz)<R2;
+  try{for(const p of pieces){if(!p||!near(p.gx*3,p.gz*3))continue;g.fillStyle=HX_TIER[p.tier]||'#cfc8b8';const bs=p.boxes;if(Array.isArray(bs)&&bs.length){for(const b of bs)g.fillRect(b.minx,b.minz,Math.max(.4,b.maxx-b.minx),Math.max(.4,b.maxz-b.minz))}else g.fillRect(p.gx*3,p.gz*3,3,3)}}catch(e){}
+  try{for(const v of vehicles){if(!v||!near(v.x,v.z)||v===P.vehicle)continue;const fx=Math.sin(v.yaw),fz=Math.cos(v.yaw),L=v.kind==='bike'?3.4:4.6,Wd=v.kind==='bike'?1.7:2.6;
+    g.fillStyle=v.dead?'#5a5652':v.driver?'#9fe08a':'#f0d890';g.beginPath();g.moveTo(v.x+fx*L,v.z+fz*L);g.lineTo(v.x-fx*L*.8+fz*Wd,v.z-fz*L*.8-fx*Wd);g.lineTo(v.x-fx*L*.8-fz*Wd,v.z-fz*L*.8+fx*Wd);g.closePath();g.fill();g.lineWidth=.6;g.strokeStyle='rgba(0,0,0,.7)';g.stroke()}}catch(e){}
+  const hk=HOOKS.minimap||[];if(hk.length!==m.hookN){m.hookN=hk.length;m.hooks=hk.filter(f=>!/x>176/.test(String(f)))}
+  const px=m.px||g;for(const f of m.hooks){g.save();try{f(px,1)}catch(e){}g.restore()}g.setLineDash&&g.setLineDash([]);g.globalAlpha=1;
+  // pixel-space markers
+  g.setTransform(1,0,0,1,0,0);const P2=(x,z)=>[c+(x-cx)*kd,c+(z-cz)*kd],rr=(m.D/2-9)*dpr;
+  const clampP=(x,z)=>{let [X,Y]=P2(x,z);const dx=X-c,dy=Y-c,L=Math.hypot(dx,dy);if(L>rr){X=c+dx/L*rr;Y=c+dy/L*rr;return[X,Y,true,dx/L,dy/L]}return[X,Y,false,0,0]};
+  const inR=(X,Y)=>Math.hypot(X-c,Y-c)<rr+4*dpr;
+  try{for(const d of deps){if(!d||d.type!=='tool_cupboard'&&d.type!=='tc')continue;const [X,Y]=P2(d.x,d.z);if(inR(X,Y))hxIcon(g,'base',X,Y,11*dpr,'#f3e6c4','rgba(0,0,0,.75)')}}catch(e){}
+  try{for(const b of S.bags){const [X,Y]=P2(b.x,b.z);if(inR(X,Y))hxIcon(g,'bag',X,Y,10*dpr,'#ff7a5e','rgba(0,0,0,.75)')}}catch(e){}
+  try{g.fillStyle='#cfe39a';for(const l of S.lootbags){const [X,Y]=P2(l.x,l.z);if(inR(X,Y))g.fillRect(X-2.5*dpr,Y-2.5*dpr,5*dpr,5*dpr)}}catch(e){}
+  try{if(drop){const [X,Y,e]=clampP(drop.x,drop.z);hxIcon(g,'drop2',X,Y,(e?10:13)*dpr,'#c68cff','rgba(0,0,0,.75)')}if(plane){const [X,Y]=P2(plane.x,plane.z);if(inR(X,Y)){g.fillStyle='#fff';g.fillRect(X-2*dpr,Y-2*dpr,4*dpr,4*dpr)}}}catch(e){}
+  try{for(const a of Object.values(avatars)){if(!a||!a.init||a.alive===false)continue;const [X,Y,e]=clampP(a.x,a.z);g.save();g.translate(X,Y);g.rotate(Math.PI-(a.yaw||0));g.fillStyle='#5fd8ff';g.strokeStyle='rgba(0,0,0,.8)';g.lineWidth=1.5*dpr;
+    g.beginPath();g.moveTo(0,-6*dpr);g.lineTo(4.5*dpr,4.5*dpr);g.lineTo(0,2.5*dpr);g.lineTo(-4.5*dpr,4.5*dpr);g.closePath();g.stroke();g.fill();g.restore();if(e){g.strokeStyle='rgba(95,216,255,.8)';g.lineWidth=1.2*dpr;g.beginPath();g.arc(X,Y,8*dpr,0,7);g.stroke()}}}catch(e){}
+  const pulse=.5+.5*Math.sin(now/260);
+  for(const w of HX.wp.values()){const [X,Y,e,ux,uy]=clampP(w.x,w.z);if(e&&w.marker)continue;const col=w.color||'#ffd24a',sz=(e?11:14)*dpr;
+    if(!e){g.strokeStyle=col;g.globalAlpha=.35+.35*pulse;g.lineWidth=1.5*dpr;g.beginPath();g.arc(X,Y,(7+5*pulse)*dpr,0,7);g.stroke();g.globalAlpha=1}
+    else{g.fillStyle=col;g.beginPath();g.moveTo(X+ux*9*dpr,Y+uy*9*dpr);g.lineTo(X+ux*3*dpr-uy*4.5*dpr,Y+uy*3*dpr+ux*4.5*dpr);g.lineTo(X+ux*3*dpr+uy*4.5*dpr,Y+uy*3*dpr-ux*4.5*dpr);g.closePath();g.fill()}
+    hxIcon(g,w.icon&&HXI[w.icon]?w.icon:'wp',X,Y,sz,col,'rgba(0,0,0,.8)')}}
+function hxMMFrame(now){const m=HX.mm;if(!m.D&&!hxMMLayout())return;if(!m.ctx)return;const sp=Math.hypot(P.vx||0,P.vz||0);
+  if(m.force||now-m.drawT>(sp>11?45:95)){m.force=false;m.drawT=now;try{hxMMDraw(now)}catch(e){}}
+  const hd=HX.hd,rot=HX.rot?-hd:0,dx=(P.x-m.cx)*m.k,dz=(P.z-m.cz)*m.k;
+  m.cv.style.transform=`translate(-50%,-50%) rotate(${rot.toFixed(2)}deg) translate(${(-dx).toFixed(2)}px,${(-dz).toFixed(2)}px)`;
+  const ar=HX.rot?'':`rotate(${hd.toFixed(1)}deg)`;m.me.style.transform=ar;m.cone.style.transform=ar;m.tk.style.transform=HX.rot?`rotate(${rot.toFixed(2)}deg)`:'';
+  const r=m.D/2+1;for(let i=0;i<4;i++){const a=(i*90+rot)*Math.PI/180;m.cds[i].style.transform=`translate(${(Math.sin(a)*r).toFixed(1)}px,${(-Math.cos(a)*r).toFixed(1)}px)`}
+  hxTileJob(m.tiles.size<4?6:2.2)}
+function hxLocTick(){const m=HX.mm;if(!m.lbN)return;let n='';const x=P.x,z=P.z;
+  try{if(typeof CITY!=='undefined'&&CITY&&typeof CITY.districtAt==='function'){const d=CITY.districtAt(x,z,0);if(d)n=d.name}}catch(e){}
+  if(!n)try{for(const p of POIS){if(p.id==='town'?inTown(x,z,-4):Math.hypot(x-p.x,z-p.z)<p.r){n=p.name;break}}}catch(e){}
+  if(!n)try{for(const q of hxZones())if(Math.hypot(x-q.x,z-q.z)<q.r){n=q.name;break}}catch(e){}
+  if(!n)try{if(typeof inMon==='function'&&inMon(x,z))n='Monument'}catch(e){}
+  const W=hxWorldW(),gs=W/8,gr=('ABCDEFGH'[clamp(Math.floor(x/gs),0,7)]||'?')+clamp(Math.floor(z/gs),0,7);const s=(n||'Wilderness')+'|'+gr+'|'+HX.rot;
+  if(s!==m.loc){m.loc=s;m.lbN.textContent=n||'Wilderness';m.lbG.innerHTML=gr+' · '+(HX.rot?'<span class="rm">▲ HDG</span>':'N-UP')}
+  const red=typeof redMoon==='function'&&redMoon();if(red!==m.red){m.red=red;m.el.classList.toggle('red',!!red)}}
+
+// ---------------- vitals, meds, status icons ----------------
+let HX_HEALS=null,HX_HEALN=-1;
+function hxHealIds(){const n=Object.keys(ITEMS).length;if(HX_HEALS&&n===HX_HEALN)return HX_HEALS;HX_HEALN=n;const ids=Object.keys(ITEMS).filter(id=>ITEMS[id]&&ITEMS[id].heal>0);
+  const rank=id=>/medkit|med_kit|first_?aid/i.test(id)?0:/syringe|inject/i.test(id)?1:/bandage|dressing/i.test(id)?2:3;
+  ids.sort((a,b)=>rank(a)-rank(b)||((ITEMS[b].heal||0)+(ITEMS[b].regen||0))-((ITEMS[a].heal||0)+(ITEMS[a].regen||0)));HX_HEALS=ids.map(id=>({id,rank:rank(id)}));return HX_HEALS}
+function hxBestHeal(){const L=hxHealIds().filter(h=>(P.inv[h.id]||0)>0);if(!L.length)return null;const cap=P.maxHp||100;
+  if(P.bleed&&P.hp>cap-16){const b=L.find(h=>h.rank===2);if(b)return b.id}return L[0].id}
+function hxVitalsFrame(now,dt){const V=HX.vit,E=HX.el;if(!E.hpRow)return;const cap=P.maxHp||100,hp=clamp(P.alive?P.hp:0,0,cap),pct=hp/cap*100;
+  if(pct<V.last-.05)V.hold=now+450;V.last=pct;if(pct>=V.ghost)V.ghost=pct;else if(now>V.hold)V.ghost=Math.max(pct,V.ghost-dt*45);
+  const gw=V.ghost.toFixed(1);if(gw!==V.gw){V.gw=gw;E.gh.style.width=gw+'%'}
+  const rg=P.alive&&P.regen>0?Math.min(P.regen,cap-hp)/cap*100:0,rs=rg>.3?pct.toFixed(1)+'|'+rg.toFixed(1):'';if(rs!==V.rs){V.rs=rs;E.rg.style.left=pct+'%';E.rg.style.width=(rg>.3?rg:0)+'%'}
+  const t=String(Math.ceil(hp));if(t!==V.hpTxt){V.hpTxt=t;E.hpv.textContent=t}
+  const cls=pct<30?'low':pct<55?'mid':'';if(cls!==V.cls){E.hpRow.classList.toggle('low',cls==='low');E.hpRow.classList.toggle('mid',cls==='mid');V.cls=cls}
+  // low health heartbeat vignette
+  const on=inGame()&&P.alive&&pct<35,lo=on?clamp((35-pct)/30,.25,1):0;if(Math.abs(lo-(V.lo||0))>.02||(lo===0)!==((V.lo||0)===0)){V.lo=lo;E.low.style.opacity=lo.toFixed(2);E.low.style.setProperty('--bt',(.55+pct/35*.75).toFixed(2)+'s')}}
+function hxVitalsSlow(){const V=HX.vit,E=HX.el;if(!E.medN)return;const ids=hxHealIds();const cnt=[0,0,0];for(const h of ids){const n=P.inv[h.id]||0;if(n>0)cnt[Math.min(2,h.rank)]+=n}
+  const s=cnt.join(',');if(s!==V.meds){V.meds=s;cnt.forEach((n,i)=>{const el=E.medN[i];el.querySelector('b').textContent=n;el.classList.toggle('z',!n)});E.meds.classList.toggle('none',!cnt.some(n=>n>0))}
+  // status icons
+  const o=[];if(P.rad>1)o.push(`<span class="rad${P.rad>40?' hi':''}">${hxSvg('rad')}${Math.round(P.rad)}</span>`);if(P.bleed)o.push(`<span class="bld">${hxSvg('blood')}BLEEDING</span>`);
+  if(P.poison>0)o.push(`<span class="poi">${hxSvg('flask')}SICK</span>`);if(isFinite(P.temp)&&P.temp<5)o.push(`<span class="cld">${hxSvg('cold')}COLD</span>`);if(P.wet>0)o.push(`<span class="wet">${hxSvg('wet')}WET</span>`);
+  const st=o.join('');if(st!==V.st){V.st=st;E.st.innerHTML=st}
+  if(E.calRow)E.calRow.classList.toggle('lo',P.cal<60);if(E.hydRow)E.hydRow.classList.toggle('lo',P.hyd<30)}
+onHook('status',o=>{for(let i=o.length-1;i>=0;i--){const s=String(o[i]);if(/>(BLEEDING|SICK|WET)</.test(s)||/>RAD \d/.test(s)||/^<span style="color:#(7fc0ff|ddd)">-?\d+°C/.test(s))o.splice(i,1)}});
+
+// ---------------- weapon panel ----------------
+function hxDur(id){let f=null;if(typeof wpDurability==='function'){try{const v=wpDurability(id);if(typeof v==='number'&&isFinite(v))f=clamp(v,0,1)}catch(e){}}
+  if(f===null&&typeof weaponDurability==='function'){try{const d=weaponDurability(id);if(d&&d.max>0)f=clamp(d.cur/d.max,0,1)}catch(e){}}return f}
+function hxWeaponTick(){const E=HX.el;if(!E.wpn)return;const id=P.alive?P.hot[P.sel]:null,it=id&&ITEMS[id],L=E.wLast;
+  if(!it){if(L.id!==null){L.id=null;E.wpn.classList.add('hidden')}return}
+  if(L.id!==id){L.id=id;E.wpn.classList.remove('hidden');E.wNm.textContent=it.n||id;E.wSw.style.background=it.c||'#888';E.wCt.textContent=(it.cat||(it.melee?'Melee':it.ranged?'Ranged':'Item')).toUpperCase();E.wpn.classList.remove('sw');void E.wpn.offsetWidth;E.wpn.classList.add('sw')}
+  let am='',amc='am',ht='',ky='';const inv=k=>P.inv[k]||0;
+  let A=null;if(typeof wpAmmo==='function'){try{A=wpAmmo(id)}catch(e){A=null}}
+  if(A&&typeof A==='object'){am=`<b>${A.mag!==undefined?A.mag:A.n||0}</b>${A.res!==undefined?`<small>/ ${A.res}</small>`:''}`;if(A.mag===0)amc+=A.res>0?' lo':' no'}
+  else if(it.ranged&&it.ranged.hitscan){const mg=P.mag||0,rs=inv(it.ranged.ammo||'pistol_ammo');am=`<b>${mg}</b><small>/ ${rs}</small>`;if(!mg){amc+=rs?' lo':' no';ht=rs?'<kbd class="hxk">R</kbd> reload':'No ammo'}}
+  else if(it.ranged&&it.ranged.ammo){const n=inv(it.ranged.ammo);am=`${hxSvg('ammo')}<b>${n}</b>`;if(!n){amc+=' no';ht='No '+((ITEMS[it.ranged.ammo]&&ITEMS[it.ranged.ammo].n)||'ammo')}else ht=(ITEMS[it.ranged.ammo]&&ITEMS[it.ranged.ammo].n)||''}
+  else if(it.heal){am=`<b>${inv(id)}</b>`;ky='<kbd class="hxk">H</kbd> quick heal'}
+  else if(!it.melee&&inv(id)>1)am=`<small>×</small><b>${inv(id)}</b>`;
+  if(am!==L.am){L.am=am;E.wAm.innerHTML=am}if(amc!==L.amc){L.amc=amc;E.wAm.className=amc}if(ht!==L.ht){L.ht=ht;E.wHt.innerHTML=ht;E.wHt.style.display=ht?'':'none'}if(ky!==L.ky){L.ky=ky;E.wKy.innerHTML=ky}
+  const f=hxDur(id),fs=f===null?'':f.toFixed(3);if(fs!==L.du){L.du=fs;if(f===null)E.wDu.style.display='none';else{E.wDu.style.display='';E.wDuB.style.width=(f*100).toFixed(1)+'%';E.wDuB.style.background=f>.5?'#8fc04a':f>.25?'#d8b24a':'#e0624d';E.wDuV.textContent=f<=0?'BROKEN':Math.round(f*100)+'%';E.wDu.classList.toggle('brk',f<=0)}}}
+function hxLayout(){const E=HX.el;if(!E.wpn)return;const drv=document.body.classList.contains('vhdrive');const wv=!E.wpn.classList.contains('hidden')&&!drv;const base=wv?16+(E.wpn.offsetHeight||64)+10:16;
+  const st=$('#status'),q=$('#queue'),f=$('#feed');if(!st||!q||!f)return;const sb=base,qb=sb+((st.offsetHeight|0)?(st.offsetHeight|0)+6:0),fb=qb+((q.offsetHeight|0)?(q.offsetHeight|0)+6:0);
+  const s=sb+'|'+qb+'|'+fb;if(s===HX.layS)return;HX.layS=s;st.style.bottom=sb+'px';q.style.bottom=qb+'px';f.style.bottom=Math.max(fb,qb+6)+'px'}
+// the skills module shifted #status/#queue/#feed by the vitals height; vitals moved next to the minimap, so the right column is laid out here
+try{if(typeof sklLayout==='function')sklLayout=function(){}}catch(e){}
+
+// ---------------- quest tracker, toasts, API ----------------
+function hxRenderQuest(){const E=HX.el;if(!E.quest)return;const q=HX.quest;if(!q){E.quest.classList.add('hidden');return}
+  E.quest.querySelector('.t').textContent=q.title||'';E.quest.querySelector('.d').innerHTML=q.text||'';const sp=E.quest.querySelector('.sp');
+  const step=q.step===undefined||q.step===null||q.step===''?'':typeof q.step==='number'?'STEP '+q.step:String(q.step).toUpperCase();sp.textContent=step;sp.classList.toggle('hidden',!step);
+  E.quest.classList.remove('hidden');E.quest.classList.remove('up');void E.quest.offsetWidth;E.quest.classList.add('up');HX.qwS=''}
+function hxQuestWpTick(){const E=HX.el;if(!E.quest||!HX.quest)return;let best=null,bd=1e9;for(const w of HX.wp.values()){if(w.marker)continue;const d=Math.hypot(w.x-P.x,w.z-P.z);if(d<bd){bd=d;best=w}}
+  const el=E.quest.querySelector('.w');if(!best){if(HX.qwS!==''){HX.qwS='';el.innerHTML=''}return}
+  const rel=((Math.atan2(best.x-P.x,-(best.z-P.z))*180/Math.PI-HX.hd)%360+540)%360-180;const s=(best.label||'Waypoint')+'|'+hxDist(bd);
+  if(s!==HX.qwS){HX.qwS=s;el.innerHTML=`<span class="ar">${hxSvg('arrow')}</span><span></span>`;el.lastChild.textContent=(best.label?best.label+' · ':'')+hxDist(bd)}
+  const ar=el.querySelector('.ar');if(ar)ar.style.transform=`rotate(${rel.toFixed(0)}deg)`}
+const HX_TK={info:['#f2b84b','wp'],good:['#9bd35a','safe'],warn:['#ff9a3a','fire'],bad:['#ff5a40','blood'],quest:['#ffd24a','wp'],heal:['#9bd35a','medkit']};
+function hxToast(text,kind){hxBuild();const E=HX.el;if(!E.toasts||!text)return;const k=HX_TK[kind]||HX_TK.info;const t=document.createElement('div');t.className='hxt';t.style.setProperty('--c',k[0]);t.innerHTML=hxSvg(k[1])+'<span></span>';t.lastChild.textContent=String(text);
+  E.toasts.appendChild(t);while(E.toasts.children.length>4)E.toasts.removeChild(E.toasts.firstChild);setTimeout(()=>{t.classList.add('out');setTimeout(()=>{if(t.parentNode)t.parentNode.removeChild(t)},460)},4200)}
+var HUD={
+  setQuest(q){hxBuild();if(!q){HX.quest=null;hxRenderQuest();return}HX.quest={title:String(q.title||''),step:q.step,text:q.text==null?'':String(q.text)};hxRenderQuest()},
+  clearQuest(){HX.quest=null;hxRenderQuest()},
+  setWaypoint(id,o){if(id==null||!o||!isFinite(+o.x)||!isFinite(+o.z))return;HX.wp.set(String(id),{id:String(id),x:+o.x,z:+o.z,label:o.label?String(o.label):'',color:o.color||'#ffd24a',icon:o.icon||'wp',marker:!!o.marker});HX.mkT=0;HX.mm.force=true},
+  clearWaypoint(id){if(HX.wp.delete(String(id))){HX.mkT=0;HX.mm.force=true}},
+  toast(text,kind){hxToast(text,kind)},
+  getWaypoint(id){return HX.wp.get(String(id))||null},
+  get waypoints(){return [...HX.wp.values()]},get quest(){return HX.quest}};
+try{window.HUD=HUD}catch(e){}
+function hudSetObjective(o){if(!o){hudClearObjective();return}HUD.setQuest({title:o.title,text:o.text,step:o.step});if(o.x!==undefined&&o.z!==undefined)HUD.setWaypoint('__objective',{x:o.x,z:o.z,label:o.label||o.title,color:o.color});else HUD.clearWaypoint('__objective')}
+function hudClearObjective(){HUD.clearQuest();HUD.clearWaypoint('__objective')}
+function hudMarker(id,o){if(!o)return;HUD.setWaypoint('m:'+id,Object.assign({},o,{marker:true}))}
+function hudMarkerRemove(id){HUD.clearWaypoint('m:'+id)}
+function hudToast(text,kind){hxToast(text,kind)}
+onHook('bigmap',(g,s)=>{for(const w of HX.wp.values()){const x=w.x*s,y=w.z*s,c=w.color||'#ffd24a';g.save();g.fillStyle=c;g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.moveTo(x,y-8);g.lineTo(x+6,y);g.lineTo(x,y+8);g.lineTo(x-6,y);g.closePath();g.fill();g.stroke();
+  if(w.label){g.font='bold 13px Roboto Condensed,Arial';g.fillStyle='rgba(0,0,0,.65)';g.fillText(w.label,x+10,y+5);g.fillStyle=c;g.fillText(w.label,x+9,y+4)}g.restore()}});
+
+// ---------------- quick heal (H) ----------------
+function hxQuickHeal(){if(!P||!P.alive||!S||!S.active||anyOpen())return;if(HX.qh)return;const cap=P.maxHp||100;
+  const id=hxBestHeal();if(!id){hxToast('No healing items · craft Bandages (4 cloth)','bad');sfx('click',.6);return}
+  if(P.hp>=cap-.5&&!P.bleed){hxToast('Already at full health','info');return}
+  if(P.cd>0||(P.anim&&P.anim.type==='use')){HX.qhWant=performance.now()+1500;return}
+  HX.qhWant=0;const prevSel=P.sel;let slot=P.hot.indexOf(id),tmp=false,prevId=null;if(slot<0){slot=P.sel;prevId=P.hot[slot]||null;P.hot[slot]=id;tmp=true}
+  P.sel=slot;selChanged();const pd0=P.pending;primary();
+  if(!P.pending||P.pending===pd0||!P.anim||P.anim.type!=='use'){if(tmp&&P.hot[slot]===id)P.hot[slot]=prevId;P.sel=prevSel;selChanged();return}
+  HX.qh={id,slot,prevSel,prevId,tmp,anim:P.anim,t0:performance.now()};const E=HX.el;if(E.meds){E.meds.classList.remove('go');void E.meds.offsetWidth;E.meds.classList.add('go')}}
+function hxQHTick(now){if(HX.qhWant){if(now>HX.qhWant||!P.alive)HX.qhWant=0;else if(P.cd<=0&&!(P.anim&&P.anim.type==='use')&&S.active&&!anyOpen()){HX.qhWant=0;hxQuickHeal()}}
+  const q=HX.qh;if(!q)return;const A=P.anim;if(P.alive&&A===q.anim&&A.t<1&&now-q.t0<5000)return;HX.qh=null;let ch=false;
+  if(q.tmp&&(P.hot[q.slot]===q.id||P.hot[q.slot]==null)){P.hot[q.slot]=q.prevId&&(P.inv[q.prevId]||0)>0?q.prevId:null;ch=true}
+  if(P.sel===q.slot&&q.prevSel!==q.slot&&P.hot[q.prevSel]){P.sel=q.prevSel;ch=true}if(ch){if(P.alive)selChanged();else updateHotbar()}}
+
+// ---------------- sv_medic: healing items +30% and used 30% faster (replaces the old +50% heal/food bonus) ----------------
+try{if(typeof sklMedic==='function')sklMedic=function(){}}catch(e){}
+try{if(typeof SKL_P!=='undefined'&&SKL_P&&SKL_P.sv_medic&&/50%/.test(SKL_P.sv_medic.d||''))SKL_P.sv_medic.d='Healing items restore 30% more health and are used 30% faster.'}catch(e){}
+const hxMedic=()=>typeof hasPerk==='function'&&!!hasPerk('sv_medic');
+{const _hxPrimary=primary;primary=function(){const id=P&&P.alive?P.hot[P.sel]:null,it=id&&ITEMS[id];if(!it||!(it.heal>0))return _hxPrimary.apply(this,arguments);
+  const pd0=P.pending,a0=P.anim;const r=_hxPrimary.apply(this,arguments);const pd=P.pending;
+  if(pd&&pd!==pd0&&typeof pd.fn==='function'&&!pd._hx){pd._hx=1;if(hxMedic()&&P.anim&&P.anim!==a0){P.anim.dur*=.7;P.cd*=.7}const f=pd.fn;
+    pd.fn=function(){const h0=P.hp,g0=P.regen||0;const rr=f.apply(this,arguments);if(hxMedic()&&P.alive){const cap=P.maxHp||100;let ex=0;const dh=P.hp-h0;if(dh>0){const nh=Math.min(cap,P.hp+dh*.3);ex+=nh-P.hp;P.hp=nh}
+      const dg=(P.regen||0)-g0;if(dg>0){P.regen+=dg*.3;ex+=dg*.3}if(ex>=1){const nm=(typeof SKL_P!=='undefined'&&SKL_P&&SKL_P.sv_medic&&SKL_P.sv_medic.n)||'Field Medic';
+        if(typeof sklNoteMsg==='function')try{sklNoteMsg(`+${Math.round(ex)} HP <small>${nm}</small>`,'#a4c35a','medic')}catch(e){}else feedMsg('+'+Math.round(ex)+' HP ('+nm+')')}}return rr}}
+  return r}}
+
+// ---------------- Field Medkit (only when no medkit item exists yet) ----------------
+if(!ITEMS.medkit&&!Object.keys(ITEMS).some(k=>/medkit|med_kit/i.test(k))){
+  ITEMS.medkit={n:'Field Medkit',c:'#c8392b',cat:'Medical',hot:1,heal:30,regen:25,d:'Dressings, a splint and painkillers in a tin. Stops bleeding, heals a lot at once and keeps healing for a while.',f:'Craft: 2 Bandages, 10 cloth, 5 low grade fuel.',u:'Left click or H: +30 HP now, +25 over a few seconds.'};
+  try{if(Array.isArray(RECIPES)&&!RECIPES.some(r=>r.id==='medkit')){const rec={id:'medkit',cost:{bandage:2,cloth:10,lgf:5},time:12,cat:'Survival'};const i=RECIPES.findIndex(r=>r.wb);if(i<0)RECIPES.push(rec);else RECIPES.splice(i,0,rec)}}catch(e){}
+  if(typeof vmFor==='function'){const _hxVm=vmFor;vmFor=function(id){const fresh=id==='medkit'&&!(typeof vmCache!=='undefined'&&vmCache&&vmCache[id]);const r=_hxVm.apply(this,arguments);
+    if(fresh&&r){try{const g=r.children[0],it=g&&g.children[1];if(it){const w=M('#f4f1ea',{roughness:.7});it.add(box(.07,.006,.022,w,0,.103,-.08));it.add(box(.022,.006,.07,w,0,.103,-.08))}}catch(e){}}return r}}}
+
+// ---------------- combat feedback ----------------
+{const _hxShowDir=showDir;showDir=function(x,z){try{if(P&&isFinite(x)&&isFinite(z)){let s=HX.dmg[0];for(const d of HX.dmg){if(!d.on){s=d;break}if(d.t0<s.t0)s=d}s.on=true;s.x=x;s.z=z;s.t0=performance.now()}}catch(e){}return _hxShowDir.apply(this,arguments)}}
+function hxDmgFrame(now){for(const d of HX.dmg){if(!d.on)continue;const age=(now-d.t0)/1700;if(age>=1||!P.alive){d.on=false;d.el.style.opacity='0';d.op=-1;continue}
+  const rel=Math.atan2(d.x-P.x,-(d.z-P.z))*180/Math.PI-HX.hd;const op=age<.08?age/.08:1-Math.pow((age-.08)/.92,1.6);d.el.style.transform=`rotate(${rel.toFixed(1)}deg)`;d.el.style.opacity=op.toFixed(2)}}
+{const _hxHit=hitmark;hitmark=function(head){try{const el=HX.el.hm;if(el){el.classList.toggle('hd',!!head);if(el.animate)el.animate([{opacity:1,transform:'scale(1.45)'},{opacity:1,transform:'scale(1)',offset:.25},{opacity:0,transform:'scale(.92)'}],{duration:head?340:240,easing:'ease-out'})}}catch(e){}return _hxHit.apply(this,arguments)}}
+
+// ---------------- objective panel text / keys ----------------
+{const _hxRO=renderObjective;renderObjective=function(){const r=_hxRO.apply(this,arguments);try{const k=document.querySelector('#objective .keys');if(k&&k.textContent)k.textContent=k.textContent.replace('H hide hints','J hide hints')}catch(e){}return r}}
+addEventListener('keydown',e=>{if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;if(!S||!inGame())return;const k=(e.key||'').toLowerCase();
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if(k==='h'){e.stopImmediatePropagation();if(!e.repeat)hxQuickHeal();return}
+  if(k==='j'){if(e.repeat)return;const ob=$('#objective');if(ob)ob.classList.toggle('hidden');const inf=$('#info');if(inf){inf.dataset.off=inf.dataset.off?'':'1';if(inf.dataset.off)inf.classList.add('hidden')}
+    try{lastInfo='__'}catch(er){}HX.hideTrk=!HX.hideTrk;if(HX.el.trk)HX.el.trk.classList.toggle('off',HX.hideTrk);return}
+  if(k==='u'&&!e.repeat&&S.active&&!anyOpen()){HX.rot=!HX.rot;try{localStorage.setItem('hx_mmRot',HX.rot?'1':'0')}catch(er){}HX.mm.force=true;hxToast(HX.rot?'Minimap: rotates with you':'Minimap: north up','info')}},true);
+
+// ---------------- frame / hooks ----------------
+drawMinimap=function(){};// the old whole-world minimap is replaced by the local map (drawn from the 'hud' hook)
+onHook('hud',()=>{if(!S||!P)return;hxBuild();const E=HX.el;if(!E.hud||E.hud.classList.contains('hidden'))return;const now=performance.now();const dt=clamp((now-(HX.lastT||now))/1000,0,.25);HX.lastT=now;
+  HX.hd=hxHeading();try{hxCompassFrame()}catch(e){}try{hxMMFrame(now)}catch(e){}try{hxVitalsFrame(now,dt)}catch(e){}try{hxDmgFrame(now)}catch(e){}try{hxQHTick(now)}catch(e){}
+  if(now>HX.mkT){HX.mkT=now+250;try{hxGatherMarkers()}catch(e){}try{hxClockTick()}catch(e){}try{hxVitalsSlow()}catch(e){}try{hxWeaponTick()}catch(e){}try{hxQuestWpTick()}catch(e){}}
+  if(now>HX.layT){HX.layT=now+500;try{hxLayout()}catch(e){}try{hxLocTick()}catch(e){}}});
+onHook('newGame',()=>{HX.wp.clear();HX.quest=null;hxRenderQuest();HX.mm.tiles.clear();HX.mm.job=null;HX.mm.grid=null;HX.mm.force=true;HX.qh=null;HX.qhWant=0;HX.vit.ghost=100;HX.vit.last=100;for(const d of HX.dmg){d.on=false;if(d.el)d.el.style.opacity='0'}HX.layS='';if(HX.el.wLast)HX.el.wLast.id=undefined});
+onHook('death',()=>{HX.qh=null;HX.qhWant=0});
+hxBuild();
+
+// skills2 also applies Field Medic on the use path; the HUD owns it (avoid double +30%)
+try{window.sk2MedicExternal=true}catch(e){}
+// narrow windows: lift the vitals panel above the minimap so it never covers the hotbar
+try{const st=document.createElement('style');st.textContent='@media (max-width:1060px){#vitals{left:10px!important;bottom:232px!important}}';document.head.appendChild(st)}catch(e){}
 
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
