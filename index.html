@@ -12114,6 +12114,454 @@ if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='b
 <h3>Per-base</h3><ul><li>Each base needs its own <b>Tool Cupboard</b>. Its panel shows that base's check, upkeep, raid simulation and an <b>upgrade-all</b> for that base only.</li><li>The Hammer's "upgrade whole building" also only touches the base you hit.</li><li>Put a <b>sleeping bag</b> in each base. When you die, the respawn menu lists every bag with its base name. Bag cooldowns still apply.</li><li>Open the map (<b>M</b>) to see your bases, rename them and rename bags.</li></ul>`});
 
 
+/* ================= WEAPONS: HANDLING, AIM, BALLISTICS AND DURABILITY ================= */
+// weapons module (wave 3). Wraps only, no patches. Runs after every other module.
+// · Input: RMB held state (mouseR while the game is active, exposed as wpRMB()). RMB is "aim" ONLY for the bow, crossbows,
+//   guns and the rock; every other item (building plan, hammer, deployables, fishing rod, throwables...) keeps its old
+//   secondary(). R still calls secondary() (revolver reload, crossbow manual load, building piece cycle, ...).
+// · Bow: hold RMB to draw (string + nocked arrow pulled back, slight zoom), LMB looses. Draw scales damage/speed. Holding a
+//   full draw too long shakes the aim and drains stamina; releasing RMB eases the string down.
+// · Crossbow: RMB aims down the sights (centred, FOV zoom), LMB fires, then a cocking/loading animation (arrow taken at load).
+// · Guns (any ranged item with hitscan/gun flag, i.e. the Revolver): RMB aim-down-sights with FOV zoom, recoil kick + recovery,
+//   aim sway (lower crouched / aiming / Steady Aim), hip fire less accurate, misfires when badly worn. Reload = the core
+//   reloadRevolver (anim2 choreography), unchanged.
+// · Rock: new gripped viewmodel with a natural idle (weighs it, tosses and catches it); RMB readies a throw, LMB throws it
+//   (it lands as a pick-up). Melee: hard-surface hit recoil (stone/metal bounce), weight-scaled knockback for core tools.
+// · Projectiles: arrows get full gravity + drag, stick into surfaces and bodies and can be picked back up (E, or walk over
+//   them) with a break chance; bodies drop their arrows when they die. Bullets keep travel time + drop and get per-surface
+//   impact effects plus pooled bullet-hole decals.
+// · Durability for EVERY tool and weapon, stored in the items module's P.ixDur copies ({d,r}), so it saves and moves with
+//   the item exactly like the melee weapons. Slow wear; worn gear is slightly worse, broken gear needs repair (field repair
+//   with materials anywhere, or bench repair near a Workbench / the new Repair Bench). Durability bars in hotbar + inventory.
+// · Perks (guarded by hasPerk): pw_takedown, pw_heavy, pw_steady, pw_quickdraw, pw_endure, sv_tinker.
+// Public API: wpRMB() · wpDurability(id) → 0..1|null · wpRepair(id) → bool · wpCond(id) → 0..1
+const WPC={drawT:.85,holdShake:2,shakeRamp:2.2,stamDrain:7,xbowReload:1.7,ixWear:.3,tinker:.65,fovGun:-16,fovXbow:-20,fovBow:-3,decals:40,drops:48,dropTTL:300,bodyTTL:90};
+const WP={ads:0,cls:null,id:undefined,lPrev:false,hold:0,shake:0,bowLock:false,rc:{pend:0,rec:0,yaw:0,delay:0},gk:{x:0,v:0},hr:{x:0,v:0},
+  xl:false,xrA:null,thr:0,rockHide:0,ri:{t:-1,cool:7},eatSec:false,intr:false,mStam:0,drops:[],body:[],pre:[],errs:{},st:0,ringR:-2,adsCls:false,
+  hud:null,lastMsgT:-9,tipT:-9};
+const WPV={a:new V3(),b:new V3(),c:new V3(),n:new V3()};
+function wpErr(k,e){if(WP.errs[k])return;WP.errs[k]=String(e&&e.stack||e).slice(0,400);try{console.warn('weapons: '+k,e)}catch(_){}}
+const wpPerk=id=>{try{return typeof hasPerk==='function'&&!!hasPerk(id)}catch(e){return false}};
+function wpSpr(s,k,c,dt){if(!(dt>0))return;const n=Math.min(8,Math.max(1,Math.ceil(dt/.016))),h=dt/n;for(let i=0;i<n;i++){s.v+=(-k*s.x-c*s.v)*h;s.x+=s.v*h}if(!isFinite(s.x)||!isFinite(s.v)){s.x=0;s.v=0}}
+const wpBump=(t,a,b)=>t>a&&t<b?Math.sin(Math.PI*(t-a)/(b-a)):0;
+const wpSm=t=>{t=clamp(t,0,1);return t*t*(3-2*t)};
+
+/* ---------- classification & state helpers ---------- */
+function wpClass(id){const it=id&&ITEMS[id];if(!it)return null;if(id==='bow'||it.wpBow)return'bow';const r=it.ranged;if(r){if(r.xbow)return'xbow';if(r.hitscan||r.gun)return'gun';return null}if(id==='rock')return'rock';return null}
+function wpRMB(){return !!(mouseR&&S&&S.active&&P&&P.alive)}
+function wpBusy(){if(!S||!S.active||!P||!P.alive||P.vehicle)return true;try{if(typeof tvBusy==='function'&&tvBusy())return true;if(typeof PHM!=='undefined'&&PHM&&PHM.on)return true;if(typeof LP!=='undefined'&&LP&&LP.cur)return true}catch(e){}return false}
+function wpLowered(){try{return typeof PK!=='undefined'&&!!PK&&!!PK.act&&PK.act.type!=='slide'}catch(e){return false}}
+function wpSprinting(){return !!keys.shift&&Math.hypot(P.vx||0,P.vz||0)>6}
+function wpSteady(){return wpPerk('pw_steady')?.6:1}
+const WPW={rock:.55,torch:.2,stone_hatchet:.6,stone_pickaxe:.75,spear:.45,hammer:.5,lead_pipe:.6,machete:.15,baseball_bat:.55,fire_axe:.85,katana:.1,sledgehammer:1};
+function wpWeight(id){const it=id&&ITEMS[id];const b=(it&&it.ixBase)||id;const w=WPW[b];return w===undefined?.5:w}
+
+/* ---------- durability (shared P.ixDur copies with the items module) ---------- */
+const WP_DUR={rock:{dmax:600,field:{stone:25}},torch:{dmax:300,field:{wood:20,cloth:5}},stone_hatchet:{dmax:500,field:{wood:60,stone:30}},stone_pickaxe:{dmax:500,field:{wood:60,stone:30}},
+  spear:{dmax:400,field:{wood:80}},bow:{dmax:400,field:{wood:60,cloth:10}},crossbow:{dmax:350,field:{wood:40,metal_frag:25}},revolver:{dmax:500,field:{metal_frag:40}}};
+if(ITEMS.duct_tape){WP_DUR.revolver.field={metal_frag:30,duct_tape:1};WP_DUR.crossbow.field={wood:40,metal_frag:15,duct_tape:1}}
+for(const [id,d] of Object.entries(WP_DUR))if(ITEMS[id]&&!ITEMS[id].ixW)ITEMS[id].dmax=d.dmax;
+const wpIxDur=id=>typeof ixDurable==='function'&&!!ixDurable(id);
+function wpDurable(id){const it=id&&ITEMS[id];if(!it)return false;if(it.ixW)return true;if(WP_DUR[id])return true;if(it.wpNoDur||it.ixThrow||!it.hot)return false;
+  if(it.melee||it.ranged){if(!(it.dmax>0))it.dmax=400;WP_DUR[id]={dmax:it.dmax,field:it.ranged?{metal_frag:30}:{wood:40,stone:20},auto:1};return true}return false}
+function wpCopy(id){if(typeof ixDurArr!=='function'||!P||!(P.inv[id]>0))return null;const a=ixDurArr(id);if(!a.length)return null;return a[ixActiveIdx(id)]||null}
+function wpCondRaw(id){if(!wpDurable(id))return null;const c=wpCopy(id);const mx=ITEMS[id].dmax||1;return c?clamp(c.d/mx,0,1):null}
+function wpCond(id){const f=wpCondRaw(id);return f===null?1:f}
+function wpDurability(id){try{id=id||(P&&P.alive?P.hot[P.sel]:null);if(!id||!P||!(P.inv[id]>0)||!wpDurable(id))return null;return wpCondRaw(id)}catch(e){return null}}
+// worn gear is slightly worse; broken melee hits at 30%, broken ranged weapons cannot fire
+function wpQual(f){if(f<=0)return{dmg:.3,spd:.85,spr:1.6};if(f<.5)return{dmg:.85+.3*f,spd:.92+.16*f,spr:1+(1-f)*.6};return{dmg:1,spd:1,spr:1+(1-f)*.2}}
+const wpDurCol=f=>f>.5?'#8fc04a':f>.25?'#d8b24a':'#e0624d';
+function wpWear(id,amt){if(!P||!wpDurable(id)||!(P.inv[id]>0)||!(amt>0))return;if(wpIxDur(id)){try{ixWear(id,amt)}catch(e){wpErr('ixwear',e)}return}
+  amt*=wpPerk('sv_tinker')?WPC.tinker:1;const c=wpCopy(id);if(!c)return;const mx=ITEMS[id].dmax||1;const b=c.d;c.d=Math.max(0,c.d-amt);const n=ITEMS[id].n;
+  if(b>0&&c.d<=0){sfx('ixbreak',.8);feedMsg(`Your ${n} broke!`);tip('wp_broken','Broken gear',`A broken tool only gathers and hits at 30%, and a broken bow or gun cannot shoot. Open the inventory (<b>Tab</b>), select it and <b>repair</b> it: with materials anywhere, or without using up a field repair next to a <b>Workbench</b> or <b>Repair Bench</b>.`,true)}
+  else if(b>mx*.25&&c.d<=mx*.25)tip('wp_worn','Badly worn',`Your ${n} is badly worn: it is a little weaker${ITEMS[id].ranged?' and less accurate':''}. Repair it in the inventory (Tab) before it breaks.`);
+  if(Math.ceil(b/mx*50)!==Math.ceil(c.d/mx*50))updateHotbar()}
+// the items module's melee weapons wear far slower now (and Tinkerer cuts all wear)
+if(typeof ixWear==='function'){const _ixWear=ixWear;ixWear=function(id,amt){return _ixWear.call(this,id,(+amt||0)*WPC.ixWear*(wpPerk('sv_tinker')?WPC.tinker:1))}}
+if(typeof weaponDurability==='function'){const _wd=weaponDurability;weaponDurability=function(id){const r=_wd.apply(this,arguments);if(r||!P||wpIxDur(id)||!wpDurable(id)||!(P.inv[id]>0))return r;const c=wpCopy(id);return c?{cur:Math.ceil(c.d),max:ITEMS[id].dmax}:null}}
+/* ---- repairs ---- */
+function wpBenchNear(){if(!P||typeof deps==='undefined')return false;for(const d of deps)if((d.type==='wb'||d.type==='rb')&&dist2(d.x,d.z,P.x,P.z)<6&&Math.abs((d.y||0)-P.y)<3)return true;return false}
+const WP_RARE=new Set(['metal_pipe','metal_blade','gears','rope','tarp','sewing_kit','road_sign','sheet_metal','battery','hqm']);
+function wpBenchCost(id,c){const it=ITEMS[id];const mx=it.dmax||1;const fr=clamp(1-c.d/mx,.05,1);const base=it.ixBase||id;let rc=null;try{rc=typeof recipeOf==='function'?recipeOf(base):null}catch(e){}
+  const out={};if(rc&&rc.cost){let sc=0;for(const [k,v] of Object.entries(rc.cost)){if(!ITEMS[k])continue;if(WP_RARE.has(k)||IX_DUR_SKIP(k)){sc+=4;continue}out[k]=Math.max(1,Math.ceil(v*.15*fr))}if(sc)out.scrap=Math.max(1,Math.ceil(sc*fr))}
+  else{out.metal_frag=Math.max(5,Math.ceil(60*fr));out.scrap=Math.max(2,Math.ceil(10*fr))}return out}
+function IX_DUR_SKIP(k){const it=ITEMS[k];return !!(it&&(it.ixW||it.ixKit||it.melee||it.ranged))}
+function wpFieldCost(id,c){const d=WP_DUR[id];if(!d)return null;const fr=clamp(1-c.d/(ITEMS[id].dmax||1),.35,1);const out={};for(const [k,v] of Object.entries(d.field))if(ITEMS[k])out[k]=Math.max(1,Math.ceil(v*fr));return out}
+const wpCostStr=c=>Object.entries(c).map(([k,v])=>`${v} ${ITEMS[k]?ITEMS[k].n:k}`).join(' + ');
+function wpRepairCopy(id,i,mode){try{if(!P||!wpDurable(id)||!(P.inv[id]>0))return false;const a=ixDurArr(id);const c=a[i];const mx=ITEMS[id].dmax;if(!c||c.d>=mx)return false;
+    if(mode==='bench'){if(!wpBenchNear()){feedMsg('Stand next to a Workbench or Repair Bench');return false}const cost=wpBenchCost(id,c);if(!canAfford(cost)){feedMsg('Not enough materials: '+wpCostStr(cost));return false}
+      pay(cost);c.d=mx;sfx('craft',.7);sfx('ixtape',.6);feedMsg(`Bench-repaired ${ITEMS[id].n}`)}
+    else{if(wpIxDur(id)){const r0=c.r;ixRepair(id,i,canAfford({duct_tape:1,metal_frag:15})?'frag':'nails');return c.r<r0}
+      if(c.r<=0){feedMsg('No field repairs left — use a Workbench or Repair Bench');return false}const cost=wpFieldCost(id,c);if(!cost||!canAfford(cost)){feedMsg('Not enough materials: '+(cost?wpCostStr(cost):'?'));return false}
+      pay(cost);c.d=mx;c.r--;sfx('ixtape',.8);feedMsg(`Repaired ${ITEMS[id].n} (${c.r} field repair${c.r===1?'':'s'} left)`)}
+    if(typeof ixXP==='function')ixXP('survivor',4,'repair');updateHotbar();if(typeof $==='function'&&!$('#inv').classList.contains('hidden'))renderInv();return true}catch(e){wpErr('repair',e);return false}}
+function wpRepair(id){try{id=id||(P&&P.alive?P.hot[P.sel]:null);if(!id||!P||!(P.inv[id]>0)||!wpDurable(id))return false;const a=ixDurArr(id),mx=ITEMS[id].dmax;let i=-1,lo=1e9;
+    for(let k=0;k<a.length;k++)if(a[k].d<mx&&a[k].d<lo){lo=a[k].d;i=k}if(i<0){feedMsg(ITEMS[id].n+' is in perfect condition');return false}
+    if(wpBenchNear()&&canAfford(wpBenchCost(id,a[i])))return wpRepairCopy(id,i,'bench');return wpRepairCopy(id,i,'field')}catch(e){wpErr('wpRepair',e);return false}}
+
+/* ---------- materials, textures, geometry (built once) ---------- */
+const WPM={skin:M('#c99d7b',{flatShading:true}),sleeve:M('#8a7656',{roughness:1,flatShading:true}),xwood:M('#5b432c',{roughness:.75}),xdark:M('#2c2620',{roughness:.7}),
+  xmetal:M('#3c3d40',{metalness:.7,roughness:.4}),xlimb:M('#4a4d52',{metalness:.6,roughness:.45}),sight:M('#1b1b1d',{metalness:.5,roughness:.5}),
+  bwood:M('#6b5a44',{roughness:.85}),bmetal:M('#5a6068',{metalness:.65,roughness:.45}),bvice:M('#2e3134',{metalness:.7,roughness:.4}),bred:M('#8a3a2a',{roughness:.6})};
+const WPS={str:new THREE.LineBasicMaterial({color:0xe2dccd})};
+const WPG=(()=>{let geo=null;try{const r=rockMesh('stone');geo=r.geometry}catch(e){geo=new THREE.IcosahedronGeometry(1,1)}return{rock:geo}})();
+const WPD=(()=>{const hole=canvasTex(64,(g,s)=>{g.clearRect(0,0,s,s);const gr=g.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);gr.addColorStop(0,'rgba(8,7,6,1)');gr.addColorStop(.28,'rgba(20,18,16,.95)');gr.addColorStop(.42,'rgba(60,56,50,.55)');gr.addColorStop(1,'rgba(60,56,50,0)');g.fillStyle=gr;g.fillRect(0,0,s,s)});
+  const dirt=canvasTex(64,(g,s)=>{g.clearRect(0,0,s,s);const gr=g.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);gr.addColorStop(0,'rgba(30,22,14,.95)');gr.addColorStop(.35,'rgba(48,36,22,.6)');gr.addColorStop(1,'rgba(48,36,22,0)');g.fillStyle=gr;g.fillRect(0,0,s,s)});
+  const mk=t=>new THREE.MeshBasicMaterial({map:t,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-3,polygonOffsetUnits:-3});
+  const mats={hole:mk(hole),dirt:mk(dirt)};const geo=new THREE.PlaneGeometry(1,1);const list=[];
+  for(let i=0;i<WPC.decals;i++){const m=new THREE.Mesh(geo,mats.hole);m.visible=false;m.renderOrder=2;m.frustumCulled=true;scene.add(m);list.push(m)}return{mats,list,i:0}})();
+
+/* ---------- sounds ---------- */
+const WP_SFX={
+ wpdraw:(t,d)=>{tn(t,'sawtooth',70,92,.18,.08,.5,bp(d,520,5));nz(t,.5,'bandpass',1400,3,.05,.12,.35,d,2200)},
+ wpxbow:(t,d)=>{tn(t,'triangle',150,60,.7,.002,.16,d);nz(t,.08,'bandpass',1600,1.2,.6,.001,.07,d);tn(t+.01,'square',900,700,.12,.001,.05,d)},
+ wpcock:(t,d)=>{for(let i=0;i<4;i++)tn(t+i*.09,'square',1300+i*120,1100,.1,.001,.025,d);tn(t+.42,'square',2100,1900,.18,.001,.04,d)},
+ wpclang:(t,d)=>{tn(t,'triangle',820,700,.4,.001,.35,d);tn(t,'sine',1630,1580,.22,.001,.3,d);tn(t,'sine',2470,2400,.1,.001,.22,d);nz(t,.05,'highpass',3000,.7,.4,.001,.04,d)},
+ wpstone:(t,d)=>{tn(t,'triangle',430,300,.35,.001,.08,d);nz(t,.09,'bandpass',1800,1.2,.55,.001,.08,d)},
+ wpping:(t,d)=>{tn(t,'sine',3400,1500,.16,.002,.32,d);nz(t,.05,'highpass',4000,.7,.25,.001,.04,d)},
+ wpwood:(t,d)=>{tn(t,'sine',260,140,.35,.002,.07,d);nz(t,.07,'bandpass',1100,1.4,.4,.002,.06,d)},
+ wpdirt:(t,d)=>{nz(t,.1,'lowpass',700,.7,.45,.002,.09,d)},
+ wpsnap:(t,d)=>{nz(t,.04,'highpass',2500,.7,.5,.001,.035,d);tn(t,'square',600,300,.08,.001,.03,d)},
+ wpjam:(t,d)=>{tn(t,'square',1900,1700,.2,.001,.03,d);tn(t+.07,'square',1200,1000,.12,.001,.03,d)},
+ wpthrow:(t,d)=>{nz(t,.22,'bandpass',500,1.2,.55,.04,.16,d,1800)}};
+{const _wpSfx=sfx;sfx=function(type,vol=1,pos){const f=WP_SFX[type];if(!f)return _wpSfx.apply(this,arguments);try{if(muted||!ac())return;if(AC.state==='suspended')AC.resume();f(AC.currentTime+.005,bus(pos,vol,type==='wpclang'||type==='wpping'?.2:.05))}catch(e){}}}
+
+/* ---------- input: RMB held state; RMB on aim weapons no longer triggers secondary() ---------- */
+addEventListener('mousedown',e=>{if(e.button!==2)return;WP.eatSec=false;try{if(!S||!P||!inGame()||!S.active||!P.alive)return;mouseR=true;if(wpClass(P.hot[P.sel])&&!P.vehicle)WP.eatSec=true}catch(err){}},true);
+addEventListener('mousedown',e=>{if(e.button===2)WP.eatSec=false});
+{const _sec=secondary;secondary=function(){if(WP.eatSec){WP.eatSec=false;return}return _sec.apply(this,arguments)}}
+
+/* ---------- viewmodels: gripped rock, crossbow with sights, revolver front sight, bow draw hand ---------- */
+function wpArm(){const g=new THREE.Group();g.add(box(.088,.088,.34,WPM.sleeve,0,-.025,.21));g.add(box(.072,.072,.07,WPM.skin,0,-.02,.02));return g}
+function wpFinger(x,y,z,c1,c2,l1,l2){const F=new THREE.Group();F.position.set(x,y,z);F.rotation.x=c1;F.add(box(.018,.019,l1,WPM.skin,0,0,-l1/2));
+  const J=new THREE.Group();J.position.z=-l1;J.rotation.x=c2;J.add(box(.017,.017,l2,WPM.skin,0,0,-l2/2));F.add(J);F.userData.J=J;F.userData.c=[c1,c2];return F}
+function wpRockVM(){const root=new THREE.Group();const g=new THREE.Group();g.position.z=-.25;g.rotation.set(.1,.4,.2);root.add(g);g.add(wpArm());const it=new THREE.Group();it.position.set(0,0,-.06);it.rotation.set(-.05,0,.35);g.add(it);const U=root.userData;
+  it.add(box(.088,.04,.09,WPM.skin,0,-.042,-.045));                          // palm under the rock
+  const rk=new THREE.Mesh(WPG.rock,MAT.vc);rk.scale.set(.047,.05,.047);const rp=new THREE.Group();rp.position.set(0,.006,-.062);rp.add(rk);it.add(rp);
+  const fs=[];for(let i=0;i<4;i++){const f=wpFinger(-.03+i*.02,-.036,-.092,.55-i*.03,1.1,i===3?.04:.05,i===3?.028:.035);it.add(f);fs.push(f)}
+  const th=new THREE.Group();th.position.set(-.05,-.012,-.045);th.rotation.set(.5,.2,.6);th.add(box(.022,.022,.055,WPM.skin,0,0,-.027));it.add(th);
+  U.wpRock={rock:rp,fs,th,it,y0:rp.position.y};shadowAll(root,false,false);return root}
+function wpXbowVM(){const root=new THREE.Group();const g=new THREE.Group();g.position.z=-.25;root.add(g);g.add(typeof armMesh==='function'?armMesh():wpArm());
+  const it=new THREE.Group();it.position.set(0,0,-.06);g.add(it);const U=root.userData;
+  it.add(box(.045,.05,.6,WPM.xwood,0,.03,-.17));it.add(box(.05,.085,.13,WPM.xwood,0,.005,.12));it.add(box(.052,.02,.05,WPM.xdark,0,-.035,.17));
+  const gp=box(.034,.085,.04,WPM.xdark,0,-.04,.0);gp.rotation.x=.38;it.add(gp);it.add(box(.006,.03,.008,WPM.xmetal,0,-.012,-.04));
+  it.add(box(.012,.006,.48,WPM.xdark,0,.058,-.22));it.add(box(.07,.045,.07,WPM.xmetal,0,.035,-.46));it.add(box(.022,.016,.03,WPM.xmetal,0,.064,-.15));
+  for(const s of[-1,1]){const l=box(.3,.02,.034,WPM.xlimb,s*.15,.04,-.44);l.rotation.y=s*-.2;it.add(l);const tp=box(.016,.03,.02,WPM.xdark,s*.292,.04,-.385);it.add(tp)}
+  const st=new THREE.Mesh(new THREE.TorusGeometry(.012,.0028,6,14),WPM.sight);st.position.set(0,.085,-.02);it.add(st);it.add(box(.004,.024,.004,WPM.sight,0,.07,-.02));
+  it.add(box(.006,.026,.006,WPM.sight,0,.073,-.445));it.add(box(.02,.008,.012,WPM.sight,0,.058,-.445));
+  const sg=new THREE.BufferGeometry().setFromPoints([new V3(-.292,.045,-.385),new V3(0,.06,-.16),new V3(.292,.045,-.385)]);const sl=new THREE.Line(sg,WPS.str);it.add(sl);
+  const bolt=new THREE.Mesh(typeof arrowGeo!=='undefined'?arrowGeo:new THREE.CylinderGeometry(.008,.008,.72,5),typeof arrowMat!=='undefined'?arrowMat:MAT.vc);bolt.rotation.y=Math.PI;bolt.scale.set(1,1,.62);bolt.position.set(0,.07,-.39);it.add(bolt);
+  U.wpXbow={it,bolt,sg,cock:-1,b0:-.39};
+  U.setCock=k=>{k=clamp(k,0,1);if(Math.abs(k-U.wpXbow.cock)<.002)return;U.wpXbow.cock=k;const p=sg.attributes.position;const z=lerp(-.39,-.16,k),tz=lerp(-.405,-.385,k);p.setZ(1,z);p.setZ(0,tz);p.setZ(2,tz);p.needsUpdate=true};U.setCock(1);
+  shadowAll(root,false,false);return root}
+function wpBowHand(U,it){const H=new THREE.Group();const fp=new THREE.Group();fp.add(box(.05,.075,.032,WPM.skin,.018,-.005,.028));
+  for(let i=0;i<3;i++)fp.add(box(.016,.018,.03,WPM.skin,-.006,.022-i*.022,.004));fp.add(box(.02,.04,.02,WPM.skin,.03,.035,.03));H.add(fp);
+  H.add(box(.058,.058,.06,WPM.skin,.035,-.02,.05));H.visible=false;it.add(H);shadowAll(H,false,false);const g=it.parent;if(g&&g.children[0]&&g.children[0]!==it)U.wpArm=g.children[0];
+  const sd=U.setDraw;U.setDraw=function(d,vib){if(sd)sd.apply(this,arguments);H.visible=d>.03;H.position.set(0,0,.1+d*.3)};U.wpHand=H}
+{const _vf=vmFor;vmFor=function(id){if(vmCache[id])return vmCache[id];
+  if(id==='rock'){const r=wpRockVM();vmCache[id]=r;return r}
+  if(id==='crossbow'||(ITEMS[id]&&ITEMS[id].ranged&&ITEMS[id].ranged.xbow&&!ITEMS[id].wpOwnVM)){const r=wpXbowVM();vmCache[id]=r;return r}
+  const r=_vf.apply(this,arguments);try{const U=r&&r.userData;if(U&&!U.wpMod){U.wpMod=1;const g=r.children[0];const it=g&&g.children[g.children.length-1];
+      if(id==='revolver'&&it){it.add(box(.005,.03,.008,WPM.sight,0,.0985,-.27));it.add(box(.012,.006,.012,WPM.sight,-.009,.1085,0));it.add(box(.012,.006,.012,WPM.sight,.009,.1085,0))}
+      else if(id==='bow'&&it&&U.setDraw)wpBowHand(U,it)}}catch(e){wpErr('vmfor',e)}return r}}
+VMB.crossbow=[.19,-.235,-.1];VMB.rock=[.29,-.29,-.27];
+// aim-down-sights poses (camera space): the sight line lands on the screen centre
+const WP_ADS={revolver:{p:[0,-.1135,-.04],r:[0,0,0]},gun:{p:[0,-.1135,-.04],r:[0,0,0]},xbow:{p:[0,-.085,.13],r:[0,0,0]},bow:{p:[.035,-.085,-.32],r:[.1,.09,-.35]}};
+
+/* ---------- item behaviour ---------- */
+function wpMeleeStam(id,mul){if(typeof useStamina!=='function')return;try{WP.mStam=1;useStamina((1.5+3*wpWeight(id))*(mul||1))}catch(e){}finally{WP.mStam=0}}
+function wpMeleeStart(id){const it=ITEMS[id];if(!it||!it.melee||P.cd>0)return;const sp=id==='spear';P.cd=it.melee.rate;startAnim(sp?'thrust':'swing',it.melee.rate*.92);P.pending={m:it.melee,id,at:sp?.33:.4,done:false};sfx('swish',.35);wpMeleeStam(id)}
+function wpRockUse(id){if(!P||!P.alive)return;if(WP.thr>.55&&wpRMB()&&!wpBusy())return wpThrowRock(id);return wpMeleeStart(id)}
+function wpBrokenMsg(id){const now=S?S.time:0;if(now-WP.lastMsgT>1.2){WP.lastMsgT=now;feedMsg(`Your ${ITEMS[id].n} is broken — repair it (Tab)`);sfx('click')}}
+function wpBowUse(id){if(P&&P.drawing&&P.draw>.15&&!wpBusy())wpFireBow(P.draw)}
+function wpBowCone(power,id){const q=wpQual(wpCond(id||'bow'));const mv=Math.hypot(P.vx||0,P.vz||0)>1;const deg=((mv?1.2:.12)*(P.crouch?.6:1)+(1-clamp(power,0,1))*1.4)*(1+WP.shake*2.2)*q.spr;return deg*Math.PI/180}
+function wpFireBow(power){if(!P||!P.alive)return;const id=P.hot[P.sel]||'bow';const it=ITEMS[id]||ITEMS.bow;const am=(it.ranged&&it.ranged.ammo)||'arrow';if(!has(am))return;power=clamp(+power||0,0,1);
+  take(am,1);const {o,d}=aimRay();noise(P.x,P.z,20);sfx('bow',.6+power*.4);P.cd=.45;P.stringT=.35;P.drawing=false;P.draw=0;WP.hold=0;
+  const q=wpQual(wpCond(id));const dir=coneDir(d,wpBowCone(power,id));const sp=(20+44*power)*q.spd;const dmg=Math.max(1,Math.round(50*(.3+.7*power)*q.dmg));
+  spawnProj(o.clone().addScaledVector(dir,.5),dir.multiplyScalar(sp),'player',dmg,{wname:it.n||'Hunting Bow',wpArrow:1,wpAmmo:am});
+  WP.shake=0;WP.gk.v+=2.5;wpWear(id,1);if(power<.5)tip('bowdraw','Draw the bow','Hold <b>right click</b> longer to draw the bow fully — a full draw flies faster and flatter and hits harder.')}
+// crossbow: the bolt (arrow) is taken from the inventory when it is cocked & loaded
+function wpXbowAmmo(id){const it=ITEMS[id];return(it&&it.ranged&&it.ranged.ammo)||'arrow'}
+function wpXbowReload(){const id=P&&P.hot[P.sel];if(!id||wpClass(id)!=='xbow'||WP.xl||wpBusy())return;if(P.anim&&P.anim.type==='wpxr')return;const am=wpXbowAmmo(id);if(!has(am)){feedMsg('No '+ITEMS[am].n);return}
+  if(wpCond(id)<=0){wpBrokenMsg(id);return}const dur=WPC.xbowReload*(wpPerk('pw_quickdraw')?.65:1);startAnim('wpxr',dur);WP.xrA=P.anim;P.cd=dur;sfx('creak',.35);setTimeout(()=>{if(P&&P.anim===WP.xrA&&WP.xrA)sfx('wpcock',.55)},dur*300);
+  P.pending={fn:()=>{if(P.hot[P.sel]===id&&has(am)&&!WP.xl){take(am,1);WP.xl=true;sfx('click',.45);updateHotbar()}},at:.7,done:false}}
+function wpXbowUse(id){if(!P||!P.alive||wpBusy()||P.cd>0)return;const it=ITEMS[id],r=it.ranged;if(wpCond(id)<=0){wpBrokenMsg(id);P.cd=.5;mouseL=false;return}
+  if(!WP.xl){if(has(wpXbowAmmo(id)))wpXbowReload();else{feedMsg('No '+ITEMS[wpXbowAmmo(id)].n);sfx('click');P.cd=.5;mouseL=false}return}
+  WP.xl=false;const {o,d}=aimRay();noise(P.x,P.z,25);sfx('bow',1);sfx('wpxbow',.75);const q=wpQual(wpCond(id));const dir=coneDir(d,wpCone('xbow',id));
+  spawnProj(o.clone().addScaledVector(dir,.5),dir.multiplyScalar((r.speed||65)*q.spd),'player',Math.max(1,Math.round(r.dmg*q.dmg)),{xbow:1,wname:it.n,wpArrow:1,wpAmmo:r.ammo||'arrow'});
+  const k=(1-.35*WP.ads)*wpSteady();WP.rc.pend+=.012*k;WP.rc.rec+=.008*k;WP.rc.delay=.1;WP.gk.v+=6*k;P.camShake=Math.max(P.camShake||0,.08);
+  startAnim('shoot',.3);P.cd=.35;mouseL=false;updateHotbar();wpWear(id,1);if(typeof PLSH!=='undefined'&&PLSH&&PLSH.kick)try{PLSH.kick(.008*k,0,R(-.003,.003))}catch(e){}
+  tip('wp_xbow','Crossbow','Hold <b>right click</b> to aim down the sights and <b>left click</b> to fire. It cocks and loads the next bolt (Wooden Arrow) by itself — <b>R</b> loads it by hand. Bolts fly flat and fast but still drop at range.')}
+function wpGunMag(id){return id==='revolver'?(P.mag||0):((P.wpMag&&P.wpMag[id])||0)}
+function wpGunUse(id){if(!P||!P.alive||wpBusy()||P.cd>0)return;const it=ITEMS[id],r=it.ranged;if(wpCond(id)<=0){wpBrokenMsg(id);P.cd=.5;mouseL=false;return}
+  if(id==='revolver'){if(!(P.mag>0)){if(has(r.ammo)&&typeof reloadRevolver==='function')reloadRevolver();else{feedMsg('No '+(ITEMS[r.ammo]?ITEMS[r.ammo].n:'ammo'));sfx('click');P.cd=.4}mouseL=false;return}}
+  else{if(!(wpGunMag(id)>0)){if(!has(r.ammo)){feedMsg('No '+(ITEMS[r.ammo]?ITEMS[r.ammo].n:'ammo'));sfx('click');P.cd=.4;mouseL=false;return}}}
+  const f=wpCond(id);if(f<.25&&Math.random()<(.25-f)*.16){sfx('wpjam',.7);feedMsg(`Misfire! Your ${it.n} is badly worn`);P.cd=.6;mouseL=false;return}
+  P.cd=r.rate||.4;if(id==='revolver')P.mag--;else if(P.wpMag&&P.wpMag[id]>0)P.wpMag[id]--;else take(r.ammo,1);updateHotbar();wpFireGun(id,r);startAnim('shoot',.4);wpWear(id,1)}
+function wpCone(c,id){const q=wpQual(wpCond(id));const a=WP.ads;const st=a>.5?wpSteady():1;
+  if(c==='gun')return aimCone()*lerp(1.7,.32,a)*q.spr*st;
+  if(c==='xbow'){const b=Math.max(.0005,aimCone()-(P.bloom||0)*Math.PI/180*(P.crouch?.6:1));return b*lerp(2.6,.18,a)*q.spr*st}
+  if(c==='bow')return wpBowCone(P.draw||0,id);return 0}
+function wpFireGun(id,r){const it=ITEMS[id];r=r||it.ranged;const {o,d}=aimRay();const a=WP.ads;noise(P.x,P.z,90);sfx('shot');P.flashT=.06;P.camShake=Math.max(P.camShake||0,.2-.09*a);
+  const q=wpQual(wpCond(id));const dir=coneDir(d,wpCone('gun',id));P.bloom=Math.min(4,(P.bloom||0)+1.3*(1-.35*a));
+  spawnProj(o.clone().addScaledVector(dir,.6),dir.multiplyScalar((r.speed||300)*q.spd),'player',Math.max(1,Math.round(r.dmg*q.dmg)),{kind:'bullet',wname:it.n});
+  const k=(1-.3*a)*(P.crouch?.8:1)*(a>.5?wpSteady():1);const climb=(.026+R(0,.012))*k;WP.rc.pend+=climb;WP.rc.rec+=climb*.62;WP.rc.delay=.07;WP.rc.yaw+=R(-.009,.009)*k;WP.gk.v+=(10-3.5*a)*(.7+.3*k);
+  if(vmCur&&vmCur.userData.drum)vmCur.userData.drumSpin=(vmCur.userData.drumSpin||0)+Math.PI/3;
+  if(typeof PLSH!=='undefined'&&PLSH&&PLSH.kick)try{PLSH.kick(.012*(1-.4*a),0,R(-.004,.004))}catch(e){}
+  tip('ballistics','Bullets are physical','Bullets travel and drop, and lose damage with range. Hold <b>right click</b> to aim down the sights: far tighter than firing from the hip. Moving or jumping widens your aim — stand still or crouch (C). Headshots do ×2.')}
+// the old global entry points now go through the new handling (any module calling them gets the same behaviour)
+fireBow=function(power){return wpFireBow(power)};
+fireRevolver=function(r){return wpFireGun('revolver',r||ITEMS.revolver.ranged)};
+function wpBindItems(){for(const id of Object.keys(ITEMS)){const it=ITEMS[id],c=wpClass(id);if(!it||it.wpBound)continue;
+  if(c==='gun'&&!it.onUse){it.onUse=wpGunUse;it.wpBound=1}else if(c==='xbow'&&!it.onUse){it.onUse=wpXbowUse;if(!it.onSecondary)it.onSecondary=()=>wpXbowReload();it.wpBound=1}
+  else if(c==='bow'&&!it.onUse){it.onUse=wpBowUse;it.wpBound=1}else if(id==='rock'&&!it.onUse){it.onUse=wpRockUse;it.wpBound=1}}}
+wpBindItems();
+// rock throw
+function wpThrowRock(id){if(!has(id)||P.cd>0)return;let cp=null;try{const a=ixDurArr(id);if(a.length){cp=a.splice(ixActiveIdx(id),1)[0]}}catch(e){}take(id,1);
+  const {o,d}=aimRay();const dir=d.clone();dir.y+=.06;dir.normalize();const sp=20*(.85+.15*WP.thr);const dmg=Math.round(22*(wpPerk('pw_heavy')?1.2:1)*wpQual(cp?clamp(cp.d/(ITEMS[id].dmax||1),0,1):1).dmg);
+  const n0=projs.length;spawnProj(o.clone().addScaledVector(dir,.45).add(WPV.a.set(0,-.06,0)),dir.multiplyScalar(sp),'player',dmg,{wname:'Thrown Rock',wpRock:1,wpCopy:cp,kind:'rock'});
+  const pr=projs.length>n0?projs[projs.length-1]:null;if(pr&&pr.wpRock){try{world.remove(pr.mesh);const m=new THREE.Mesh(WPG.rock,MAT.vc);m.scale.setScalar(.085);m.castShadow=true;m.position.copy(pr.pos);world.add(m);pr.mesh=m;pr.life=8}catch(e){}}
+  sfx('wpthrow',.7);startAnim('wpthrow',.42);P.cd=.6;WP.thr=0;WP.rockHide=.5;noise(P.x,P.z,8);wpMeleeStam(id,1.5);updateHotbar();
+  tip('wp_rock','Thrown rock','Rocks you throw land on the ground — walk over them or press <b>E</b> to pick them back up.')}
+
+/* ---------- per-frame logic (inside update, after the core action tick) ---------- */
+{const _at=actionTick;actionTick=function(dt){const id=P&&P.hot[P.sel];
+  if(id&&wpClass(id)==='bow'){const mL=mouseL,dr=P.drawing,d=P.draw;mouseL=false;P.drawing=false;try{_at.apply(this,arguments)}finally{mouseL=mL;P.drawing=dr;P.draw=d}}else _at.apply(this,arguments);
+  try{wpTick(+dt||0)}catch(e){wpErr('tick',e)}}}
+function wpEquip(id,c){WP.id=id;WP.cls=c;WP.ads=0;WP.hold=0;WP.shake=0;WP.thr=0;WP.bowLock=false;if(c!=='bow'){P.drawing=false}wpBindItems();
+  if(c==='bow')tip('wp_bow','Drawing the bow','Hold <b>right click</b> to draw — the longer you hold, the harder and flatter the shot. <b>Left click</b> looses the arrow. Let go of right click to ease the string. Holding a full draw too long makes your arms shake.');
+  else if(c==='gun')tip('wp_gun','Aiming down the sights','Hold <b>right click</b> to aim down the sights, <b>left click</b> to fire, <b>R</b> to reload. Firing from the hip is much less accurate. Crouching steadies your aim.');
+  else if(c==='rock')tip('wp_rockh','The rock','Left click to hit and gather. Hold <b>right click</b> to ready a throw and <b>left click</b> to throw it.')}
+function wpTick(dt){WP.st+=dt;const id=P.hot[P.sel],c=wpClass(id);if(id!==WP.id)wpEquip(id,c);
+  const busy=wpBusy(),low=wpLowered(),rmb=wpRMB()&&!busy;const lEdge=!!mouseL&&!WP.lPrev;WP.lPrev=!!mouseL;if(!wpRMB())WP.bowLock=false;
+  let want=0;if((c==='gun'||c==='xbow')&&rmb&&!low&&!wpSprinting()&&!(P.anim&&(P.anim.type==='reload'||P.anim.type==='wpxr'))&&(P.equipT||0)>.6)want=1;
+  WP.ads+=(want-WP.ads)*Math.min(1,dt*(want>WP.ads?8:10));if(Math.abs(WP.ads-want)<.003)WP.ads=want;
+  if(c==='bow')wpBowTick(dt,rmb&&!low&&!wpSprinting()&&!WP.bowLock,lEdge,busy);else{WP.hold=0;WP.shake=Math.max(0,WP.shake-dt*3)}
+  if(c==='rock'){const w=rmb&&!low&&!(P.anim&&(P.anim.type==='swing'||P.anim.type==='wpthrow'))?1:0;WP.thr+=(w-WP.thr)*Math.min(1,dt*(w?5:9))}else WP.thr=Math.max(0,WP.thr-dt*8);
+  if(c==='xbow'&&!WP.xl&&!busy&&P.cd<=0&&!P.anim&&(P.equipT||0)>=1&&has(wpXbowAmmo(id))&&wpCond(id)>0)wpXbowReload();
+  WP.rockHide=Math.max(0,WP.rockHide-dt);wpRecoilTick(dt)}
+function wpBowTick(dt,canAim,lEdge,busy){const id=P.hot[P.sel];const am=wpXbowAmmo(id)||'arrow';const ok=P.cd<=0&&has(am)&&wpCond(id)>0;
+  if(canAim&&ok){if(!P.drawing){P.drawing=true;WP.hold=0;sfx('creak',.35);sfx('wpdraw',.35)}const T=WPC.drawT*(wpPerk('pw_quickdraw')?.65:1)*(P.exhausted?1.35:1);P.draw=Math.min(1,(P.draw||0)+dt/T);
+    if(P.draw>=1){WP.hold+=dt;if(WP.hold>WPC.holdShake){WP.shake=Math.min(1,(WP.hold-WPC.holdShake)/WPC.shakeRamp);let ok2=true;
+        if(typeof useStamina==='function'){try{WP.mStam=1;ok2=useStamina(WPC.stamDrain*dt)!==false}catch(e){}finally{WP.mStam=0}}
+        if(!ok2||P.exhausted){wpLetDown();WP.bowLock=true;feedMsg('Your arms give out — ease off and draw again')}
+        else if(WP.shake>.35)tip('wp_bowhold','Arms shaking','Holding a full draw tires you: the aim starts to shake and it costs stamina. Loose the arrow (left click) or ease off (let go of right click).')}}}
+  else if(P.drawing){if(!canAim||!has(am))wpLetDown()}
+  else{P.draw=Math.max(0,(P.draw||0)-dt*3.2);WP.hold=0;WP.shake=Math.max(0,WP.shake-dt*2.5)}
+  if(lEdge&&!busy){if(P.drawing&&P.draw>.15)wpFireBow(P.draw);else if(!P.drawing&&P.cd<=0){if(wpCond(id)<=0)wpBrokenMsg(id);else if(!has(am)){feedMsg('No '+(ITEMS[am]?ITEMS[am].n:'arrows'));sfx('click')}
+      else if(S.time-WP.tipT>4){WP.tipT=S.time;feedMsg('Hold right click to draw the bow')}}}}
+function wpLetDown(){if(!P.drawing)return;P.drawing=false;WP.hold=0;sfx('creak',.18)}
+function wpRecoilTick(dt){const r=WP.rc;if(r.pend>1e-5){const k=Math.min(1,dt*30),d=r.pend*k;P.pitch=clamp(P.pitch+d,-1.5,1.5);r.pend-=d;const y=r.yaw*k;P.yaw+=y;r.yaw-=y}else{r.pend=0;r.yaw=0}
+  if(Math.abs(P.lookDY||0)>5&&r.rec>0)r.rec*=.6;
+  if(r.delay>0)r.delay-=dt;else if(r.rec>1e-5){const d=r.rec*Math.min(1,dt*7.5);P.pitch=clamp(P.pitch-d,-1.5,1.5);r.rec-=d}else r.rec=0}
+
+/* ---------- melee: perks, worn damage, hard-surface recoil, weight knockback, wear ---------- */
+function wpMeleeSurf(a){if(!a||!a.kind)return null;const k=a.kind,e=a.e;
+  if(k==='npc'||k==='animal'||k==='z'||k==='svpvp'||k==='corpse'||k==='zbody'||/^dog/.test(k)||k==='df_npc')return'flesh';
+  if(k==='terrain')return'dirt';if(k==='water')return'water';if(k==='vehicle')return'metal';if(k==='wbox')return e&&e.mt?'metal':'stone';
+  if(k==='ent'&&e){const t=e.t;if(t==='tree'||t==='crate')return'wood';if(t==='stone'||t==='sulfur'||t==='boulder')return'stone';if(t==='metal'||t==='barrel')return'metal';return'wood'}
+  if(k==='piece'||k==='door'||k==='rpiece'||k==='rdoor'){const p=e&&(e.pd||e);if(k.indexOf('door')>=0&&p&&p.door&&/sheet|metal|armou?r/.test(String(p.door.type||'')))return'metal';const tr=p&&p.tier;return tr==='stone'?'stone':tr==='metal'||tr==='armored'?'metal':'wood'}
+  if(k==='dep'&&e)return e.type==='furnace'?'stone':e.type==='rb'||e.type==='wb'?'wood':'wood';return'wood'}
+{const _mh=meleeHit;meleeHit=function(m,id){if(!P||!m||typeof m!=='object')return _mh.apply(this,arguments);let a=null;try{a=aim((+m.reach||2.5)+.6)}catch(e){}
+  const it=ITEMS[id],ix=!!(it&&it.ixW);let mm=m,mul=1,sv=null;let fin=false;
+  try{if(wpPerk('pw_heavy'))mul*=1.2;const f=wpCond(id);if(!ix)mul*=wpQual(f).dmg;else if(f>0&&f<.5)mul*=.85+.3*f;
+    fin=!!(a&&a.kind==='z'&&a.e&&!a.e.dead&&a.e.state==='down'&&wpPerk('pw_takedown'));
+    if(mul!==1||fin){mm=Object.assign({},m,{dmg:Math.max(1,Math.round((+m.dmg||0)*mul))});if(fin)mm.dmg=Math.max(mm.dmg*3,Math.round((+a.e.hp||100)*1.6+20))}
+    if(!ix&&f<=0&&wpDurable(id)&&typeof TOOLEFF!=='undefined'){sv=[];for(const g of['tree','node','corpse']){const T=TOOLEFF[g];if(T&&T[id]!==undefined){sv.push([T,T[id]]);T[id]=g==='corpse'?T[id]*.3:Math.max(1,Math.round(T[id]*.3))}}}}catch(e){wpErr('mpre',e)}
+  let r;try{r=_mh.call(this,mm,id)}finally{if(sv)for(const [T,v] of sv)T[id]=v}
+  if(r&&a)try{wpAfterMelee(a,mm,id,ix,fin)}catch(e){wpErr('melee',e)}return r}}
+function wpAfterMelee(a,m,id,ix,fin){const s=wpMeleeSurf(a),w=wpWeight(id);
+  if(s==='stone'||s==='metal'){const node=a.kind==='ent'&&a.e&&(a.e.t==='stone'||a.e.t==='metal'||a.e.t==='sulfur');const proper=node&&(id==='stone_pickaxe'||id==='rock'||/pick|sledge/.test(id));
+    const k=(s==='metal'?1.2:1)*(.6+.7*w)*(proper?.45:1);WP.hr.v+=7*k;if(typeof PLSH!=='undefined'&&PLSH&&PLSH.kick)try{PLSH.kick(-.006*k,R(-.002,.002),R(-.005,.005))}catch(e){}
+    if(!proper){sfx(s==='metal'?'wpclang':'wpstone',.45,a.point);if(a.point)burst(a.point,['#fff3c0','#ffd27a','#ffffff'],s==='metal'?6:3,3.5,1.6,7,.2);if(a.kind!=='ent'&&k>.9)tip('wp_recoil','Hard surface','Hitting stone or metal with the wrong tool jars your arms: the weapon bounces back and wears faster.')}}
+  else if(s==='wood'&&a.kind!=='ent')WP.hr.v+=2*(.5+w);
+  if(s==='flesh'&&!ix&&a.e&&!a.e.dead&&a.kind!=='z'&&(a.kind==='npc'||a.kind==='animal')){const dx=a.e.x-P.x,dz=a.e.z-P.z,l=Math.hypot(dx,dz)||1,p=1+4*w;
+    try{if(typeof ixKnock==='function')ixKnock(a.e,dx/l,dz/l,p);else knockback(a.e,dx/l,dz/l,p)}catch(e){}}
+  if(fin){feedMsg('Finisher!');sfx('headshot',.7,a.point);P.camShake=Math.max(P.camShake||0,.25);if(typeof PLSH!=='undefined'&&PLSH&&PLSH.hitStop)try{PLSH.hitStop(.09)}catch(e){}}
+  if(!ix&&wpDurable(id)){const hard=(s==='stone'||s==='metal')?1.3:1;wpWear(id,(s==='flesh'?1.2:s==='dirt'?.4:1)*hard)}}
+// Endurance: melee stamina costs (items module swings + core tool swings + holding a bow at full draw) are 25% lower
+if(typeof useStamina==='function'){const _us=useStamina;useStamina=function(n){if(WP.mStam&&n>0&&wpPerk('pw_endure'))n*=.75;return _us.call(this,n)}}
+if(typeof ixSwing==='function'){const _sw=ixSwing;ixSwing=function(){WP.mStam=1;try{return _sw.apply(this,arguments)}finally{WP.mStam=0}}}
+
+/* ---------- projectiles: physics, impacts, surfaces, sticking, pick-ups ---------- */
+{const _up=updateProjs;updateProjs=function(dt){const pre=WP.pre;pre.length=0;
+  try{for(const pr of projs){if(pr.stuck||!(pr.life>0))continue;pre.push(pr,pr.life);
+    if(pr.wpArrow){pr.vel.y-=9.8*.4*dt;const k=Math.max(0,1-.03*dt);pr.vel.x*=k;pr.vel.y*=k;pr.vel.z*=k}else if(pr.wpRock)pr.vel.y-=9.8*.55*dt}}catch(e){wpErr('ppre',e)}
+  const r=_up.apply(this,arguments);
+  try{for(let i=0;i<pre.length;i+=2){const pr=pre[i],l0=pre[i+1];if(pr.stuck||(pr.life===0&&l0-dt>0))wpImpact(pr)}}catch(e){wpErr('impact',e)}pre.length=0;return r}}
+function wpInBox(b,p,e){return p.x>b.minx-e&&p.x<b.maxx+e&&p.y>b.miny-e&&p.y<b.maxy+e&&p.z>b.minz-e&&p.z<b.maxz+e}
+function wpBoxN(b,p,n){const d=[[p.x-b.minx,-1,0,0],[b.maxx-p.x,1,0,0],[p.y-b.miny,0,-1,0],[b.maxy-p.y,0,1,0],[p.z-b.minz,0,0,-1],[b.maxz-p.z,0,0,1]];let best=d[0];for(const q of d)if(Math.abs(q[0])<Math.abs(best[0]))best=q;n.set(best[1],best[2],best[3])}
+function wpCreatures(){const L=[];for(const n of npcs)L.push(n);for(const a of animals)L.push(a);if(typeof zombies!=='undefined'&&Array.isArray(zombies))for(const z of zombies)L.push(z);if(typeof dogs!=='undefined'&&Array.isArray(dogs))for(const d of dogs)L.push(d);return L}
+// what did a projectile hit? {k:'flesh'|'wood'|'stone'|'metal'|'dirt'|'sand'|'water', t:creature, n:normal}
+function wpSurface(p,pr){const n=WPV.n;n.set(0,1,0);const res={k:'dirt',t:null,n};
+  if(!pr.stuck&&p.y<=.1&&groundH(p.x,p.z)<0){res.k='water';return res}
+  let best=null,bd=1e9;for(const c of wpCreatures()){if(!c||c.rm||c.x===undefined)continue;const d=Math.hypot(c.x-p.x,c.z-p.z);const rr=(c.r||.5)+.45;const h=c.state==='down'?.9:(c.hh||c.ph||1.9);if(d<rr&&p.y>(c.y||0)-.3&&p.y<(c.y||0)+h+.35&&d<bd){bd=d;best=c}}
+  if(best){res.k='flesh';res.t=best;if(pr.vel)n.copy(pr.vel).multiplyScalar(-1).normalize();return res}
+  if(typeof vehicles!=='undefined'&&Array.isArray(vehicles))for(const v of vehicles)if(v&&Math.hypot(v.x-p.x,v.z-p.z)<3&&Math.abs((v.y||0)-p.y)<2.5){res.k='metal';if(pr.vel)n.copy(pr.vel).multiplyScalar(-1).normalize();return res}
+  for(const e of nearEnts(p.x,p.z,3)){const d=Math.hypot(e.x-p.x,e.z-p.z);if(d>(e.r||.5)+.35)continue;const top=(e.y||0)+(e.t==='tree'?8:(e.ph||2));if(p.y<(e.y||0)-.3||p.y>top+.3)continue;
+    const t=e.t;res.k=t==='tree'||t==='crate'?'wood':t==='stone'||t==='sulfur'||t==='boulder'?'stone':t==='metal'||t==='barrel'?'metal':'wood';n.set(p.x-e.x,0,p.z-e.z);if(n.lengthSq()<1e-6)n.set(0,1,0);n.normalize();return res}
+  if(typeof pieces!=='undefined')for(const pc of pieces){if(!pc||!pc.boxes)continue;for(const b of pc.boxes)if(wpInBox(b,p,.08)){res.k=pc.tier==='stone'?'stone':pc.tier==='metal'||pc.tier==='armored'?'metal':'wood';wpBoxN(b,p,n);return res}
+    if(pc.door&&pc.door.box&&wpInBox(pc.door.box,p,.08)){res.k=/sheet|metal|armou?r/.test(String(pc.door.type||''))?'metal':'wood';wpBoxN(pc.door.box,p,n);return res}}
+  for(const b of nearBoxes(p.x,p.z,.5))if(wpInBox(b,p,.08)){res.k=b.mt?'metal':b.wood?'wood':'stone';wpBoxN(b,p,n);return res}
+  const g=groundH(p.x,p.z);if(Math.abs(p.y-g)<.5){res.k=g<1.4?'sand':'dirt';const e=.4;n.set(groundH(p.x-e,p.z)-groundH(p.x+e,p.z),2*e,groundH(p.x,p.z-e)-groundH(p.x,p.z+e)).normalize()}
+  return res}
+const WP_IFX={wood:{c:['#7a5a35','#a8844f','#c9a46a'],n:6,s:2.2,u:1.6,snd:'wpwood',v:.35},stone:{c:['#8f8c86','#b0aca4','#6f6c66'],n:7,s:2,u:1.8,snd:'wpstone',v:.3},
+  metal:{c:['#9aa0a6','#6a7076'],n:3,s:1.6,u:1.2,snd:'metalhit',v:.3},dirt:{c:['#5a4a32','#6e5a3e','#7a6a4a'],n:8,s:1.2,u:2.6,snd:'wpdirt',v:.35},sand:{c:['#c8b48a','#d8c49a','#b8a47a'],n:8,s:1.2,u:2.4,snd:'wpdirt',v:.3}};
+function wpImpact(pr){const p=pr.pos;if(!p)return;const s=wpSurface(p,pr);
+  if(pr.kind==='bullet'&&Math.hypot(p.x-P.x,p.z-P.z)<120)wpBulletFX(p,s,pr);
+  if(pr.owner!=='player')return;if(pr.wpArrow)wpArrowLand(pr,s);else if(pr.wpRock)wpRockLand(pr,s)}
+function wpBulletFX(p,s,pr){const k=s.k,C=WP_IFX[k];if(!C)return;burst(p,C.c,C.n,C.s,C.u,9.8,.55);
+  if(k==='stone'||k==='metal'){burst(p,['#fff3c0','#ffd27a','#ffffff'],k==='metal'?8:3,4.5,2,6,.18);if(k==='metal'&&Math.random()<.4)sfx('wpping',.35,p)}
+  sfx(C.snd,C.v,p);wpDecal(p,s.n,k)}
+function wpDecal(p,n,k){const L=WPD.list;if(!L.length)return;const m=L[WPD.i++%L.length];const soft=k==='dirt'||k==='sand';m.material=soft?WPD.mats.dirt:WPD.mats.hole;const s=soft?.1:k==='wood'?.06:.052;m.scale.set(s,s,s);
+  m.position.set(p.x+n.x*.012,p.y+n.y*.012,p.z+n.z*.012);WPV.c.set(m.position.x+n.x,m.position.y+n.y,m.position.z+n.z);m.lookAt(WPV.c);m.rotateZ(R(0,6.28));m.visible=true}
+function wpTakeProj(pr){const i=projs.indexOf(pr);if(i>=0)projs.splice(i,1);if(pr.mesh&&!pr.mesh.parent)world.add(pr.mesh)}
+function wpArrowLand(pr,s){const id=pr.wpAmmo||'arrow',k=s.k;if(k==='water'){wpDropMesh(pr);return}
+  const brk={flesh:.3,stone:.38,metal:.45,wood:.08,dirt:.05,sand:.04}[k];const broken=Math.random()<(brk===undefined?.1:brk);
+  if(k==='flesh'){wpDropMesh(pr);if(!broken&&s.t)wpBodyArrow(s.t,pr,id);return}
+  if(broken){wpDropMesh(pr);burst(pr.pos,['#c2a070','#8a6a43','#d8d0c0'],5,1.6,1.2,9.8,.5);sfx('wpsnap',.3,pr.pos);return}
+  wpTakeProj(pr);if(!pr.mesh)return;wpAddDrop({m:pr.mesh,id,x:pr.pos.x,y:pr.pos.y,z:pr.pos.z,fall:false})}
+function wpDropMesh(pr){const i=projs.indexOf(pr);if(i>=0)projs.splice(i,1);if(pr.mesh&&pr.mesh.parent)pr.mesh.parent.remove(pr.mesh)}
+function wpBodyArrow(t,pr,id){let B=null;for(const b of WP.body)if(b.t===t){B=b;break}if(!B){B={t,ids:[],ms:[],ttl:WPC.bodyTTL};WP.body.push(B)}B.ids.push(id);B.ttl=WPC.bodyTTL;
+  if(t.t!=='z'&&t.obj&&t.obj.parent&&B.ms.length<4){try{t.obj.updateMatrixWorld(true);const m=new THREE.Mesh(arrowGeo,arrowMat);m.position.copy(t.obj.worldToLocal(WPV.a.copy(pr.pos)));t.obj.add(m);m.lookAt(WPV.b.copy(pr.pos).add(pr.vel));m.translateZ(.14);B.ms.push(m)}catch(e){}}
+  if(t.dead)wpBodyRelease(B)}
+function wpBodyRelease(B){const t=B.t;for(const m of B.ms)if(m.parent)m.parent.remove(m);B.ms.length=0;B.ttl=-1;
+  for(const id of B.ids){const x=t.x+R(-.6,.6),z=t.z+R(-.6,.6);const y=(typeof supportH==='function'?supportH(x,z,(t.y||groundH(x,z))+.6,.1):groundH(x,z))+.03;
+    const m=new THREE.Mesh(arrowGeo,arrowMat);m.position.set(x,y,z);m.rotation.set(0,R(0,6.28),0);m.castShadow=true;world.add(m);wpAddDrop({m,id,x,y,z,fall:false})}B.ids.length=0}
+function wpRockLand(pr,s){const cp=pr.wpCopy;if(cp)cp.d=Math.max(0,cp.d-2*(wpPerk('sv_tinker')?WPC.tinker:1));
+  if(s.k==='water'){wpDropMesh(pr);feedMsg('Your rock sank');return}
+  if(s.k==='flesh'&&s.t){const t=s.t;if(t.arrows&&t.arrows.length){const q=t.arrows[t.arrows.length-1];if(q&&q.t>S.time+9.3&&t.obj){t.obj.remove(q.m);t.arrows.pop()}}
+    if(!t.dead&&t.t!=='z'&&(t.t==='npc'||(typeof ANIM!=='undefined'&&ANIM[t.t]))){const dx=t.x-P.x,dz=t.z-P.z,l=Math.hypot(dx,dz)||1;try{if(typeof ixKnock==='function')ixKnock(t,dx/l,dz/l,2.5)}catch(e){}}}
+  sfx(s.k==='stone'||s.k==='metal'?'wpstone':'thud',.45,pr.pos);wpTakeProj(pr);if(!pr.mesh)return;
+  const p=pr.pos;let x=p.x,z=p.z;if(s.k==='flesh'&&s.t){x=s.t.x+R(-.4,.4);z=s.t.z+R(-.4,.4)}else if(pr.vel){const v=Math.hypot(pr.vel.x,pr.vel.z)||1;x-=pr.vel.x/v*.15;z-=pr.vel.z/v*.15}
+  wpAddDrop({m:pr.mesh,id:'rock',cp,x,y:p.y,z,fall:true,vy:0})}
+function wpAddDrop(q){q.ttl=WPC.dropTTL;WP.drops.push(q);while(WP.drops.length>WPC.drops){const o=WP.drops.shift();if(o.m&&o.m.parent)o.m.parent.remove(o.m)}}
+function wpPickDrop(q){const i=WP.drops.indexOf(q);if(i<0||!P||!P.alive)return;WP.drops.splice(i,1);if(q.m&&q.m.parent)q.m.parent.remove(q.m);
+  if(q.cp&&typeof ixDurArr==='function'&&wpDurable(q.id)){ixDurArr(q.id);IX.durBusy++;try{ixDurArr(q.id).push(q.cp);gain(q.id,1)}finally{IX.durBusy--}}else gain(q.id,1);sfx('pick',.5)}
+function wpDropsTick(dt){const L=WP.drops;if(!L.length&&!WP.body.length)return;
+  for(let i=L.length-1;i>=0;i--){const q=L[i];q.ttl-=dt;if(q.ttl<=0||!q.m||!q.m.parent){if(q.m&&q.m.parent)q.m.parent.remove(q.m);L.splice(i,1);continue}
+    if(q.fall){q.vy-=14*dt;q.y+=q.vy*dt;const g=(typeof supportH==='function'?supportH(q.x,q.z,q.y+.35,.1):groundH(q.x,q.z))+(q.id==='rock'?.05:.02);if(q.y<=g){q.y=g;if(q.vy<-3){q.vy*=-.25}else{q.fall=false;q.vy=0}}q.m.position.set(q.x,q.y,q.z)}
+    if(P&&P.alive&&!P.vehicle){const dx=q.x-P.x,dz=q.z-P.z;if(dx*dx+dz*dz<1.1&&q.y>P.y-.4&&q.y<P.y+1.1)wpPickDrop(q)}}
+  for(let i=WP.body.length-1;i>=0;i--){const B=WP.body[i],t=B.t;if(t&&t.dead&&B.ids.length)wpBodyRelease(B);else{B.ttl-=dt;if(B.ttl<=0||!t||!t.obj||!t.obj.parent){for(const m of B.ms)if(m.parent)m.parent.remove(m);B.ms.length=0;B.ids.length=0;B.ttl=-1}}
+    if(B.ttl<0)WP.body.splice(i,1)}}
+// pick-ups: look at them and press E (and walking over them picks them up)
+AIM_EXT.push((o,d,maxT,consider)=>{if(!WP.intr||!WP.drops.length)return;for(const q of WP.drops){if(q.fall)continue;if(Math.abs(q.x-o.x)>maxT+1||Math.abs(q.z-o.z)>maxT+1)continue;const t=rayCyl(o,d,q.x,q.z,.24,q.y-.24,q.y+.24,maxT);if(t!==null)consider(t,{kind:'wpdrop',e:q})}});
+{const _it=interactTarget;interactTarget=function(){WP.intr=true;try{return _it.apply(this,arguments)}finally{WP.intr=false}}}
+INTERACT_EXT.push(a=>{if(!a||a.kind!=='wpdrop'||!a.e)return null;PROMPTS.wpdrop=a.e.id==='rock'?'Pick up rock':'Pick up '+(ITEMS[a.e.id]?ITEMS[a.e.id].n.toLowerCase():'arrow');return{kind:'wpdrop',e:a.e}});
+PROMPTS.wpdrop='Pick up arrow';INTERACT_DO.wpdrop=t=>wpPickDrop(t.e);HIT_EXT.wpdrop=()=>false;
+
+/* ---------- viewmodel layer (outermost: after the anim springs, polish and anim2) ---------- */
+{const _uvm=updateVM;updateVM=function(dt){const r=_uvm.apply(this,arguments);try{wpVM(Math.min(.1,+dt||0))}catch(e){wpErr('vm',e)}return r}}
+function wpBlend(p,r,T,base,k,keep){const bx=base[0],by=base[1],bz=base[2];p.x+=(T.p[0]+(p.x-bx)*keep-p.x)*k;p.y+=(T.p[1]+(p.y-by)*keep-p.y)*k;p.z+=(T.p[2]+(p.z-bz)*keep-p.z)*k;
+  r.x+=(T.r[0]+r.x*keep-r.x)*k;r.y+=(T.r[1]+r.y*keep-r.y)*k;r.z+=(T.r[2]+r.z*keep-r.z)*k}
+function wpVM(dt){if(!P||typeof vm==='undefined'||!vm)return;wpSpr(WP.gk,300,20,dt);wpSpr(WP.hr,240,14,dt);if(!P.alive)return;
+  const id=vmId,c=wpClass(id),p=vm.position,r=vm.rotation,U=vmCur&&vmCur.userData;const base=VMB[id]||VMB.def;
+  if((c==='gun'||c==='xbow')&&WP.ads>.001&&id===P.hot[P.sel]){const T=WP_ADS[id]||WP_ADS[c];wpBlend(p,r,T,base,wpSm(WP.ads),.18)}
+  if(c==='bow'){const d=P.drawVis||0,e=wpSm(d);if(d>.001)wpBlend(p,r,WP_ADS.bow,base,e*.85,.35);if(U&&U.wpArm)U.wpArm.rotation.set(.3*e,-.85*e,0)}
+  const g=WP.gk.x;p.z+=g*.05;r.x+=g*.28;p.y+=g*.008;const h=WP.hr.x;r.x+=h*.5;p.z+=h*.055;p.y+=h*.02;r.z-=h*.1;
+  if(U&&U.wpXbow)wpXbowAnim(U);if(U&&U.wpRock)wpRockAnim(dt,U,p,r)}
+function wpXbowAnim(U){const A=P.anim,X=U.wpXbow;const p=vm.position,r=vm.rotation;
+  if(A&&A.type==='wpxr'&&A===WP.xrA){const t=Math.min(1,A.t||0);const dn=wpSm(t/.18)*(1-wpSm((t-.84)/.16));
+    r.x+=.22*dn;p.y+=.06*dn;p.x-=.07*dn;p.z+=.03*dn;r.z+=.5*dn;r.y+=.2*dn;const pull=wpSm((t-.18)/.4);const sh=t>.2&&t<.58?Math.sin(t*90)*.004:0;p.x+=sh;r.x+=sh*2;
+    U.setCock(pull);const ld=wpSm((t-.6)/.2);X.bolt.visible=t>.6;X.bolt.position.z=X.b0+(1-ld)*.18;X.bolt.position.y=.07+(1-ld)*.03}
+  else{U.setCock(WP.xl?1:0);X.bolt.visible=WP.xl;X.bolt.position.set(0,.07,X.b0)}}
+function wpRockAnim(dt,U,p,r){const R0=U.wpRock,A=P.anim;const k=wpSm(WP.thr);
+  if(k>.001){p.y+=.07*k;p.z+=.1*k;p.x+=.03*k;r.x+=.85*k;r.z-=.22*k;r.y+=.1*k}
+  if(A&&A.type==='wpthrow'){const t=Math.min(1,A.t||0);const f=t<.25?wpSm(t/.25):1-wpSm((t-.25)/.75);const b=t<.25?1-wpSm(t/.25):0;r.x+=.85*b-1.2*f;p.z-=.22*f;p.y+=.05*b-.04*f}
+  R0.rock.visible=WP.rockHide<=0||(A&&A.type==='wpthrow'&&(A.t||0)<.22);
+  // idle: weigh the rock in the hand, now and then toss it up and catch it
+  const I=WP.ri;const still=!A&&k<.01&&(P.bobAmp||0)<.1&&S.active&&!wpRMB();
+  if(I.t<0){if(still){I.cool-=dt;if(I.cool<=0){I.t=0;I.cool=R(7,14)}}else I.cool=Math.max(I.cool,2.5)}
+  let up=0,open=0,dip=0,spin=0;if(I.t>=0){I.t+=dt/1.05;const u=I.t;if(u>=1||!still&&u<.15){I.t=-1}else{const a=clamp((u-.12)/.62,0,1);up=a>0&&a<1?Math.sin(Math.PI*a)*.11:0;open=wpBump(u,.05,.85);dip=wpBump(u,0,.2)-.6*wpBump(u,.72,.95);spin=a*Math.PI*1.4}}
+  const wb=Math.sin(S.time*1.7)*.004;R0.rock.position.y=R0.y0+up;R0.rock.rotation.x=spin;p.y+=-.02*dip+wb;r.x+=.12*dip;
+  for(let i=0;i<R0.fs.length;i++){const F=R0.fs[i],c0=F.userData.c;F.rotation.x=c0[0]-.55*open;F.userData.J.rotation.x=c0[1]-1.1*open}R0.th.rotation.x=.5-.3*open}
+
+/* ---------- camera: FOV zoom while aiming, aim sway, hold shake ---------- */
+function wpZoom(){if(!P||!P.alive||P.vehicle)return 0;const c=WP.cls;if(c==='gun')return WPC.fovGun*wpSm(WP.ads);if(c==='xbow')return WPC.fovXbow*wpSm(WP.ads);if(c==='bow')return WPC.fovBow*(P.drawVis||0);return 0}
+{const _rd=render;render=function(dt){let z=0;try{z=wpZoom()}catch(e){}if(!z||!P)return _rd.apply(this,arguments);P.fovAdd=(+P.fovAdd||0)+z;try{return _rd.apply(this,arguments)}finally{P.fovAdd-=z}}}
+function wpSwayFX(dt){if(!P||!P.alive||P.vehicle||!S||!S.active)return;if(typeof PHM!=='undefined'&&PHM&&PHM.on)return;const c=WP.cls;if(!c||c==='rock')return;
+  let amp=0;const mv=clamp(Math.hypot(P.vx||0,P.vz||0)/4,0,1);if(c==='gun')amp=lerp(.0045,.0018,WP.ads);else if(c==='xbow')amp=lerp(.0045,.0011,WP.ads);else if(c==='bow')amp=(P.drawVis||0)*.0028;
+  if(amp<=0&&!(WP.shake>0))return;amp*=(P.crouch?.55:1)*(1+mv*1.3)*(P.exhausted?1.8:1);if(WP.ads>.5||(c==='bow'&&(P.drawVis||0)>.5))amp*=wpSteady();
+  const t=WP.st;const sx=Math.sin(t*.83)*.6+Math.sin(t*1.71+1.3)*.4,sy=Math.sin(t*1.13+.4)*.55+Math.sin(t*.47)*.45;let jx=0,jy=0;
+  if(WP.shake>0){const s=WP.shake*.011*wpSteady();jx=(Math.sin(t*13.1)+Math.sin(t*19.7+1))*s*.5;jy=(Math.sin(t*15.3+2)+Math.sin(t*23.1))*s*.5}
+  camera.rotation.x+=sy*amp+jy;camera.rotation.y+=sx*amp+jx;camera.updateMatrixWorld()}
+onHook('render',dt=>{try{wpSwayFX(+dt||0)}catch(e){wpErr('sway',e)}});
+
+/* ---------- HUD: spread ring, sights replace the crosshair while aiming ---------- */
+{const st=document.createElement('style');st.textContent=`#wpRing{position:absolute;left:50%;top:50%;width:20px;height:20px;border:1.5px solid rgba(255,255,255,.55);border-radius:50%;pointer-events:none;transform:translate(-50%,-50%);box-shadow:0 0 2px rgba(0,0,0,.7),inset 0 0 2px rgba(0,0,0,.5);opacity:0;transition:opacity .15s;z-index:3}
+body.wpads #cross{opacity:0!important}body.wpads #wpRing{opacity:0!important}`;document.head.appendChild(st);
+ try{const h=$('#hud');if(h)h.insertAdjacentHTML('beforeend','<div id="wpRing"></div>')}catch(e){}}
+function wpHud(){if(!S||!P)return;const H=WP.hud||(WP.hud={ring:$('#wpRing')});const c=WP.cls;let px=0;
+  if(P.alive&&S.active&&!P.vehicle&&(c==='gun'||c==='xbow'||(c==='bow'&&P.drawing))){const cone=wpCone(c,P.hot[P.sel]);const f=innerHeight/(2*Math.tan((camera.fov||75)*Math.PI/360));px=Math.tan(cone)*f*2}
+  const ads=WP.ads>.6&&(c==='gun'||c==='xbow');if(ads!==WP.adsCls){WP.adsCls=ads;document.body.classList.toggle('wpads',ads)}
+  const v=Math.round(clamp(px,0,240));if(v!==WP.ringR&&H.ring){WP.ringR=v;H.ring.style.width=H.ring.style.height=Math.max(10,v)+'px';H.ring.style.opacity=v>=6?'.7':'0'}}
+onHook('hud',()=>{try{wpHud()}catch(e){wpErr('hud',e)}});
+
+/* ---------- durability UI: hotbar + inventory bars, condition & repair panel, hints ---------- */
+{const _uh=updateHotbar;updateHotbar=function(){const r=_uh.apply(this,arguments);try{wpHotbarBars()}catch(e){wpErr('hot',e)}return r}}
+function wpHotbarBars(){if(!P||!P.hot)return;let slots=null;for(let i=0;i<P.hot.length;i++){const id=P.hot[i];if(!id||wpIxDur(id)||!wpDurable(id))continue;const f=wpCondRaw(id);if(f===null)continue;
+  slots=slots||document.querySelectorAll('#hotbar .hslot');const el=slots[i];if(!el)continue;el.insertAdjacentHTML('beforeend',`<i class="ixdur${f<=0?' brk':''}"><b style="width:${Math.max(3,f*100).toFixed(0)}%;background:${wpDurCol(f)}"></b></i>`);
+  if(wpClass(id)==='xbow'){const s=el.querySelector('.c');if(s)s.textContent=(WP.xl?'1+':'0+')+(P.inv[wpXbowAmmo(id)]||0)}}}
+{const _ri=renderInv;renderInv=function(){const r=_ri.apply(this,arguments);try{wpInvExtras()}catch(e){wpErr('inv',e)}return r}}
+function wpInvExtras(){if(!P)return;document.querySelectorAll('#invGrid .slot[data-id]').forEach(s=>{const id=s.dataset.id;if(wpIxDur(id)||!wpDurable(id))return;const f=wpCondRaw(id);if(f===null)return;
+    s.insertAdjacentHTML('beforeend',`<i class="ixdur2"><b style="width:${Math.max(3,f*100).toFixed(0)}%;background:${wpDurCol(f)}"></b></i>`)});
+  const id=selItem;if(!id||!P.inv[id]||!wpDurable(id))return;const it=ITEMS[id],mx=it.dmax||1,a=ixDurArr(id),ai=ixActiveIdx(id),near=wpBenchNear();let h='';
+  if(!wpIxDur(id)){h+=`<div class="sec" style="margin:10px 0 4px">Condition</div>`;
+    a.forEach((c,i)=>{const f=c.d/mx,full=c.d>=mx;h+=`<div class="ixcopy"><div class="ixcb"><b style="width:${Math.max(2,f*100).toFixed(0)}%;background:${wpDurCol(f)}"></b></div><span>${a.length>1?`#${i+1}${i===ai?' (in use)':''} · `:''}${Math.ceil(c.d)}/${mx}${c.d<=0?' · <span class="warn">broken</span>':f<.5?' · worn':''} · ${c.r} field repair${c.r===1?'':'s'} left</span></div>`;
+      if(!full){const fc=wpFieldCost(id,c),bc=wpBenchCost(id,c);h+=`<div class="actions" style="margin:2px 0 6px">${c.r>0&&fc?`<button class="btn sm" ${canAfford(fc)?'':'disabled'} onclick="wpRepairCopy('${id}',${i},'field')">Field repair · ${wpCostStr(fc)}</button>`:''}<button class="btn sm" ${near&&canAfford(bc)?'':'disabled'} onclick="wpRepairCopy('${id}',${i},'bench')">Bench repair · ${wpCostStr(bc)}</button></div>`}});
+    h+=`<div class="lab" style="margin-top:2px">${it.ranged?'Every shot':'Every hit'} wears it down slowly. Worn gear is a little weaker${it.ranged?' and less accurate':''}; broken gear ${it.ranged?'cannot shoot':'only hits and gathers at 30%'}.</div>`}
+  else{const dm=a.map((c,i)=>[c,i]).filter(([c])=>c.d<mx);if(dm.length){h+=`<div class="actions" style="margin:4px 0 6px">${dm.map(([c,i])=>{const bc=wpBenchCost(id,c);return `<button class="btn sm" ${near&&canAfford(bc)?'':'disabled'} onclick="wpRepairCopy('${id}',${i},'bench')">Bench repair${a.length>1?' #'+(i+1):''} · ${wpCostStr(bc)}</button>`}).join('')}</div>`}}
+  h+=`<div class="lab" style="margin-top:4px">${near?'<span class="good">Workbench / Repair Bench nearby:</span> bench repairs don\'t use up field repairs.':'Stand next to a Workbench or Repair Bench for bench repairs (they don\'t use up field repairs).'}</div>`;
+  const D=$('#invDesc');if(D)D.insertAdjacentHTML('beforeend',h)}
+{const _hf=hintFor;hintFor=function(id){const it=ITEMS[id];const c=wpClass(id);let h;
+  try{if(c==='bow')h=`Hold right click to draw · left click to loose · ${P.inv[wpXbowAmmo(id)]||0} arrows`;
+    else if(c==='xbow')h=`Right click to aim · left click to fire · ${WP.xl?'loaded':'R to load'} · ${P.inv[wpXbowAmmo(id)]||0} bolts`;
+    else if(id==='revolver')h=`Right click to aim · left click to fire · R to reload · ${P.mag||0}/6 loaded`;
+    else if(c==='gun')h=`Right click to aim · left click to fire · ${P.inv[it.ranged.ammo]||0} ammo`;
+    else if(id==='rock')h='Left click to hit · hold right click, then left click to throw';
+    else h=_hf.apply(this,arguments);
+    if(it&&!it.ixW&&wpDurable(id)){const f=wpCondRaw(id);if(f!==null)h+=` · condition ${Math.round(f*100)}%`}}catch(e){h=_hf.apply(this,arguments)}return h}}
+if(ITEMS.bow)ITEMS.bow.u='Hold right click to draw (the longer, the harder and flatter), left click to loose. Let go of right click to ease off. Needs Wooden Arrows — you can often pick them back up.';
+if(ITEMS.crossbow)ITEMS.crossbow.u='Right click to aim down the sights, left click to fire. It cocks and loads the next Wooden Arrow by itself (R loads by hand).';
+if(ITEMS.revolver)ITEMS.revolver.u='Right click to aim down the sights, left click to fire, R to load (6 rounds of Pistol Bullets). Hip fire is much less accurate. Headshots do double damage.';
+if(ITEMS.rock)ITEMS.rock.u='Gathers slowly. Weak weapon. Hold right click and left click to throw it — then pick it back up.';
+
+/* ---------- Repair Bench deployable ---------- */
+ITEMS.repair_bench={n:'Repair Bench',c:'#6a7480',cat:'Deployable',hot:1,dep:'rb',d:'A heavy bench with a vice, files and spare parts. Fixes worn tools and weapons without using up their field repairs.',
+  f:'Craft: 125 metal fragments + 100 wood.',u:'Place it at your base. Stand next to it (or a Workbench), open the inventory (Tab), select a worn tool or weapon and press Bench repair.'};
+VMB.repair_bench=[.27,-.3,-.28];if(typeof DEPS!=='undefined')DEPS.rb={size:[1.4,1,.8],solid:1};
+{const at=RECIPES.findIndex(r=>r.wb);RECIPES.splice(at<0?RECIPES.length:at,0,{id:'repair_bench',cost:{metal_frag:125,wood:100},time:20,cat:'Building'})}
+{const _dm=depMesh;depMesh=function(type){if(type!=='rb')return _dm.apply(this,arguments);const g=new THREE.Group();
+  g.add(box(1.4,.1,.75,WPM.bwood,0,.82,0));for(const [x,z] of[[-.62,-.3],[.62,-.3],[-.62,.3],[.62,.3]])g.add(box(.08,.8,.08,WPM.bmetal,x,.4,z));g.add(box(1.25,.05,.6,WPM.bwood,0,.25,0));
+  g.add(box(.18,.12,.14,WPM.bvice,.48,.93,.18));g.add(box(.06,.1,.18,WPM.bvice,.48,.94,.05));g.add(box(.24,.05,.05,WPM.bvice,.48,.92,-.06));
+  g.add(box(.4,.16,.22,WPM.bred,-.35,.96,-.12));g.add(box(.3,.03,.03,WPM.bvice,-.35,1.06,-.12));const f1=box(.03,.01,.32,WPM.bmetal,.05,.88,.12);f1.rotation.y=.4;g.add(f1);
+  g.add(box(.5,.5,.03,WPM.bwood,0,1.3,-.36));for(let i=0;i<4;i++)g.add(box(.025,.18,.02,WPM.bmetal,-.18+i*.12,1.3,-.34));return shadowAll(g)}}
+INTERACT_EXT.push(a=>a&&a.kind==='dep'&&a.e&&a.e.type==='rb'?{kind:'rb',e:a.e}:null);PROMPTS.rb='Repair Bench: fix worn gear';
+INTERACT_DO.rb=()=>{try{toggleInv();tip('wp_rb','Repair Bench','Select a worn tool or weapon in the inventory and press <b>Bench repair</b>. Bench repairs cost a share of the crafting materials and never use up field repairs.',true)}catch(e){}};
+if(typeof INFO!=='undefined')INFO.repair_bench={k:'Deployable',t:'Repair Bench',d:ITEMS.repair_bench.d,rows:[['Use',ITEMS.repair_bench.u]],g:'wphandle'};
+
+/* ---------- guide page, pause-screen controls ---------- */
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='wphandle'))GUIDE.push({id:'wphandle',t:'Weapon Handling & Condition',h:`<h2>Weapon Handling &amp; Condition</h2>
+<h3>Bow</h3><p>Hold <b>right click</b> to draw: the string comes back over about a second and the view tightens a little. <b>Left click</b> looses the arrow. A fuller draw flies faster and flatter and hits harder. Let go of right click to ease the string without shooting. Holding a full draw for long makes your arms shake and costs stamina.</p>
+<h3>Crossbow and guns</h3><p>Hold <b>right click</b> to aim down the sights: the weapon comes to the centre, the view zooms and your aim steadies. <b>Left click</b> fires. Shots from the hip spread much wider (the ring around the crosshair shows by how much). Guns kick upward and settle back; crouching (C) steadies both sway and recoil. The crossbow cocks and loads the next bolt by itself after each shot (<b>R</b> loads it by hand); <b>R</b> reloads the revolver.</p>
+<h3>Arrows, bolts and bullets</h3><p>Arrows and bolts arc down with distance and stick into what they hit. Walk over them or press <b>E</b> to pick them back up — some snap, especially on stone and metal. Arrows stuck in an animal or enemy drop next to the body when it dies. Bullets are fast but not instant and drop over long range.</p>
+<h3>The rock</h3><p>Left click hits and gathers. Hold <b>right click</b> to ready a throw and <b>left click</b> to throw it, then pick it back up.</p>
+<h3>Condition</h3><p>Every tool and weapon wears out slowly — hundreds of hits or shots. The bar in its hotbar slot shows its condition. Worn gear is a little weaker and less accurate; broken tools only hit and gather at 30% and broken bows and guns cannot shoot. Repair in the inventory (<b>Tab</b>): <b>field repairs</b> use materials anywhere (three per item), <b>bench repairs</b> next to a Workbench or <b>Repair Bench</b> cost a share of the crafting materials and never run out.</p>`});
+try{const rows=document.querySelectorAll('#pause table tr');let ref=null;rows.forEach(tr=>{if(/R \/ Right click/.test(tr.textContent||''))ref=tr});
+  const html='<tr><td>Right click (hold)</td><td>Bow: draw (left click looses) · Crossbow &amp; guns: aim down sights · Rock: ready a throw</td></tr>';
+  if(ref&&ref.insertAdjacentHTML){ref.insertAdjacentHTML('afterend',html);ref.innerHTML='<td>R / Right click</td><td>Building plan: change piece · Hammer: upgrade menu · R: reload</td>'}}catch(e){}
+
+/* ---------- hooks: saves, lifecycle ---------- */
+onHook('saveChar',ch=>{if(ch&&ch.ext)ch.ext.wp={xl:WP.xl?1:0}});
+onHook('loadChar',ch=>{const w=ch&&ch.ext&&ch.ext.wp;WP.xl=!!(w&&w.xl)});
+onHook('newGame',()=>{WP.xl=false;WP.ads=0;WP.id=undefined;WP.cls=null;WP.thr=0;WP.hold=0;WP.shake=0;WP.rc.pend=WP.rc.rec=WP.rc.yaw=0;WP.gk.x=WP.gk.v=0;WP.hr.x=WP.hr.v=0;
+  for(const q of WP.drops)if(q.m&&q.m.parent)q.m.parent.remove(q.m);WP.drops.length=0;for(const B of WP.body)for(const m of B.ms)if(m.parent)m.parent.remove(m);WP.body.length=0;for(const m of WPD.list)m.visible=false});
+onHook('death',()=>{WP.ads=0;WP.thr=0;WP.hold=0;WP.shake=0;WP.xl=false;WP.rc.pend=WP.rc.rec=0;if(P){P.drawing=false;P.draw=0}});
+onHook('respawn',()=>{try{if(P&&P.ixDur)for(const id of['rock','torch']){const a=P.ixDur[id];if(Array.isArray(a))for(const c of a){c.d=ITEMS[id].dmax;c.r=3}}}catch(e){}});
+onHook('equip',id=>{WP.eatSec=false;if(P&&wpClass(id)!=='bow'){P.drawing=false}});
+onHook('playerTick',dt=>{try{wpDropsTick(+dt||0)}catch(e){wpErr('drops',e)}});
+onHook('clientTick',dt=>{});
+
 /* ================= SKILLS 2: EXPANDED TREES, NODE UI AND PERK EFFECTS ================= */
 // Wave-3 module "skills2". Upgrades the SKILL TREES XP AND SENSE PULSE section in place (same state, same perk ids,
 // same K overlay #skills) instead of replacing it:
