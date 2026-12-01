@@ -11788,6 +11788,15 @@ onHook('netMsg',m=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='lp_')return;
 onHook('saveState',w=>{try{w.ext=w.ext||{};const o=[];for(const e of ents)if(e&&e.lock>0&&e.lockOpen&&e.id!==undefined)o.push(e.id);w.ext.lockpick={v:1,o}}catch(err){}});
 onHook('loadState',w=>{const x=w&&w.ext&&w.ext.lockpick;if(!x||!Array.isArray(x.o))return;for(const id of x.o){const e=findEnt(id);if(e&&e.lock>0)lpSetOpen(e,false)}LP.visDirty=true});
 
+/* ================= SAVE FIX: TOWN CONTAINERS ================= */
+// The saves module stores searched town containers / used gas cans in world.ext.wx, but restoring called the town's
+// applyState(), which lives inside the town module's private block, so searched state never came back after a reload.
+// The town module accepts the same data through its public 'w_state' message handler, so feed it through that.
+onHook('loadState',w=>{const x=w&&w.ext&&w.ext.wx;if(!x||typeof WX==='undefined'||!WX)return;
+  if(typeof applyState==='function')return; // already handled by the saves module
+  const s=Array.isArray(x.s)?x.s:[],g=Array.isArray(x.g)?x.g:[];if(!s.length&&!g.length)return;
+  try{runHook('netMsg',{k:'w_state',seed:WX.seed,s,g})}catch(e){console.error('savefix: town state',e)}});
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
