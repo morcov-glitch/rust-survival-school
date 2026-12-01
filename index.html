@@ -15058,7 +15058,7 @@ function hxBuild(){if(HX.built)return;HX.built=true;const hud=$('#hud');if(!hud)
     E.meds.innerHTML='<kbd class="hxk">H</kbd><span class="lb">HEAL</span><span class="m k">'+hxSvg('medkit')+'<b>0</b></span><span class="m s">'+hxSvg('syringe')+'<b>0</b></span><span class="m b">'+hxSvg('bandage')+'<b>0</b></span>';vit.appendChild(E.meds);
     E.medN=[...E.meds.querySelectorAll('.m')]}
   // controls table
-  try{const tb=document.querySelector('#pause table tbody')||document.querySelector('#pause table');if(tb&&tb.insertAdjacentHTML)tb.insertAdjacentHTML('beforeend','<tr><td>H</td><td>Quick heal: your best medkit, syringe or bandage</td></tr><tr><td>J / U</td><td>Hide objective &amp; hints · Minimap: rotate / north-up</td></tr>')}catch(e){}
+  try{const tb=document.querySelector('#pause table tbody')||document.querySelector('#pause table');if(tb&&tb.insertAdjacentHTML)tb.insertAdjacentHTML('beforeend','<tr><td>H</td><td>Quick heal: your best medkit, syringe or bandage</td></tr><tr><td>J / O</td><td>Hide objective &amp; hints · Minimap: rotate / north-up</td></tr>')}catch(e){}
   addEventListener('resize',()=>{HX.cw=0;HX.mm.D=0});
 }
 
@@ -15332,7 +15332,7 @@ addEventListener('keydown',e=>{if(e.target&&(e.target.tagName==='INPUT'||e.targe
   if(k==='h'){e.stopImmediatePropagation();if(!e.repeat)hxQuickHeal();return}
   if(k==='j'){if(e.repeat)return;const ob=$('#objective');if(ob)ob.classList.toggle('hidden');const inf=$('#info');if(inf){inf.dataset.off=inf.dataset.off?'':'1';if(inf.dataset.off)inf.classList.add('hidden')}
     try{lastInfo='__'}catch(er){}HX.hideTrk=!HX.hideTrk;if(HX.el.trk)HX.el.trk.classList.toggle('off',HX.hideTrk);return}
-  if(k==='u'&&!e.repeat&&S.active&&!anyOpen()){HX.rot=!HX.rot;try{localStorage.setItem('hx_mmRot',HX.rot?'1':'0')}catch(er){}HX.mm.force=true;hxToast(HX.rot?'Minimap: rotates with you':'Minimap: north up','info')}},true);
+  if(k==='o'&&!e.repeat&&S.active&&!anyOpen()){HX.rot=!HX.rot;try{localStorage.setItem('hx_mmRot',HX.rot?'1':'0')}catch(er){}HX.mm.force=true;hxToast(HX.rot?'Minimap: rotates with you':'Minimap: north up','info')}},true);
 
 // ---------------- frame / hooks ----------------
 drawMinimap=function(){};// the old whole-world minimap is replaced by the local map (drawn from the 'hud' hook)
@@ -16434,6 +16434,1273 @@ function hook(){try{const m=document.getElementById('mGuide');if(m&&!document.ge
   let seen=null;try{seen=localStorage.getItem('ob_intro_seen')}catch(e){}const join=/[?&]join=/i.test(location.search||'');if(!seen&&!join)play()}catch(e){}}
 setTimeout(hook,0);
 return{play,finish,O}})();
+
+/* ================= GFX3: SHARPER RENDERING, GRAPHICS SETTINGS AND A BRIGHTER LOOK ================= */
+// gfx3 module (wraps only, no patches).
+// · Sharpness: the gfx module's scene target now follows a render scale (presets 720p / 1080p / 1440p / 4K / Native and a
+//   50-200 % slider; the canvas stays full-window at the display's pixel ratio), MSAA x4 or FXAA, a CAS-style contrast-
+//   adaptive sharpening pass, max anisotropy + trilinear mips on every texture (terrain detail included), less bloom /
+//   chromatic aberration, and dynamic resolution that steps the scale down only while frames are slow (and reverts when
+//   that does not help, e.g. CPU-bound scenes).
+// · Settings panel: GFXS.open() (GFXS is the gfx module's existing smoke-sprite object; open/close/get/set/preset are
+//   added to it). Saved in localStorage 'rss_gfx3'; the legacy 'rss_gfx' key (off|low|high) is still read on first run
+//   and kept in sync, so the old quality levels keep working.
+// · Look: warmer, brighter sun and higher daytime exposure, greener / more vivid grass and terrain (gfx2 terrain and grass
+//   colours re-tuned), less desaturated grade (gentle vibrance), clearer sky and less aerial haze at noon. Nights are
+//   left dark (a touch more exposure keeps them readable).
+// Public: GFXS.open(), GFXS.close(), GFXS.get(), GFXS.set(key,value), GFXS.preset(name); G3 (internal state).
+const G3=(()=>{
+const KEY='rss_gfx3';
+const PRESETS={
+  low:   {res:'native',scale:67, aa:'fxaa',tex:'low', aniso:2, shadow:'low',   view:'low',   grass:'low',   pp:true,bloom:false,grade:true,sharpen:true,grain:false,q:'low'},
+  medium:{res:'native',scale:85, aa:'fxaa',tex:'high',aniso:4, shadow:'medium',view:'medium',grass:'medium',pp:true,bloom:true, grade:true,sharpen:true,grain:false,q:'high'},
+  high:  {res:'native',scale:100,aa:'msaa',tex:'high',aniso:16,shadow:'high',  view:'high',  grass:'high',  pp:true,bloom:true, grade:true,sharpen:true,grain:true, q:'high'},
+  ultra: {res:'native',scale:100,aa:'msaa',tex:'high',aniso:16,shadow:'ultra', view:'ultra', grass:'high',  pp:true,bloom:true, grade:true,sharpen:true,grain:true, q:'high'}};
+const PKEYS=Object.keys(PRESETS.high);
+const DEF=Object.assign({preset:'high',dyn:true,bright:100,gamma:100,sat:100,sharpAmt:55,fov:75,fps:false},PRESETS.high);
+const RES_H={'720':720,'1080':1080,'1440':1440,'2160':2160};
+const VIEW={low:.72,medium:1,high:1.2,ultra:1.55};
+const GRASS={off:0,low:.3,medium:.6,high:1};
+const SHADOW={off:[0,0],low:[1024,30],medium:[2048,38],high:[4096,48],ultra:[4096,64]};
+const st={s:Object.assign({},DEF),dyn:1,dy:{slow:0,fast:0,hold:0,probe:false,probeT:0,pre:0,prev:1,lock:0},fovA:0,shKey:'',sky:0,terr:0,frames:0,fpsT:0,fps:0,
+  ldr:null,finBad:false,finOK:false,rtMs:null,bw:0,bh:0,texT:[],open:false,el:null,fpsEl:null,maxD:4096};
+const num=(v,d)=>{v=+v;return isFinite(v)?v:d};
+function maxAni(){const m=num(typeof MAXANI!=='undefined'?MAXANI:1,1);return Math.max(1,m|0)}
+try{const c=renderer.capabilities;const a=num(c&&c.maxTextureSize,4096)|0,b=num(c&&c.maxRenderbufferSize,a)|0;st.maxD=Math.max(1024,Math.min(a||4096,b||4096,8192))}catch(e){}
+/* ---------------- persistence ---------------- */
+function sanitize(o){const s=Object.assign({},DEF);if(!o||typeof o!=='object')return s;
+  const pick1=(k,list)=>{if(list.indexOf(o[k])>=0)s[k]=o[k]};
+  pick1('preset',['low','medium','high','ultra','custom']);pick1('res',['720','1080','1440','2160','native']);pick1('aa',['off','fxaa','msaa']);pick1('tex',['low','high']);
+  pick1('shadow',['off','low','medium','high','ultra']);pick1('view',['low','medium','high','ultra']);pick1('grass',['off','low','medium','high']);pick1('q',['low','high']);
+  for(const k of['pp','bloom','grade','sharpen','grain','dyn','fps'])if(typeof o[k]==='boolean')s[k]=o[k];
+  const rng=(k,a,b)=>{const v=+o[k];if(isFinite(v))s[k]=clamp(Math.round(v),a,b)};
+  rng('scale',50,200);rng('aniso',1,16);rng('bright',50,150);rng('gamma',70,150);rng('sat',0,200);rng('fov',60,110);rng('sharpAmt',0,100);return s}
+function load(){let o=null;try{const v=localStorage.getItem(KEY);if(v)o=JSON.parse(v)}catch(e){o=null}
+  if(o){st.s=sanitize(o);return}
+  // first run: honour the legacy gfx key
+  let legacy=null;try{legacy=localStorage.getItem('rss_gfx')}catch(e){}
+  st.s=Object.assign({},DEF);if(legacy==='low')Object.assign(st.s,PRESETS.low,{preset:'low'});else if(legacy==='off'){st.s.pp=false;st.s.preset='custom'}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(st.s));localStorage.setItem('rss_gfx',!st.s.pp?'off':st.s.q)}catch(e){}}
+/* ---------------- render scale / pixel ratio ---------------- */
+function nativePR(){return clamp(num(window.devicePixelRatio,1)||1,.5,3)}
+function baseScale(){const s=st.s,H=RES_H[s.res];let k=1;if(H){const hb=Math.max(1,(innerHeight||720)*nativePR());k=H/hb}return clamp(k*s.scale/100,.25,4)}
+function effScale(){return clamp(baseScale()*(st.s.dyn?st.dyn:1),.25,4)}
+function ppActive(){return typeof GFX!=='undefined'&&GFX&&!!GFX.active}
+function applyPR(){try{const nat=nativePR(),W=Math.max(1,innerWidth||1),H=Math.max(1,innerHeight||1);let pr=ppActive()||(POSTFX.enabled&&!POSTFX.failed&&!GFX.tried)?nat:nat*effScale();
+    pr=Math.min(pr,st.maxD/W,st.maxD/H);pr=clamp(pr,.25,4);if(Math.abs(pr-renderer.getPixelRatio())>.01){renderer.setPixelRatio(pr);renderer.setSize(innerWidth,innerHeight,false)}}catch(e){}}
+// the gfx module re-applies min(dpr,2) every 0.5 s: hand that job to applyPR
+try{GFX.dprT=1e12}catch(e){}
+addEventListener('resize',()=>{applyPR()});
+// scene target follows the render scale (replaces the gfx module's allocator)
+if(typeof gfxAlloc==='function'&&typeof gfxRT==='function'){gfxAlloc=function(){renderer.getDrawingBufferSize(GFX.v2);const bx=Math.max(1,GFX.v2.x|0),by=Math.max(1,GFX.v2.y|0);
+  let sc=effScale(),w=Math.round(bx*sc),h=Math.round(by*sc);const lim=Math.min(1,st.maxD/w,st.maxD/h,Math.sqrt(3.4e7/(w*h)));if(lim<1){w=Math.round(w*lim);h=Math.round(h*lim);sc*=lim}
+  w=Math.max(1,w);h=Math.max(1,h);const ms=!!(GFX.ms&&st.s.aa==='msaa');const bs=Math.min(sc,1),bw=Math.max(2,Math.round(bx*bs)),bh=Math.max(2,Math.round(by*bs));
+  if(GFX.rt&&w===GFX.w&&h===GFX.h&&st.rtMs===ms&&bw===st.bw&&bh===st.bh)return;GFX.scale=sc;
+  if(!GFX.rt||st.rtMs!==ms){if(GFX.rt)try{GFX.rt.dispose()}catch(e){}GFX.rt=gfxRT(w,h,ms,true);st.rtMs=ms}else if(w!==GFX.w||h!==GFX.h)GFX.rt.setSize(w,h);GFX.w=w;GFX.h=h;
+  const hw=Math.max(1,bw>>1),hh=Math.max(1,bh>>1),qw=Math.max(1,bw>>2),qh=Math.max(1,bh>>2);
+  if(!GFX.bA){GFX.bA=gfxRT(hw,hh);GFX.bB=gfxRT(hw,hh);GFX.cA=gfxRT(qw,qh);GFX.cB=gfxRT(qw,qh);GFX.mask=gfxRT(qw,qh);GFX.rays=gfxRT(qw,qh)}
+  else if(bw!==st.bw||bh!==st.bh){GFX.bA.setSize(hw,hh);GFX.bB.setSize(hw,hh);for(const k of['cA','cB','mask','rays'])GFX[k].setSize(qw,qh)}st.bw=bw;st.bh=bh}}
+/* ---------------- final pass: FXAA + contrast-adaptive sharpening + grain (display-referred) ---------------- */
+const FIN_FS=`uniform sampler2D tSrc;uniform vec2 uTexel;uniform float uFx;uniform float uSh;uniform float uGrain;uniform float uTime;varying vec2 vUv;
+float g3H(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+float g3L(vec3 c){return dot(c,vec3(.299,.587,.114));}
+void main(){vec2 t=uTexel;
+ vec3 cM=texture2D(tSrc,vUv).rgb,cN=texture2D(tSrc,vUv+vec2(0.,t.y)).rgb,cS=texture2D(tSrc,vUv-vec2(0.,t.y)).rgb,cE=texture2D(tSrc,vUv+vec2(t.x,0.)).rgb,cW=texture2D(tSrc,vUv-vec2(t.x,0.)).rgb;
+ float lM=g3L(cM),lN=g3L(cN),lS=g3L(cS),lE=g3L(cE),lW=g3L(cW);
+ float mn=min(lM,min(min(lN,lS),min(lE,lW))),mx=max(lM,max(max(lN,lS),max(lE,lW)));
+ vec3 col=cM;float edge=0.;
+ if(uFx>.5&&mx-mn>max(.0312,mx*.125)){
+  float lNW=g3L(texture2D(tSrc,vUv+vec2(-t.x,t.y)).rgb),lNE=g3L(texture2D(tSrc,vUv+t).rgb),lSW=g3L(texture2D(tSrc,vUv-t).rgb),lSE=g3L(texture2D(tSrc,vUv+vec2(t.x,-t.y)).rgb);
+  float mn2=min(mn,min(min(lNW,lNE),min(lSW,lSE))),mx2=max(mx,max(max(lNW,lNE),max(lSW,lSE)));
+  vec2 dir=vec2(-((lNW+lNE)-(lSW+lSE)),(lNW+lSW)-(lNE+lSE));
+  float red=max((lNW+lNE+lSW+lSE)*.03125,.0078125);float rcp=1./(min(abs(dir.x),abs(dir.y))+red);
+  dir=clamp(dir*rcp,vec2(-8.),vec2(8.))*t;
+  vec3 rA=.5*(texture2D(tSrc,vUv+dir*(-1./6.)).rgb+texture2D(tSrc,vUv+dir*(1./6.)).rgb);
+  vec3 rB=rA*.5+.25*(texture2D(tSrc,vUv-dir*.5).rgb+texture2D(tSrc,vUv+dir*.5).rgb);
+  float lB=g3L(rB);col=(lB<mn2||lB>mx2)?rA:rB;edge=1.;}
+ if(uSh>0.){vec3 mnC=min(cM,min(min(cN,cS),min(cE,cW))),mxC=max(cM,max(max(cN,cS),max(cE,cW)));
+  vec3 amp=sqrt(clamp(min(mnC,1.-mxC)/max(mxC,vec3(1e-4)),0.,1.));vec3 w=-amp*mix(.08,.2,uSh);
+  vec3 shp=(cM+(cN+cS+cE+cW)*w)/(1.+4.*w);col=mix(col,clamp(shp,0.,1.),1.-edge*.85);}
+ col+=(g3H(gl_FragCoord.xy+fract(uTime*7.31)*vec2(131.7,271.3))-.5)*uGrain;
+ gl_FragColor=vec4(clamp(col,0.,1.),1.);}`;
+const FU={tSrc:{value:null},uTexel:{value:new THREE.Vector2(1,1)},uFx:{value:0},uSh:{value:.55},uGrain:{value:0},uTime:{value:0}};
+let finMat=null;try{finMat=new THREE.ShaderMaterial({uniforms:FU,vertexShader:typeof GFX_VS==='string'?GFX_VS:'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}',fragmentShader:FIN_FS,depthTest:false,depthWrite:false,toneMapped:false})}catch(e){console.warn('[gfx3] final pass',e)}
+function finWanted(){const s=st.s;return !!finMat&&!st.finBad&&(s.sharpen||effAA()==='fxaa')}
+function effAA(){const a=st.s.aa;return a==='msaa'&&!(typeof GFX!=='undefined'&&GFX&&GFX.ms)?'fxaa':a}
+function ldrRT(w,h){if(st.ldr&&st.ldr.width===w&&st.ldr.height===h)return st.ldr;if(st.ldr)st.ldr.setSize(w,h);
+  else st.ldr=new THREE.WebGLRenderTarget(w,h,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat,type:THREE.UnsignedByteType,depthBuffer:false,stencilBuffer:false,generateMipmaps:false});return st.ldr}
+if(typeof gfxPass==='function'){const _gp=gfxPass;gfxPass=function(mat,target){
+  try{if(!st.s.bloom&&GFX.m&&(mat===GFX.m.br||mat===GFX.m.dn||mat===GFX.m.bl))return}catch(e){}
+  if(target===null&&GFX.m&&mat===GFX.m.co&&finWanted()){try{renderer.getDrawingBufferSize(GFX.v2);const w=Math.max(1,GFX.v2.x|0),h=Math.max(1,GFX.v2.y|0),rt=ldrRT(w,h);
+      _gp(mat,rt);FU.tSrc.value=rt.texture;FU.uTexel.value.set(1/w,1/h);_gp(finMat,null);
+      if(!st.finOK&&typeof gfxProg==='function'){const p=gfxProg(renderer.properties,finMat);if(p){const gl=renderer.getContext();if(gl.getProgramParameter(p,gl.LINK_STATUS)===false){st.finBad=true;console.warn('[gfx3] final pass failed to link; disabled')}else st.finOK=true}}
+      return}catch(e){st.finBad=true;console.warn('[gfx3] final pass',e)}}
+  return _gp(mat,target)}}
+if(typeof gfxSwitch==='function'){const _gs=gfxSwitch;gfxSwitch=function(on){const r=_gs.apply(this,arguments);if(!on&&st.ldr){try{st.ldr.dispose()}catch(e){}st.ldr=null}
+  st.rtMs=null;setTimeout(applyPR,0);return r}}
+/* ---------------- composite: bloom strength, vibrance, brightness and gamma ---------------- */
+try{if(typeof GFX!=='undefined'&&GFX.m&&GFX.m.co&&GFX.U&&GFX.U.co){const m=GFX.m.co,C=GFX.U.co;let fs=m.fragmentShader;
+  const A='c=c*uExpo+texture2D(tB1,uv).rgb*uB1+texture2D(tB2,uv).rgb*uB2;',B='d=d*uGain+uLift;';
+  if(typeof fs==='string'&&fs.indexOf(A)>=0&&fs.indexOf(B)>=0&&fs.indexOf('uniform float uDead;')>=0){
+    Object.assign(C,{uG3Bl:{value:.62},uG3Vib:{value:0},uG3Gam:{value:1},uG3Br:{value:1}});
+    fs=fs.replace('uniform float uDead;','uniform float uDead;uniform float uG3Bl;uniform float uG3Vib;uniform float uG3Gam;uniform float uG3Br;')
+      .replace(A,'c=c*uExpo+(texture2D(tB1,uv).rgb*uB1+texture2D(tB2,uv).rgb*uB2)*uG3Bl;')
+      .replace(B,B+`
+ {float g3l=dot(d,vec3(.2126,.7152,.0722));float g3s=max(d.r,max(d.g,d.b))-min(d.r,min(d.g,d.b));
+  d=mix(vec3(g3l),d,1.+uG3Vib*(1.-clamp(g3s*2.2,0.,1.))*smoothstep(.02,.2,g3l));
+  d=pow(max(d,vec3(0.)),vec3(uG3Gam))*uG3Br;}`);
+    m.fragmentShader=fs;m.needsUpdate=true;st.coOK=true}}}catch(e){console.warn('[gfx3] composite',e)}
+/* ---------------- shadows: quality -> map size and distance (replaces the gfx module's config) ---------------- */
+if(typeof gfxShadowCfg==='function'){gfxShadowCfg=function(){const q=st.s.shadow,cfg=SHADOW[q]||SHADOW.high,hiCap=num(GFX.shadowHi,2048);
+  const res=Math.min(cfg[0],hiCap),key=q+'|'+res;if(st.shKey===key)return;st.shKey=key;
+  if(!res){sun.castShadow=false;GFX.shRes=0;return}sun.castShadow=true;const e=cfg[1];GFX.shRes=res;
+  Object.assign(sun.shadow.camera,{left:-e,right:e,top:e,bottom:-e,far:q==='ultra'?520:400});sun.shadow.camera.updateProjectionMatrix();
+  sun.shadow.radius=res>2048?2.2:res>1024?1.6:1.2;sun.shadow.normalBias=e/res*1.6;sun.shadow.mapSize.set(res,res);if(sun.shadow.map){sun.shadow.map.dispose();sun.shadow.map=null}}}
+/* ---------------- textures: anisotropy + mip filtering on everything ---------------- */
+function texVisit(fn){const seen=new Set(),mats=new Set();
+  const addT=t=>{if(t&&t.isTexture&&!seen.has(t)){seen.add(t);fn(t)}};
+  const addU=u=>{if(!u)return;for(const k in u){const v=u[k]&&u[k].value;if(v&&v.isTexture)addT(v);else if(Array.isArray(v))for(const x of v)if(x&&x.isTexture)addT(x)}};
+  const addM=m=>{if(!m||mats.has(m))return;mats.add(m);for(const k in m){const v=m[k];if(v&&v.isTexture)addT(v)}addU(m.uniforms);
+    try{const p=renderer.properties.get(m);if(p)addU(p.uniforms)}catch(e){}};
+  const addO=o=>{const m=o&&o.material;if(!m)return;if(Array.isArray(m))m.forEach(addM);else addM(m)};
+  try{scene.traverse(addO)}catch(e){}
+  try{if(typeof vmCache!=='undefined')for(const k in vmCache){const r=vmCache[k];if(r&&r.traverse)r.traverse(addO)}}catch(e){}
+  try{for(const k in MAT){const m=MAT[k];if(m&&m.isMaterial)addM(m);else if(m&&typeof m==='object')for(const j in m)if(m[j]&&m[j].isMaterial)addM(m[j])}}catch(e){}
+  try{for(const k in TEX)addT(TEX[k])}catch(e){}
+  try{if(typeof G2!=='undefined'&&G2&&G2.U)addU(G2.U)}catch(e){}
+  return seen.size}
+function applyTex(){const ani=Math.min(st.s.aniso,maxAni()),lowQ=st.s.tex==='low',LL=THREE.LinearMipmapLinearFilter,LN=THREE.LinearMipmapNearestFilter;let n=0;
+  texVisit(t=>{if(t.isRenderTargetTexture||t.isVideoTexture||!t.image||(t.userData&&t.userData.g3skip))return;const mip=t.minFilter===LL||t.minFilter===LN;
+    const mf=mip?(lowQ?LN:LL):t.minFilter,a=mip?ani:1;if(t.anisotropy!==a||t.minFilter!==mf){t.anisotropy=a;t.minFilter=mf;t.needsUpdate=true;n++}});st.texN=n;return n}
+function texSoon(){for(const id of st.texT)clearTimeout(id);st.texT=[0,1500,6000,20000].map(ms=>setTimeout(()=>{try{applyTex()}catch(e){}},ms))}
+/* ---------------- grass density ---------------- */
+function grassF(){return num(GRASS[st.s.grass],1)}
+function applyGrass(){const f=grassF();const set=g=>{if(!g||!g.isInstancedMesh)return;if(g.userData.g3N===undefined)g.userData.g3N=g.count|0;g.count=Math.round(g.userData.g3N*f);g.visible=f>0&&g.count>0};
+  try{if(typeof grass!=='undefined')set(grass)}catch(e){}try{if(typeof CITY!=='undefined'&&CITY)set(CITY.grass)}catch(e){}
+  try{if(typeof nearGrass!=='undefined'&&nearGrass){nearGrass.visible=f>0;ngC={x:-999,z:-999}}}catch(e){}}
+if(typeof updateNearGrass==='function'){const _u=updateNearGrass;updateNearGrass=function(){let before=null;try{before=ngC}catch(e){}const r=_u.apply(this,arguments);
+  try{if(nearGrass&&ngC!==before){const f=grassF();nearGrass.count=Math.floor(nearGrass.count*f);nearGrass.visible=f>0}}catch(e){}return r}}
+/* ---------------- greener terrain and grass (re-tunes gfx2) ---------------- */
+function terrTune(){try{if(typeof terrain==='undefined'||!terrain||!terrain.material)return;const m=terrain.material;if(m.userData.g3)return;m.userData.g3=1;
+  const prev=m.onBeforeCompile,pk=m.customProgramCacheKey;
+  m.onBeforeCompile=function(sh,r){if(typeof prev==='function')prev.call(this,sh,r);try{let fs=sh.fragmentShader;
+    fs=fs.replace('g2col=mix(g2col,vec3(dot(g2col,vec3(.3,.59,.11))),.22*(g2w.x+g2dp));','g2col=mix(g2col,vec3(dot(g2col,vec3(.3,.59,.11))),.04*(g2w.x+g2dp));')
+      .replace('smoothstep(.45,.8,g2m.g)*g2w.x*.85);','smoothstep(.45,.8,g2m.g)*g2w.x*.38);')
+      .replace('vec3 g2gd=g2tG.rgb*texture2D(g2TG,g2xz*.083+vec2(.5,.21)).rgb*2.;','vec3 g2gd=g2tG.rgb*texture2D(g2TG,g2xz*.083+vec2(.5,.21)).rgb*2.;g2gd=mix(vec3(dot(g2gd,vec3(.3333))),g2gd,.35);')
+      .replace('g2col=mix(g2col,vec3(.12,.092,.06),g2dp*.85);','g2col=mix(g2col,vec3(.12,.092,.06),g2dp*.85);g2col*=mix(vec3(1.),vec3(.94,1.07,.84),g2w.x);');
+    sh.fragmentShader=fs}catch(e){}};
+  m.customProgramCacheKey=function(){let b='';try{b=pk?String(pk.call(m)):''}catch(e){}return 'g3terr1|'+b};m.needsUpdate=true;
+  try{if(typeof G2!=='undefined'&&G2&&G2.U&&G2.U.tint)G2.U.tint.value.setRGB(.99,1.0,.8)}catch(e){}
+  const gc=g=>{try{if(g&&g.material&&g.material.color)g.material.color.setRGB(.86,1,.66)}catch(e){}};gc(typeof grass!=='undefined'?grass:null);gc(typeof nearGrass!=='undefined'?nearGrass:null)}catch(e){console.warn('[gfx3] terrain',e)}}
+if(typeof buildTerrain==='function'){const _bt=buildTerrain;buildTerrain=function(){const r=_bt.apply(this,arguments);terrTune();try{applyGrass()}catch(e){}texSoon();return r}}
+onHook('newGame',()=>{try{applyTex()}catch(e){}texSoon();setTimeout(()=>{try{applyGrass()}catch(e){}},50)});
+/* ---------------- apply ---------------- */
+function applyPost(){const s=st.s;try{POSTFX.manual=true;if(!POSTFX.failed)POSTFX.enabled=!!s.pp;POSTFX.quality=s.q==='low'?'low':'high';if(GFX.ad)GFX.ad.ph='watch';if(typeof gfxUpdateBtn==='function')gfxUpdateBtn()}catch(e){}}
+function apply(what){const s=st.s;applyPost();st.shKey='';applyPR();if(!what||what==='tex'||what==='aniso')try{applyTex()}catch(e){}if(!what||what==='grass')try{applyGrass()}catch(e){}
+  st.dyn=1;st.dy.hold=performance.now()+4000;st.dy.lock=0;if(st.fpsEl)st.fpsEl.style.display=s.fps?'block':'none'}
+/* ---------------- dynamic resolution ---------------- */
+function dynTick(dt){const s=st.s,D=st.dy,now=performance.now();if(!s.dyn||!S||!S.active||typeof GFX==='undefined'||!GFX){D.slow=D.fast=0;return}
+  if(now<D.hold)return;const ft=num(GFX.ftAvg,16);
+  if(D.probe){if(now>D.probeT){D.probe=false;if(ft>D.pre*.93){st.dyn=D.prev;D.lock=now+45000;resChanged()}}return}
+  if(ft>21.5){D.slow+=dt;D.fast=0;if(D.slow>2&&st.dyn>.55&&now>D.lock){D.prev=st.dyn;D.pre=ft;st.dyn=Math.max(.5,+(st.dyn-.1).toFixed(2));D.probe=true;D.probeT=now+3000;D.slow=0;resChanged()}}
+  else if(ft<14.5&&st.dyn<1){D.fast+=dt;D.slow=0;if(D.fast>5){st.dyn=Math.min(1,+(st.dyn+.1).toFixed(2));D.fast=0;D.hold=now+2500;resChanged()}}
+  else{D.slow=Math.max(0,D.slow-dt);D.fast=Math.max(0,D.fast-dt)}}
+function resChanged(){if(!ppActive())applyPR()}
+/* ---------------- per frame: look, fog distance, fov, grade uniforms ---------------- */
+const SUNC=new THREE.Color();
+function frame(dt){if(typeof S==='undefined'||!S)return;dt=Math.min(.1,Math.max(0,+dt||0));const s=st.s;
+  try{GFX.dprT=1e12}catch(e){}
+  if(!st.terr){st.terr=1;terrTune()}
+  if(!st.sky){st.sky=1;try{SKY.dayTop.set('#3c7cc8');SKY.dayBot.set('#b4cde0');SKY.shadeDay.set('#a8b3c0');SKY.cloudDay.set('#fbf9f4')}catch(e){}}
+  const gs=(typeof GFX!=='undefined'&&GFX&&GFX.st)||{D:S.dayF||0,set:0,night:0},D=num(gs.D,0),set=num(gs.set,0),night=num(gs.night,0),rn=num(S.rain,0);
+  const uw=camera.position.y<-.02,day=clamp(D+set*.5,0,1)*(1-.5*rn);
+  // brighter, warmer sun; a little more sky fill; higher daytime exposure
+  try{sun.intensity*=1+.16*day;sun.color.setRGB(1,.8+.14*D,.62+.2*D);hemi.intensity*=1+.1*day;
+    const ex=1.1*(1+.13*day+.2*night);try{moon.intensity*=1+.3*night}catch(e){}POSTFX.exposure=ex;renderer.toneMappingExposure=ex*(ppActive()?1:s.bright/100)}catch(e){}
+  // less aerial haze at noon; view distance
+  try{if(typeof G2!=='undefined'&&G2&&G2.FOG&&G2.FOG.p)G2.FOG.p[2]*=1-.5*D*(1-rn)}catch(e){}
+  if(!uw&&scene.fog&&!(typeof PHM!=='undefined'&&PHM&&PHM.on)){const k=num(VIEW[s.view],1);scene.fog.far*=k;scene.fog.near*=k}
+  // fov (restored in the hud hook after the draw, like the glider's fov kick)
+  if(s.fov!==75&&!(typeof PHM!=='undefined'&&PHM&&PHM.on)){const d=s.fov-75;camera.fov+=d;st.fovA=d;camera.updateProjectionMatrix()}
+  // composite uniforms
+  try{if(GFX.U&&GFX.U.co){const C=GFX.U.co,fin=finWanted();
+    if(C.uG3Bl){C.uG3Bl.value=s.bloom?.62:0;C.uG3Gam.value=100/s.gamma;C.uG3Br.value=s.bright/100;C.uG3Vib.value=s.grade?.15*clamp(D+set*.4,0,1)*(1-.5*rn):0}
+    if(s.grade){C.uSat.value*=(1+.13*day)*s.sat/100}
+    else{if(C.uG2Gr)C.uG2Gr.value=0;C.uGain.value.set(1,1,1);C.uLift.value.set(0,0,0);C.uCon.value=1;C.uSat.value=s.sat/100*(1-.7*num(GFX.lowHP,0))*(1-.8*num(GFX.dead,0))}
+    C.uCA.value=POSTFX.quality==='low'?.003:.005;const gr=s.grain?.022:0;C.uGrain.value=fin?0:gr;FU.uGrain.value=gr;FU.uTime.value=num(GFX.t,0)%1000;
+    FU.uFx.value=effAA()==='fxaa'?1:0;FU.uSh.value=s.sharpen?s.sharpAmt/100:0}}catch(e){}
+  dynTick(dt);
+  // fps meter
+  st.frames++;const now=performance.now();if(now-st.fpsT>500){st.fps=st.frames*1000/Math.max(1,now-st.fpsT);st.frames=0;st.fpsT=now;fpsDraw()}}
+onHook('render',frame);
+onHook('hud',()=>{if(st.fovA){camera.fov-=st.fovA;st.fovA=0}});
+function info(){let w=0,h=0;try{if(ppActive()){w=GFX.w;h=GFX.h}else{renderer.getDrawingBufferSize(GFX.v2);w=GFX.v2.x;h=GFX.v2.y}}catch(e){}
+  const ms=num(GFX&&GFX.ftAvg,0);return{w:w|0,h:h|0,fps:st.fps,ms,dyn:st.dyn}}
+function fpsDraw(){const i=info();const t=`${Math.round(i.fps)} FPS · ${i.ms.toFixed(1)} ms · ${i.w}×${i.h}${st.s.dyn&&i.dyn<1?' · dyn '+Math.round(i.dyn*100)+'%':''}`;
+  if(st.fpsEl&&st.s.fps&&st.fpsEl.textContent!==t)st.fpsEl.textContent=t;if(st.open&&st.infoEl&&st.infoEl.textContent!==t)st.infoEl.textContent=t}
+/* ---------------- settings panel ---------------- */
+const ROWS=[
+ {sec:'Display'},
+ {k:'res',l:'Resolution',t:'seg',o:[['720','720p'],['1080','1080p'],['1440','1440p'],['2160','4K'],['native','Native']],h:'Internal render resolution. The window stays full size; lower is faster, higher is sharper.'},
+ {k:'scale',l:'Render scale',t:'rng',min:50,max:200,step:5,f:v=>v+'%',h:'Multiplies the resolution above. Over 100% supersamples.'},
+ {k:'dyn',l:'Dynamic resolution',t:'tog',h:'Lowers the render scale only while the frame rate drops.'},
+ {k:'fov',l:'Field of view',t:'rng',min:60,max:110,step:1,f:v=>v+'°',np:1},
+ {k:'fps',l:'FPS counter',t:'tog',np:1},
+ {sec:'Quality'},
+ {k:'aa',l:'Anti-aliasing',t:'seg',o:[['off','Off'],['fxaa','FXAA'],['msaa','MSAA 4x']]},
+ {k:'tex',l:'Texture quality',t:'seg',o:[['low','Low'],['high','High']]},
+ {k:'aniso',l:'Anisotropic filtering',t:'seg',o:[[1,'Off'],[2,'2x'],[4,'4x'],[8,'8x'],[16,'16x']]},
+ {k:'shadow',l:'Shadows',t:'seg',o:[['off','Off'],['low','Low'],['medium','Med'],['high','High'],['ultra','Ultra']]},
+ {k:'view',l:'View distance',t:'seg',o:[['low','Low'],['medium','Med'],['high','High'],['ultra','Ultra']]},
+ {k:'grass',l:'Grass density',t:'seg',o:[['off','Off'],['low','Low'],['medium','Med'],['high','High']]},
+ {sec:'Post effects'},
+ {k:'pp',l:'HDR pipeline',t:'tog',h:'Off = basic rendering (fastest; no bloom, grade, FXAA or sharpening).'},
+ {k:'bloom',l:'Bloom',t:'tog'},
+ {k:'grade',l:'Colour grade',t:'tog'},
+ {k:'sharpen',l:'Sharpening',t:'tog'},
+ {k:'sharpAmt',l:'Sharpening strength',t:'rng',min:0,max:100,step:5,f:v=>v+'%',np:1},
+ {k:'grain',l:'Film grain',t:'tog'},
+ {sec:'Picture',np:1},
+ {k:'bright',l:'Brightness',t:'rng',min:50,max:150,step:1,f:v=>v+'%',np:1},
+ {k:'gamma',l:'Gamma',t:'rng',min:70,max:150,step:1,f:v=>(v/100).toFixed(2),np:1},
+ {k:'sat',l:'Saturation',t:'rng',min:0,max:200,step:1,f:v=>v+'%',np:1}];
+const NOPRESET=new Set(['fov','fps','bright','gamma','sat','sharpAmt','dyn']);
+const CSS=`#g3ov{position:fixed;inset:0;z-index:72;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(6,6,5,.62);backdrop-filter:blur(2px);font-family:"Roboto Condensed",Arial Narrow,Arial,sans-serif;color:var(--text,#e3dccf);user-select:none}
+#g3ov.hidden{display:none!important}
+#g3ov .g3w{width:880px;max-width:100%;max-height:calc(100vh - 32px);display:flex;flex-direction:column;background:linear-gradient(180deg,rgba(40,38,34,.98),rgba(26,25,22,.98));box-shadow:0 24px 70px #000;border-top:3px solid var(--red,#cd412b)}
+#g3ov .g3hd{display:flex;align-items:center;gap:14px;padding:12px 18px;background:rgba(0,0,0,.28)}
+#g3ov .g3hd h2{margin:0;font-size:22px;letter-spacing:.14em;text-transform:uppercase;flex:1}
+#g3ov .g3hd h2 small{display:block;font-size:11px;letter-spacing:.22em;color:var(--dim,#9b9488);font-weight:400}
+#g3ov .g3x{background:var(--red2,#a3311f);border:0;color:#fff;font-weight:700;padding:7px 14px;cursor:pointer;text-transform:uppercase;letter-spacing:.06em;font-family:inherit}
+#g3ov .g3x:hover{background:var(--red,#cd412b)}
+#g3ov .g3pre{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid rgba(255,255,255,.06);flex-wrap:wrap}
+#g3ov .g3pre .lb{font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:var(--yellow,#d8b24a);font-weight:700;margin-right:6px}
+#g3ov .g3pre button{flex:1;min-width:88px;padding:10px 6px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);color:#cfc7b9;font:700 15px/1 inherit;font-family:inherit;letter-spacing:.12em;text-transform:uppercase;cursor:pointer}
+#g3ov .g3pre button:hover{background:rgba(255,255,255,.1);color:#fff}
+#g3ov .g3pre button.on{background:var(--red2,#a3311f);border-color:var(--red,#cd412b);color:#fff}
+#g3ov .g3pre .cu{font-size:12px;color:var(--dim,#9b9488);letter-spacing:.1em;text-transform:uppercase;min-width:60px;text-align:right}
+#g3ov .g3bd{overflow:auto;padding:6px 18px 12px;display:grid;grid-template-columns:1fr 1fr;column-gap:28px}
+#g3ov .g3col{min-width:0}
+#g3ov .g3sec{font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:var(--yellow,#d8b24a);font-weight:700;margin:14px 0 4px;padding-bottom:4px;border-bottom:1px solid rgba(216,178,74,.25)}
+#g3ov .g3r{display:flex;align-items:center;gap:10px;padding:6px 0;min-height:36px;border-bottom:1px solid rgba(255,255,255,.04)}
+#g3ov .g3r .nm{flex:0 0 132px;font-size:14px;color:#d8d0c2;line-height:1.15}
+#g3ov .g3r .nm small{display:block;font-size:11px;color:var(--dim,#9b9488);margin-top:2px}
+#g3ov .g3r .ct{flex:1;display:flex;justify-content:flex-end;align-items:center;gap:8px;min-width:0}
+#g3ov .seg{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:2px}
+#g3ov .seg button{padding:5px 8px;min-width:42px;background:rgba(255,255,255,.06);border:0;color:#bdb5a7;font:700 12px inherit;font-family:inherit;letter-spacing:.05em;text-transform:uppercase;cursor:pointer}
+#g3ov .seg button:hover{background:rgba(255,255,255,.12);color:#fff}
+#g3ov .seg button.on{background:#e3dccf;color:#1a1816}
+#g3ov .seg button:disabled{opacity:.35;cursor:not-allowed}
+#g3ov input[type=range]{flex:1;min-width:80px;max-width:210px;accent-color:var(--red,#cd412b);cursor:pointer}
+#g3ov .val{flex:0 0 46px;text-align:right;font-weight:700;font-size:13px;color:#fff}
+#g3ov .tog{width:46px;height:22px;border-radius:11px;background:rgba(255,255,255,.12);border:0;position:relative;cursor:pointer;padding:0;transition:background .15s}
+#g3ov .tog:after{content:'';position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#bdb5a7;transition:left .15s,background .15s}
+#g3ov .tog.on{background:var(--red2,#a3311f)}#g3ov .tog.on:after{left:27px;background:#fff}
+#g3ov .g3ft{display:flex;align-items:center;gap:10px;padding:10px 18px;background:rgba(0,0,0,.28);font-size:13px;color:var(--dim,#9b9488)}
+#g3ov .g3ft .inf{flex:1;letter-spacing:.04em}#g3ov .g3ft .inf b{color:#e3dccf}
+#g3ov .g3ft button{background:#575247;border:0;color:#fff;font-weight:700;padding:7px 12px;cursor:pointer;text-transform:uppercase;letter-spacing:.05em;font-size:12px;font-family:inherit}
+#g3ov .g3ft button:hover{background:#6b655a}
+@media (max-width:760px){#g3ov .g3bd{grid-template-columns:1fr}#g3ov .g3r .nm{flex-basis:110px}}
+#g3fps{position:fixed;right:10px;bottom:8px;z-index:6;pointer-events:none;font:700 12px "Roboto Condensed",Arial,sans-serif;color:#e8f0c8;background:rgba(0,0,0,.45);padding:3px 8px;letter-spacing:.04em;display:none}`;
+function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
+function build(){if(st.el)return st.el;const ov=el('div','hidden');ov.id='g3ov';const w=el('div','g3w');ov.appendChild(w);
+  const hd=el('div','g3hd');const h2=el('h2');h2.innerHTML='Graphics<small>DISPLAY · QUALITY · PICTURE</small>';const x=el('button','g3x','Close [Esc]');x.onclick=close;hd.appendChild(h2);hd.appendChild(x);w.appendChild(hd);
+  const pre=el('div','g3pre');pre.appendChild(el('span','lb','Preset'));st.preBtns={};
+  for(const p of['low','medium','high','ultra']){const b=el('button','',p);b.onclick=()=>setPreset(p);pre.appendChild(b);st.preBtns[p]=b}
+  st.cuEl=el('span','cu','');pre.appendChild(st.cuEl);w.appendChild(pre);
+  const bd=el('div','g3bd');const c1=el('div','g3col'),c2=el('div','g3col');bd.appendChild(c1);bd.appendChild(c2);w.appendChild(bd);
+  st.ctl={};let col=c1,secN=0;
+  for(const r of ROWS){if(r.sec){secN++;if(secN===3)col=c2;col.appendChild(el('div','g3sec',r.sec));continue}
+    const row=el('div','g3r'),nm=el('div','nm',r.l);if(r.h){const sm=el('small','',r.h);nm.appendChild(sm)}const ct=el('div','ct');row.appendChild(nm);row.appendChild(ct);col.appendChild(row);
+    if(r.t==='seg'){const sg=el('div','seg');const bs=[];for(const [v,lab] of r.o){const b=el('button','',lab);b.dataset.v=String(v);b.onclick=()=>setK(r.k,typeof v==='number'?v:v);sg.appendChild(b);bs.push(b)}ct.appendChild(sg);st.ctl[r.k]={r,bs}}
+    else if(r.t==='rng'){const i=document.createElement('input');i.type='range';i.min=r.min;i.max=r.max;i.step=r.step;const v=el('span','val','');i.oninput=()=>{setK(r.k,+i.value,true)};i.onchange=()=>save();
+      i.addEventListener('keydown',e=>e.stopPropagation());ct.appendChild(i);ct.appendChild(v);st.ctl[r.k]={r,i,v}}
+    else{const b=el('button','tog');b.onclick=()=>setK(r.k,!st.s[r.k]);ct.appendChild(b);st.ctl[r.k]={r,b}}}
+  const ft=el('div','g3ft');st.infoEl=el('span','inf','');const rs=el('button','','Reset');rs.onclick=()=>{const keep={fps:st.s.fps};st.s=Object.assign({},DEF,keep);apply();save();sync()};
+  const cl=el('button','','Done');cl.onclick=close;ft.appendChild(st.infoEl);ft.appendChild(rs);ft.appendChild(cl);w.appendChild(ft);
+  ov.addEventListener('mousedown',e=>{if(e.target===ov)close()});ov.addEventListener('click',e=>e.stopPropagation());ov.addEventListener('wheel',e=>e.stopPropagation(),{passive:true});
+  document.body.appendChild(ov);st.el=ov;sync();return ov}
+function sync(){if(!st.el)return;const s=st.s;for(const p in st.preBtns)st.preBtns[p].classList.toggle('on',s.preset===p);st.cuEl.textContent=s.preset==='custom'?'Custom':'';
+  for(const k in st.ctl){const c=st.ctl[k],v=s[k];
+    if(c.bs)for(const b of c.bs){b.classList.toggle('on',b.dataset.v===String(v));b.disabled=(k==='aa'&&b.dataset.v==='msaa'&&!(GFX&&(GFX.ms||!GFX.tried)))||(k==='aniso'&&+b.dataset.v>maxAni())}
+    if(c.i){if(+c.i.value!==v)c.i.value=v;c.v.textContent=c.r.f?c.r.f(v):v}
+    if(c.b)c.b.classList.toggle('on',!!v)}
+  const pp=s.pp&&!POSTFX.failed;for(const k of['bloom','grade','sharpen','grain','sharpAmt','aa']){const c=st.ctl[k];if(c){const row=(c.b||c.i||c.bs[0]).closest('.g3r');if(row)row.style.opacity=pp?1:.45}}
+  fpsDraw()}
+function setK(k,v,live){const s=st.s;if(s[k]===v&&!live)return;s[k]=v;if(PKEYS.indexOf(k)>=0&&!NOPRESET.has(k))s.preset='custom';
+  if(k==='res'&&!live)s.scale=100;apply(k);if(!live)save();sync()}
+function setPreset(p){const P0=PRESETS[p];if(!P0)return;Object.assign(st.s,P0,{preset:p});apply();save();sync()}
+function open(){try{build()}catch(e){console.warn('[gfx3] panel',e);return}sync();st.open=true;st.el.classList.remove('hidden');
+  try{if(S&&S.active){S.active=false;mouseL=false;if(document.pointerLockElement)document.exitPointerLock()}}catch(e){}
+  try{const p=document.getElementById('pause');if(p)p.classList.add('hidden')}catch(e){}}
+function close(){if(!st.open)return;st.open=false;if(st.el)st.el.classList.add('hidden');save();
+  try{if(S&&inGame()&&P&&P.alive&&!S.active&&typeof pause==='function')pause()}catch(e){}}
+try{const sty=document.createElement('style');sty.textContent=CSS;document.head.appendChild(sty);const f=document.createElement('div');f.id='g3fps';document.body.appendChild(f);st.fpsEl=f}catch(e){}
+addEventListener('keydown',e=>{if(!st.open)return;if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();close();return}
+  if(e.target&&e.target.tagName==='INPUT')return;e.stopImmediatePropagation()},true);
+if(typeof anyOpen==='function'){const _ao=anyOpen;anyOpen=function(){return st.open||_ao.apply(this,arguments)}}
+if(typeof closeAll==='function'){const _ca=closeAll;closeAll=function(){if(st.open){st.open=false;if(st.el)st.el.classList.add('hidden');save()}return _ca.apply(this,arguments)}}
+if(typeof gfxCycle==='function'){const _gc=gfxCycle;gfxCycle=function(){const r=_gc.apply(this,arguments);try{st.s.pp=!!POSTFX.enabled;st.s.q=POSTFX.quality==='low'?'low':'high';st.s.preset='custom';save();sync()}catch(e){}return r}}
+// pause screen: "Graphics" button (only if nobody added one), the old cycle button is folded into the panel
+function pauseBtn(){try{const act=document.querySelector('#pause .card .actions');if(!act)return;const old=document.getElementById('pGfx');if(old)old.style.display='none';
+  if(document.getElementById('pGfxS'))return;for(const b of act.querySelectorAll('button'))if(/^\s*graphics\s*$/i.test(b.textContent||''))return;
+  const b=document.createElement('button');b.className='btn gray';b.id='pGfxS';b.textContent='Graphics';b.title='Resolution, anti-aliasing, shadows, view distance, brightness...';
+  b.onclick=e=>{e.stopPropagation();open()};act.insertBefore(b,act.firstChild)}catch(e){}}
+pauseBtn();
+/* ---------------- init ---------------- */
+load();applyPost();try{applyPR()}catch(e){}if(st.fpsEl)st.fpsEl.style.display=st.s.fps?'block':'none';save();
+// public API on the gfx module's existing GFXS object (a const there; we only add methods)
+try{Object.assign(GFXS,{open,close,get:()=>Object.assign({},st.s),set:(k,v)=>{if(k in DEF){setK(k,v);return true}return false},preset:setPreset,isOpen:()=>st.open,info})}catch(e){console.warn('[gfx3] api',e)}
+return{st,open,close,apply,applyTex,applyGrass,effScale,PRESETS}})();
+
+/* ================= CRAFT: STARTING KIT, SCAVENGED PARTS AND BLUEPRINTS ================= */
+// craft module (wave 4). Wraps and hooks only, no patches.
+// · Starting kit: every new character and every respawn after death gets a Nailed Plank, a Stone Hatchet, a Stone Pickaxe,
+//   5 bandages, the rock and the torch, all on the hotbar. The kit is given once per life: kit items are not dropped in the
+//   death backpack (like the rock and torch), so dying never duplicates them. Continue (saves module) restores the saved
+//   inventory over the fresh kit, so loading never duplicates it either.
+// · Scavenged parts: electronics, springs, copper wire, fuses and rags join the items module's duct tape, nails, alcohol,
+//   batteries and chemicals plus the core metal pipes, blades and gears. Junk (radios, clocks, phones, toasters) drops in
+//   town and is dismantled by hand (inventory) or recycled at a recycler. rollLoot() is wrapped so every container kind,
+//   infected body, barrel, crate, supply drop and lockpick bonus roll can also give parts and blueprint schematics.
+// · BPX blueprint system (API below): ~30 blueprints in Melee / Ranged / Throwables / Gear / Upgrades. Learned from
+//   schematics found in loot, story rewards, Mags the trader (3 schematics a day) and skill levels. Crafting goes through the
+//   core crafting queue (S.queue): weapons used as parts keep their condition (items-module durability copies), cancelling
+//   refunds the same copies. Elemental weapons reuse the items module's mods (nail_wrap / shock_coil / fire_kit /
+//   toxin_vial) so hits use the existing bleed / shock / burn / toxin effects. Special arrows use applyStatus/explode.
+// · Weapon upgrades are stored on the weapon's durability copy (P.ixDur[id][i].cu): e Honed Edge, g Grip Wrap, b Steel Bands.
+// · Saves: S.crBp (auto-saved with S) plus ch.ext.craft {bps, ammo, needKit}.
+// Public API: BPX.list() · BPX.craft(id[,n]) → bool · BPX.learn(id) → bool · BPX.known(id) · BPX.cats · BPX.open()
+//             crGiveKit() · crIcon(itemId) → inline SVG string
+const CR={needKit:false,stim:0,ammo:null,xbAm:'arrow',lvT:0,errs:{},kitTick:0};
+const CR_KIT={nailed_plank:1,stone_hatchet:1,stone_pickaxe:1,bandage:5};
+const CR_HOT=['nailed_plank','stone_hatchet','stone_pickaxe','bandage','torch','rock'];
+function crErr(k,e){if(CR.errs[k])return;CR.errs[k]=1;try{console.warn('craft: '+k,e)}catch(_){}}
+const crPerk=id=>{try{return typeof hasPerk==='function'&&!!hasPerk(id)}catch(e){return false}};
+const crInvOpen=()=>{try{const el=$('#inv');return !!el&&!el.classList.contains('hidden')}catch(e){return false}};
+const crEsc=s=>String(s==null?'':s).replace(/[<>&"']/g,c=>'&#'+c.charCodeAt(0)+';');
+
+/* ---------- icons (24×24 stroke glyphs) ---------- */
+const CR_ICO={
+ nail:'M6 4h8M10 4v13l-1 3M10 17l1 3',tape:'M12 5a7 7 0 1 0 .01 0zM12 9a3 3 0 1 0 .01 0zM18 15l4 1',chip:'M7 7h10v10H7zM10 4v3M14 4v3M10 17v3M14 17v3M4 10h3M4 14h3M17 10h3M17 14h3M10 10h4v4h-4z',
+ spring:'M8 3h8M8 21h8M8 5l8 2-8 2 8 2-8 2 8 2-8 2 8 2',wire:'M3 17c3 0 3-10 6-10s3 10 6 10 3-10 6-10',fuse:'M8 8h8v8H8zM3 12h5M16 12h5M10 12h4',
+ rag:'M5 6c3-2 4 2 7 0s4-2 7 0v12c-3 2-4-2-7 0s-4 2-7 0z',battery:'M7 6h10v15H7zM10 3h4v3M12 10v6M9 13h6',bottle:'M10 3h4v4l2 3v11H8V10l2-3zM8 14h8',
+ flask:'M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M7 15h10',gear:'M12 8a4 4 0 1 0 .01 0zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2',
+ blade:'M4 20l3-3M7 17L18 4l2 2L9 19z',pipe:'M4 15L15 4l5 5L9 20zM7 12l5 5',radio:'M4 9h16v11H4zM7 9l9-5M9 12a2.5 2.5 0 1 0 .01 0zM14 13h3M14 16h3',
+ clock:'M12 5a7 7 0 1 0 .01 0zM12 8v4l3 2M7 3L4 5M17 3l3 2',phone:'M8 3h8v18H8zM11 18h2M8 6h8',toaster:'M4 10a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v9H4zM9 6V3M15 6V3M4 14h16',
+ note:'M6 3h9l3 3v15H6zM9 9h6M9 13h6M9 17h4',plank:'M5 19L17 4l3 2L8 21zM11 10l4 1M9 13l4 1M13 7l3 0',bat:'M4 20l2-2M6 18L18 5a2 2 0 0 1 3 3L9 20z',
+ axe:'M5 21L15 8M12 5l5-2 4 4-2 5-5-2z',cleaver:'M4 20l4-4M8 16l2-2M10 14V4h10v6a4 4 0 0 1-4 4z',saw:'M4 20l8-8M15 3a6 6 0 1 0 .01 0zM15 6.5a2.5 2.5 0 1 0 .01 0z',
+ hammer:'M6 20l8-8M10 4h9v6h-9z',baton:'M5 20L16 6M14 4l4 4M10 9l3 3M7 13l3 3',xbow:'M3 12h18M12 5v15M5 6c4 2 4 10 0 12M19 6c-4 2-4 10 0 12',
+ arrow:'M4 20L20 4M14 4h6v6M4 20l1-5M4 20l5-1',grenade:'M12 9a6 6 0 1 0 .01 0zM10 4h4v5h-4zM14 5l4-2',bomb:'M8 8h8v12H8zM12 8V4l4-1M8 12h8M8 16h8',
+ pill:'M8 16L16 8a3 3 0 0 0-4-4L4 12a3 3 0 0 0 4 4zM8 8l4 4',shot:'M14 3l7 7M17 6l-9 9-3 1 1-3 9-9M5 19l-2 2',kit:'M14 6a4 4 0 0 0 5 5l-9 9a2 2 0 0 1-3-3l9-9a4 4 0 0 0-2-2z',
+ edge:'M3 15h18v4H3zM6 15l8-10 3 2-6 8',grip:'M8 3v18M16 3v18M8 6l8 3M8 10l8 3M8 14l8 3M8 18l8 3',bands:'M4 8h16v3H4zM4 13h16v3H4zM7 8v8M17 8v8',
+ flare:'M9 21l6-6M13 11l-4 4 3 3 4-4zM15 9l4-4M17 3l1 3 3 1',pick:'M4 20l10-10M14 10l3-6 3 3-6 3',cross:'M4 7h16v13H4zM9 7V4h6v3M12 10v7M8.5 13.5h7',
+ flash:'M8 3h8v6l-2 2v10h-4V11L8 9zM12 13v3'};
+function crIcon(id){const it=ITEMS[id];if(!it)return'';const k=it.ico||({Material:'chip',Junk:'gear',Medical:'cross',Throwable:'grenade',Ammo:'arrow',Weapon:'blade',Tool:'kit',Blueprint:'note'}[it.cat]||'gear');
+  const d=CR_ICO[k]||CR_ICO.gear;return `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true"><path d="${d}" fill="none" stroke="${it.c||'#ddd'}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`}
+{const css=document.createElement('style');css.textContent=`
+.sw.cri{background:rgba(10,10,9,.55)!important;display:flex;align-items:center;justify-content:center;overflow:hidden;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.slot .sw.cri{height:30px}.hslot .sw.cri{height:20px;width:30px}.sw.cri svg{height:100%;width:auto;max-width:100%}
+.crrec .cri{width:30px;height:30px;flex:0 0 30px}.crrec .nm small{display:block}.crlock{opacity:.62}.crcat{margin:8px 0 4px;color:#cfc7b8;font-size:11px;letter-spacing:.12em;text-transform:uppercase}
+.crbpx summary{cursor:pointer;color:var(--dim);font-size:12.5px;margin:6px 0}.crup{display:inline-block;font-size:10.5px;padding:1px 5px;margin:2px 4px 0 0;background:rgba(127,200,120,.14);color:#a4c35a}
+.crnote{color:#8fdcff}`;document.head.appendChild(css)}
+
+/* ---------- scavenged parts and junk ---------- */
+Object.assign(ITEMS,{
+ electronics:{n:'Electronics',c:'#5fc48a',cat:'Material',ico:'chip',d:'A scorched circuit board with a few chips that still work.',f:'City cabinets, car trunks, toolboxes, crates and infected bodies. Dismantle busted radios and dead phones.',u:'Shock weapons, shock arrows, shock grenades and the stun baton.'},
+ spring:{n:'Springs',c:'#cfc8ae',cat:'Material',ico:'spring',d:'Coiled steel springs pulled out of mattresses, clocks and car seats.',f:'Toolboxes, car trunks, town loot. Dismantle wind-up clocks and toasters.',u:'Saw-blade pipes, crossbow upgrades, grip wraps and stamina shots.'},
+ wire:{n:'Copper Wire',c:'#d38a4e',cat:'Material',ico:'wire',d:'A tangle of copper wire stripped from walls and appliances.',f:'Town and city loot, toolboxes, car trunks. Dismantle radios, phones and toasters.',u:'Shock gear, spiked bats, steel bands and arrows.'},
+ fuse:{n:'Fuses',c:'#e07a4a',cat:'Material',ico:'fuse',d:'Old ceramic fuses. Packed with powder they make a decent detonator.',f:'Cabinets, car trunks, toolboxes. Dismantle busted radios.',u:'Nail bombs, blast arrows and the Ember Axe.'},
+ rags:{n:'Rags',c:'#b8a98e',cat:'Material',ico:'rag',d:'Torn cloth, oily and dirty. Burns well and binds better.',f:'Everywhere: cabinets, barrels, infected bodies.',u:'Fire arrows, toxin arrows, grip wraps and fire weapons.'},
+ busted_radio:{n:'Busted Radio',c:'#8a8272',cat:'Junk',ico:'radio',d:'A dead transistor radio. The guts are still worth something.',f:'Town and city cabinets and shelves.',u:'Dismantle it in the inventory or recycle it: electronics, copper wire and a fuse.'},
+ wind_clock:{n:'Wind-up Clock',c:'#b39a62',cat:'Junk',ico:'clock',d:'A brass alarm clock frozen at the hour it all went wrong.',f:'Town cabinets, infected bodies.',u:'Dismantle or recycle: springs and gears.'},
+ dead_phone:{n:'Dead Phone',c:'#7a8794',cat:'Junk',ico:'phone',d:'A cracked phone. No signal, no charge, still useful.',f:'Infected bodies, cabinets, car trunks.',u:'Dismantle or recycle: electronics and copper wire.'},
+ old_toaster:{n:'Rusty Toaster',c:'#9aa0a6',cat:'Junk',ico:'toaster',d:'Heavy, rusty and full of heating wire.',f:'Town kitchens, toolboxes and car trunks.',u:'Dismantle or recycle: copper wire, springs and metal fragments.'},
+});
+const CR_JUNK={busted_radio:{electronics:1,wire:2,fuse:1},wind_clock:{spring:2,gears:1},dead_phone:{electronics:1,wire:1},old_toaster:{wire:2,spring:1,metal_frag:10}};
+const CR_PARTS=['electronics','spring','wire','fuse','rags'];
+try{if(typeof RECYCLE!=='undefined')for(const [k,v] of Object.entries(CR_JUNK))RECYCLE[k]=Object.assign({scrap:2},v)}catch(e){crErr('recycle',e)}
+try{if(typeof IX_MATS!=='undefined'&&Array.isArray(IX_MATS))for(const k of CR_PARTS)if(!IX_MATS.includes(k))IX_MATS.push(k)}catch(e){}
+// icons for the existing scavenged parts and gear
+{const ic={nails:'nail',duct_tape:'tape',battery:'battery',alcohol:'bottle',chemicals:'flask',metal_pipe:'pipe',gears:'gear',metal_blade:'blade',sheet_metal:'bands',
+  molotov:'bottle',firecracker:'bomb',pipe_bomb:'bomb',uv_flare:'flare',lockpick:'pick',adv_lockpick:'pick',medkit:'cross',bandage:'rag',uv_flashlight:'flash',
+  baseball_bat:'bat',machete:'blade',lead_pipe:'pipe',fire_axe:'axe',sledgehammer:'hammer',katana:'blade',crossbow:'xbow',arrow:'arrow'};
+ for(const [k,v] of Object.entries(ic))if(ITEMS[k]&&!ITEMS[k].ico)ITEMS[k].ico=v}
+
+/* ---------- melee weapons (items-module style: durability, stamina, mods) ---------- */
+const CR_HEAD={nailed_plank:{y:.4,r:.035},cr_cleaver:{y:.2,r:.03,blade:1},cr_saw_pipe:{y:.36,r:.02},cr_wrecker:{y:.56,r:.024}};
+const CR_BUILD={
+ nailed_plank(g){g.add(box(.075,.62,.024,IXM.wood,0,.22,0));g.add(box(.08,.15,.03,IXM.tape,0,-.03,0));g.add(box(.077,.02,.026,IXM.rust,0,.44,0));
+   const N=[[-.02,.31,1],[.018,.35,-1],[-.01,.39,1],[.024,.43,1],[-.022,.46,-1],[.006,.49,1],[.02,.27,-1],[-.016,.51,-1]];
+   for(const [x,y,s] of N){const n=ixC(.0035,.0035,.075,IXM.nail,0,0,0,4);n.rotation.x=Math.PI/2;n.position.set(x,y,s*.03);g.add(n)}
+   for(const y of[.36,.47]){const n=ixC(.003,.003,.06,IXM.nail,0,0,0,4);n.rotation.z=Math.PI/2;n.position.set(.05,y,0);g.add(n)}},
+ cr_cleaver(g){g.add(ixC(.014,.016,.17,IXM.dark,0,0,0,8));for(const y of[-.04,.03])g.add(box(.03,.006,.006,IXM.nail,0,y,0));g.add(box(.05,.014,.03,IXM.dsteel,0,.09,0));
+   const b=ixBlade([[-.006,0],[.1,0],[.105,.16],[.1,.2],[-.006,.2]],.008,[IXM.steel,IXM.edge]);b.position.set(0,.095,.006);g.add(b);
+   const h=ixC(.008,.008,.012,IXM.dark,0,0,0,8);h.rotation.x=Math.PI/2;h.position.set(0,.27,-.07);g.add(h)},
+ cr_saw_pipe(g){g.add(ixC(.019,.019,.62,IXM.pipe,0,.21,0,9));g.add(ixC(.0235,.0235,.17,IXM.tape,0,-.005,0,9));g.add(ixC(.022,.022,.05,IXM.tape,0,.44,0,9));
+   const d=new THREE.Mesh(new THREE.CylinderGeometry(.085,.085,.005,22),IXM.steel);d.rotation.x=Math.PI/2;d.position.set(0,.47,-.05);g.add(d);
+   const e=new THREE.Mesh(new THREE.TorusGeometry(.085,.006,4,22),IXM.edge);e.position.set(0,.47,-.05);g.add(e);
+   const hb=ixC(.016,.016,.03,IXM.dsteel,0,0,0,8);hb.rotation.x=Math.PI/2;hb.position.set(0,.47,-.05);g.add(hb);
+   for(let i=0;i<10;i++){const a=i/10*Math.PI*2;const t=box(.012,.012,.006,IXM.edge,0,.47+Math.sin(a)*.094,-.05+Math.cos(a)*.094);t.rotation.x=a;g.add(t)}},
+ cr_wrecker(g){g.add(ixC(.021,.025,.8,IXM.pipe,0,.29,0,8));g.add(ixC(.027,.027,.17,IXM.rubber,0,-.01,0,8));g.add(ixC(.024,.024,.04,IXM.tape,0,.5,0,8));
+   g.add(box(.11,.1,.3,IXM.dsteel,0,.72,0));for(const s of[-1,1])g.add(box(.118,.108,.02,IXM.rust,0,.72,s*.1));
+   for(const s of[-1,1]){const c=new THREE.Mesh(new THREE.ConeGeometry(.03,.06,6),IXM.steel);c.rotation.x=s*Math.PI/2;c.position.set(0,.72,s*.18);g.add(c)}},
+};
+Object.assign(IX_BUILD,CR_BUILD);Object.assign(IX_HEAD,CR_HEAD);
+const CR_TE={nailed_plank:[7,4,.5],cr_cleaver:[8,2,1.25],cr_toxic_cleaver:[8,2,1.25],cr_spiked_bat:[5,5,.5],cr_firebrand_bat:[5,5,.5],cr_saw_pipe:[16,6,1],cr_stun_baton:[5,8,.5],
+ cr_volt_machete:[14,4,1.1],cr_ember_axe:[32,12,.9],cr_wrecker:[6,34,.6]};
+function crWeapon(id,o){const w={n:o.n,c:o.c,dmg:o.dmg,reach:o.reach,rate:o.rate,stam:o.stam,dmax:o.dmax,knock:o.knock,sharp:o.sharp?1:0,two:o.two?1:0,style:o.style||'swing',tilt:o.tilt||[-.5,.15,0],vmb:o.vmb||[.3,-.3,-.24],d:o.d,f:o.f||''};
+  if(o.aoe)w.aoe=o.aoe;IX_W[id]=w;const M0=o.mod&&IX_MODS[o.mod];
+  ITEMS[id]={n:o.n,c:o.c,cat:'Weapon',hot:1,ico:o.ico,melee:{dmg:w.dmg,reach:w.reach,rate:w.rate},stam:w.stam,dmax:w.dmax,ixW:w,ixBase:o.base||id,style:w.style,twoHand:!!w.two,crProc:o.proc||null,
+    d:o.d,f:o.f||'Craft from its blueprint.',u:`${w.dmg} damage · ${w.sharp?'sharp':'blunt'} · ${(1/w.rate).toFixed(1)} swings/s · ${w.stam} stamina a swing${M0?' · '+M0.eff.toLowerCase():''}${o.proc?' · '+o.proc.txt:''}. Wears out — repair it in the inventory.`,onUse:ixMeleeUse};
+  if(o.mod)ITEMS[id].mod=o.mod;VMB[id]=w.vmb;
+  const te=CR_TE[id];if(te&&typeof TOOLEFF!=='undefined'){TOOLEFF.tree[id]=te[0];TOOLEFF.node[id]=te[1];TOOLEFF.corpse[id]=te[2]}
+  try{if(typeof WPW!=='undefined'&&WPW[o.base||id]===undefined)WPW[o.base||id]=o.wt!==undefined?o.wt:.5}catch(e){}}
+crWeapon('nailed_plank',{n:'Nailed Plank',c:'#a07a48',ico:'plank',dmg:18,reach:2.55,rate:.62,stam:7,dmax:90,knock:2.5,proc:{st:'bleed',ch:.3,secs:4,txt:'30% chance to cause bleeding'},wt:.4,
+  d:'A fence plank with a fistful of nails hammered through the end. Crude, but every survivor starts somewhere.',f:'Starting kit. Craft: 60 wood + 4 nails.'});
+crWeapon('cr_cleaver',{n:'Butcher\'s Cleaver',c:'#c2cbd0',ico:'cleaver',dmg:27,reach:2.35,rate:.52,stam:7,dmax:85,knock:1.5,sharp:1,tilt:[-.6,.4,0],proc:{st:'bleed',ch:.2,secs:3,txt:'20% chance to cause bleeding'},wt:.25,
+  d:'A heavy kitchen cleaver with a riveted grip. Fast, short and nasty — and it butchers carcasses quickly.'});
+crWeapon('cr_toxic_cleaver',{n:'Toxic Cleaver',c:'#8fe05a',ico:'cleaver',base:'cr_cleaver',mod:'toxin_vial',dmg:30,reach:2.35,rate:.52,stam:7,dmax:95,knock:1.5,sharp:1,tilt:[-.6,.4,0],
+  d:'A cleaver with a dripping chemical vial taped to the spine. Every cut poisons and slows.'});
+crWeapon('cr_spiked_bat',{n:'Spiked Bat',c:'#d0b07a',ico:'bat',base:'baseball_bat',mod:'nail_wrap',dmg:31,reach:2.75,rate:.66,stam:9,dmax:90,knock:4.5,two:1,tilt:[-.5,.15,0],vmb:[.31,-.31,-.23],
+  d:'A baseball bat bristling with nails and barbed wire. Every hit tears and bleeds.'});
+crWeapon('cr_firebrand_bat',{n:'Firebrand Bat',c:'#ff9a4a',ico:'bat',base:'baseball_bat',mod:'fire_kit',dmg:28,reach:2.75,rate:.66,stam:9,dmax:80,knock:4.5,two:1,tilt:[-.5,.15,0],vmb:[.31,-.31,-.23],
+  d:'A bat wrapped in fuel-soaked rags with a wick. It sets whatever it hits on fire.'});
+crWeapon('cr_saw_pipe',{n:'Saw-blade Pipe',c:'#b4bcc0',ico:'saw',dmg:34,reach:2.6,rate:.7,stam:10,dmax:130,knock:2.5,sharp:1,tilt:[-.5,.1,0],proc:{st:'bleed',ch:.45,secs:6,txt:'45% chance to cause heavy bleeding'},wt:.65,
+  d:'A circular saw blade bolted to the end of a lead pipe. It rips rather than cuts.'});
+crWeapon('cr_stun_baton',{n:'Stun Baton',c:'#6fd0ff',ico:'baton',base:'lead_pipe',mod:'shock_coil',dmg:22,reach:2.45,rate:.55,stam:7,dmax:120,knock:3,tilt:[-.5,.1,0],
+  d:'A pipe wound with copper coil and wired to a battery. Every hit stuns and arcs to nearby enemies.'});
+crWeapon('cr_volt_machete',{n:'Volt Machete',c:'#8fdcff',ico:'blade',base:'machete',mod:'shock_coil',dmg:32,reach:2.55,rate:.5,stam:7,dmax:95,knock:1.4,sharp:1,tilt:[-.6,.45,0],vmb:[.3,-.3,-.24],
+  d:'A machete with a battery pack and coil on the blade. Fast cuts that stun and arc.'});
+crWeapon('cr_ember_axe',{n:'Ember Axe',c:'#ff7a3a',ico:'axe',base:'fire_axe',mod:'fire_kit',dmg:47,reach:2.7,rate:.9,stam:13,dmax:115,knock:3.5,sharp:1,two:1,tilt:[-.55,.35,0],vmb:[.31,-.32,-.22],
+  d:'A fire axe with a fuel canister and wick. Brutal damage that leaves its victims burning.'});
+crWeapon('cr_wrecker',{n:'Wrecker Sledge',c:'#6e767c',ico:'hammer',dmg:70,reach:2.85,rate:1.35,stam:21,dmax:170,knock:9,two:1,style:'slam',tilt:[-.38,.1,0],vmb:[.32,-.36,-.22],aoe:2.2,wt:1,
+  d:'A steel-capped pipe sledge with spiked ends. Crushes a whole cluster of infected in one blow — very slow, very tiring.'});
+const CR_WEAPONS=Object.keys(CR_TE);
+
+/* ---------- ranged: heavy crossbow and special arrows ---------- */
+ITEMS.cr_heavy_xbow={n:'Bolt Thrower',c:'#5a4c3e',cat:'Weapon',hot:1,ico:'xbow',ranged:{dmg:72,speed:78,rate:1.9,ammo:'arrow',xbow:1},dmax:420,
+  d:'A crossbow rebuilt with car springs and a geared winch. Hits much harder and flies flatter than the plain crossbow.',f:'Craft from its blueprint at a Workbench.',u:'Right click to aim, left click to fire. Shoots Wooden Arrows or any special arrows you nock.'};
+const CR_ARROW={arrow_fire:{n:'Fire Arrow',c:'#ff8a3a',st:'burn',secs:6,mul:.95,d:'A rag-wrapped, alcohol-soaked arrowhead. Sets the target on fire.'},
+ arrow_shock:{n:'Shock Arrow',c:'#7fd8ff',st:'shock',secs:2.8,mul:.9,d:'A battery cell wired to the tip. Stuns the target and arcs to one more.'},
+ arrow_toxin:{n:'Toxin Arrow',c:'#a8f070',st:'toxin',secs:8,mul:.9,d:'A chemical-soaked rag on the tip. Poisons and slows.'},
+ arrow_blast:{n:'Blast Arrow',c:'#e0624d',st:null,mul:.6,d:'A powder charge with a fuse cap. Explodes on impact.'}};
+for(const [id,A] of Object.entries(CR_ARROW))ITEMS[id]={n:A.n,c:A.c,cat:'Ammo',hot:1,ico:'arrow',crArrow:1,d:A.d,f:'Craft from its blueprint.',u:'Select it and left click (or use the inventory button) to nock it: your bows and crossbows shoot these first until they run out. Spent arrows can be picked up as plain Wooden Arrows.',onUse:crNock};
+const CR_AMAT={};try{for(const [id,A] of Object.entries(CR_ARROW))CR_AMAT[id]=M(A.c,{roughness:.5,emissive:col(A.c),emissiveIntensity:.55})}catch(e){crErr('amat',e)}
+
+/* ---------- throwables (items-module throw system) ---------- */
+IX_T.shock_grenade={n:'Shock Grenade',c:'#6fd0ff',r:.04,ring:5,ringC:0x8fdcff,d:'A battery bank with a coil and a timer. Discharges 1.8 s after the throw: everything within 5 m is shocked and stunned.',f:'Craft from its blueprint.',u:'Hold left click to aim, release to throw.'};
+IX_T.nail_bomb={n:'Nail Bomb',c:'#9aa0a6',r:.045,ring:5,ringC:0xff7040,d:'A taped can of powder and nails. Explodes 2.2 s after the throw and makes everything nearby bleed.',f:'Craft from its blueprint.',u:'Hold left click to aim, release to throw — and get clear.'};
+function crThrowModel(ty){const g=new THREE.Group();const tip=new THREE.Object3D();tip.name='tip';
+  if(ty==='shock_grenade'){g.add(ixC(.028,.028,.12,IXM.batt,0,.06,0,10));for(let i=0;i<4;i++){const c=new THREE.Mesh(new THREE.TorusGeometry(.031,.004,4,14),IXM.copper);c.rotation.x=Math.PI/2;c.position.y=.03+i*.022;g.add(c)}
+    g.add(ixC(.02,.02,.02,IXM.dsteel,0,.13,0,8));tip.position.y=.15}
+  else{g.add(ixC(.035,.035,.11,IXM.pipe,0,.055,0,10));g.add(ixC(.037,.037,.035,IXM.tape,0,.055,0,10));
+    for(let i=0;i<8;i++){const a=i*.8,n=ixC(.0028,.0028,.05,IXM.nail,0,0,0,4);n.rotation.z=Math.PI/2;n.rotation.y=a;n.position.set(Math.cos(a)*.04,.02+(i%3)*.035,-Math.sin(a)*.04);g.add(n)}
+    const fz=ixC(.003,.003,.06,IXM.fuse,0,.14,0,4);fz.rotation.z=.35;g.add(fz);tip.position.set(-.01,.17,0)}
+  g.add(tip);return g}
+for(const ty of['shock_grenade','nail_bomb']){const T=IX_T[ty];IX_TPL[ty]=crThrowModel(ty);
+  ITEMS[ty]={n:T.n,c:T.c,cat:'Throwable',hot:1,ixThrow:1,ico:ty==='nail_bomb'?'bomb':'grenade',d:T.d,f:T.f,u:T.u,onUse:ixThrowUse,onSecondary:ixThrowCancel};VMB[ty]=[.27,-.29,-.3]}
+function crShockBurst(o){const R0=5,c={x:o.x,y:o.y+.25,z:o.z};ixSparks(c.x,c.y,c.z,'#9fe6ff',28,5,2,6,.4);ixPuff(c.x,c.y,c.z,'#cfeeff',.5,.8,.5,.4,2.6);sfx('ixzap',1,o);let n=0;
+  for(const t of ixFoesNear(o.x,o.z,R0)){if(!t||t.dead)continue;ixBolt(c,{x:t.x,y:(t.y||0)+1.1,z:t.z});
+    if(o.auth){const d=dist2(t.x,t.z,o.x,o.z);damageAny(t,Math.round(14+22*(1-d/R0)),o.src||'player',{wname:'Shock Grenade'});applyStatus(t,'shock',3.5,o.src||'player')}if(++n>=6)break}
+  if(o.auth)noise(o.x,o.z,45);if(P&&P.alive&&dist2(P.x,P.z,o.x,o.z)<2.6)applyStatus(P,'shock',1.2)}
+function crThrTick(o,dt){
+  if(o.ty==='shock_grenade'){o.snd-=dt;if(o.snd<=0){o.snd=.28;sfx('ixzap',.15,o)}if(o.t>=1.8){crShockBurst(o);ixRemoveThr(o);return false}}
+  else if(o.ty==='nail_bomb'){o.snd-=dt;if(o.snd<=0){o.snd=.3;sfx('ixfuse',.35,o)}
+    if(o.t>=2.2){const p={x:o.x,y:o.y+.1,z:o.z};explode(p,5,85,o.src,{net:false,auth:o.auth,wname:'Nail Bomb'});ixSparks(p.x,p.y+.1,p.z,'#e0e4e8',18,6,2,9,.4,.03);
+      if(o.auth)for(const t of ixFoesNear(o.x,o.z,6))if(t&&!t.dead)applyStatus(t,'bleed',8,o.src||'player');ixRemoveThr(o);return false}}
+  return true}
+{const _tt=ixThrTick;ixThrTick=function(o,dt){const r=_tt.call(this,o,dt);if(!r||!o||o.dead)return r;if(o.ty==='shock_grenade'||o.ty==='nail_bomb'){try{return crThrTick(o,dt)}catch(e){crErr('thr',e);ixRemoveThr(o);return false}}return r}}
+
+/* ---------- gear, consumables and upgrade kits ---------- */
+Object.assign(ITEMS,{
+ painkillers:{n:'Painkillers',c:'#e8e0f0',cat:'Medical',hot:1,ico:'pill',heal:10,regen:30,d:'A strip of homemade painkillers. Takes the edge off and keeps you going.',f:'Craft from its blueprint. Sometimes in cabinets.',u:'Left click: +10 HP now and +30 over time, stops bleeding.'},
+ stamina_shot:{n:'Stamina Shot',c:'#f0c84a',cat:'Medical',hot:1,ico:'shot',d:'A syringe of stimulants cooked from chemicals and spirits.',f:'Craft from its blueprint.',u:'Left click: instantly refills stamina and makes it recover very fast for 25 seconds.',onUse:crStimUse},
+ repair_kit:{n:'Repair Kit',c:'#d8b24a',cat:'Tool',hot:1,ico:'kit',d:'Tape, nails, scrap plates and a file in a tin.',f:'Craft from its blueprint. Sometimes in toolboxes.',u:'Left click: fully repairs the most worn tool or weapon on your hotbar, without using up a field repair.',onUse:crRepairKitUse},
+ up_edge:{n:'Honed Edge Kit',c:'#e8eef4',cat:'Upgrade',ico:'edge',d:'A whetstone and a strip of sharpened steel. Permanently adds 18% damage to one melee weapon.',f:'Craft from its blueprint. Rare in supply drops.',u:'Select a melee weapon in the inventory and press Fit.'},
+ up_grip:{n:'Grip Wrap',c:'#c9a46a',cat:'Upgrade',ico:'grip',d:'Rags, tape and a spring shock absorber for a weapon handle.',f:'Craft from its blueprint.',u:'Select a melee weapon in the inventory and press Fit: 12% faster swings and 20% less stamina per swing.'},
+ up_bands:{n:'Steel Bands',c:'#9aa5a9',cat:'Upgrade',ico:'bands',d:'Riveted steel bands that reinforce a weapon head.',f:'Craft from its blueprint. Sometimes in toolboxes.',u:'Select a melee weapon in the inventory and press Fit: wears 40% slower and gains one extra field repair.'},
+ bpx_note:{n:'Blueprint Schematic',c:'#6fa8e8',cat:'Blueprint',hot:1,ico:'note',d:'A hand-drawn schematic torn from someone\'s notebook.',f:'Town and city containers, toolboxes, car trunks, crates, infected bodies and supply drops.',u:'Left click (or use the inventory button) to study it and learn a new blueprint.',onUse:crReadNote},
+});
+const CR_UP={up_edge:{f:'e',n:'Honed Edge'},up_grip:{f:'g',n:'Grip Wrap'},up_bands:{f:'b',n:'Steel Bands'}};
+for(const id of ['repair_kit','stamina_shot','painkillers','bpx_note'])VMB[id]=[.26,-.28,-.28];
+for(const id of Object.keys(CR_ARROW))VMB[id]=[.27,-.29,-.28];
+
+/* ---------- BPX: blueprint definitions ---------- */
+// core:1 = an existing recipe (always known, crafted through core craft()); otherwise crafted through crQueue().
+// tier: rarity for schematics/trader (1 common .. 3 rare). lvl: [tree, level] unlocks it automatically.
+const BPX_DEFS=[
+ {id:'bp_plank',out:'nailed_plank',cat:'Melee',parts:{wood:60,nails:4},time:6,known:1},
+ {id:'bp_cleaver',out:'cr_cleaver',cat:'Melee',parts:{metal_blade:1,wood:40,duct_tape:1},time:10,tier:1,lvl:['power',3]},
+ {id:'bp_spiked_bat',out:'cr_spiked_bat',cat:'Melee',parts:{baseball_bat:1,nails:12,wire:1,duct_tape:1},time:10,tier:1},
+ {id:'bp_firebrand_bat',out:'cr_firebrand_bat',cat:'Melee',parts:{baseball_bat:1,alcohol:1,rags:2,wire:1},time:10,tier:1},
+ {id:'bp_saw_pipe',out:'cr_saw_pipe',cat:'Melee',parts:{lead_pipe:1,metal_blade:1,gears:1,spring:1},time:14,tier:2,lvl:['power',7]},
+ {id:'bp_stun_baton',out:'cr_stun_baton',cat:'Melee',parts:{metal_pipe:1,battery:1,wire:2,electronics:1,duct_tape:1},time:14,tier:2},
+ {id:'bp_volt_machete',out:'cr_volt_machete',cat:'Melee',parts:{machete:1,battery:1,wire:2,electronics:1},time:14,tier:2},
+ {id:'bp_toxic_cleaver',out:'cr_toxic_cleaver',cat:'Melee',parts:{cr_cleaver:1,chemicals:2,duct_tape:1},time:12,tier:2},
+ {id:'bp_ember_axe',out:'cr_ember_axe',cat:'Melee',parts:{fire_axe:1,alcohol:2,rags:2,fuse:1},time:18,tier:3,wb:1},
+ {id:'bp_wrecker',out:'cr_wrecker',cat:'Melee',parts:{metal_pipe:2,sheet_metal:1,gears:1,duct_tape:2,metal_frag:60},time:24,tier:3,wb:1,lvl:['power',11]},
+ {id:'bp_heavy_xbow',out:'cr_heavy_xbow',cat:'Ranged',parts:{crossbow:1,spring:2,gears:1,metal_frag:40},time:30,tier:3,wb:1},
+ {id:'bp_arrow_fire',out:'arrow_fire',n:3,cat:'Ranged',parts:{arrow:3,rags:1,alcohol:1},time:6,tier:1},
+ {id:'bp_arrow_toxin',out:'arrow_toxin',n:3,cat:'Ranged',parts:{arrow:3,chemicals:1,rags:1},time:6,tier:1},
+ {id:'bp_arrow_shock',out:'arrow_shock',n:3,cat:'Ranged',parts:{arrow:3,battery:1,wire:1},time:8,tier:2},
+ {id:'bp_arrow_blast',out:'arrow_blast',n:2,cat:'Ranged',parts:{arrow:2,gunpowder:10,fuse:1,duct_tape:1},time:10,tier:3,wb:1},
+ {id:'bp_molotov',out:'molotov',cat:'Throwables',core:1},
+ {id:'bp_firecracker',out:'firecracker',cat:'Throwables',core:1},
+ {id:'bp_pipe_bomb',out:'pipe_bomb',cat:'Throwables',core:1},
+ {id:'bp_uv_flare',out:'uv_flare',cat:'Throwables',core:1},
+ {id:'bp_shock_grenade',out:'shock_grenade',cat:'Throwables',parts:{battery:1,electronics:1,wire:1,duct_tape:1},time:10,tier:2,lvl:['survivor',8]},
+ {id:'bp_nail_bomb',out:'nail_bomb',cat:'Throwables',parts:{nails:15,gunpowder:10,fuse:1,duct_tape:1},time:10,tier:2},
+ {id:'bp_medkit',out:'medkit',cat:'Gear',core:1},
+ {id:'bp_painkillers',out:'painkillers',n:2,cat:'Gear',parts:{chemicals:1,alcohol:1},time:6,tier:1,lvl:['survivor',2]},
+ {id:'bp_stamina_shot',out:'stamina_shot',cat:'Gear',parts:{chemicals:1,alcohol:1,spring:1},time:8,tier:2,lvl:['agility',5]},
+ {id:'bp_lockpick',out:'lockpick',cat:'Gear',core:1},
+ {id:'bp_uv_flashlight',out:'uv_flashlight',cat:'Gear',core:1},
+ {id:'bp_repair_kit',out:'repair_kit',cat:'Upgrades',parts:{duct_tape:2,nails:6,metal_frag:20},time:8,known:1},
+ {id:'bp_up_grip',out:'up_grip',cat:'Upgrades',parts:{duct_tape:2,rags:2,spring:1},time:8,tier:1,lvl:['agility',3]},
+ {id:'bp_up_edge',out:'up_edge',cat:'Upgrades',parts:{stone:50,metal_blade:1,duct_tape:1},time:10,tier:2,lvl:['power',5]},
+ {id:'bp_up_bands',out:'up_bands',cat:'Upgrades',parts:{metal_frag:40,nails:8,wire:2},time:10,tier:2,lvl:['survivor',5]},
+];
+const BPX_BY={};for(const d of BPX_DEFS)BPX_BY[d.id]=d;
+const BPX_CATS=['Melee','Ranged','Throwables','Gear','Upgrades'];
+function crRecipe(d){try{return typeof RECIPES!=='undefined'?RECIPES.find(r=>r.id===d.out&&!r.ixApp):null}catch(e){return null}}
+function crParts(d){if(d.core){const r=crRecipe(d);return r?r.cost:{}}return d.parts||{}}
+function crDefOK(d){if(!d||!ITEMS[d.out])return false;if(d.core&&!crRecipe(d))return false;for(const k of Object.keys(crParts(d)))if(!ITEMS[k])return false;return true}
+function crKnownList(){if(!S)return[];if(!Array.isArray(S.crBp))S.crBp=[];return S.crBp}
+function crKnown(d){if(!d)return false;if(d.core){const r=crRecipe(d);return !r||typeof bpKnown!=='function'||bpKnown(r)}return !!d.known||crKnownList().includes(d.id)}
+function crBlock(d,n){n=n>0?n:1;if(!crDefOK(d))return'Unavailable';if(!S||!P)return'Not in game';if(!crKnown(d))return'Blueprint not learned';
+  if(d.core){const r=crRecipe(d);return typeof craftBlock==='function'?craftBlock(r,n):null}
+  if(d.wb&&(typeof wbLevel!=='function'||wbLevel()<d.wb))return'Needs a Workbench nearby';
+  for(const [k,v] of Object.entries(crParts(d)))if(!has(k,v*n))return'Missing '+ITEMS[k].n;return null}
+function crName(d){const it=ITEMS[d.out];return it?it.n:d.out}
+function crHow(d){if(d.core)return'Basic recipe — always known.';if(d.known)return'Known from the start.';const o=[];
+  if(d.lvl)o.push(`reach ${d.lvl[0].charAt(0).toUpperCase()+d.lvl[0].slice(1)} level ${d.lvl[1]}`);o.push('read a Blueprint Schematic (loot)');o.push('buy it from Mags at Haven Camp');o.push('story rewards');return'Learn it: '+o.join(' · ')+'.'}
+function crQueue(d,n){const cost=crParts(d);const cap={};const ix=typeof IX!=='undefined'&&IX?IX:null;if(ix)ix.cap=cap;
+  try{for(const [k,v] of Object.entries(cost))take(k,v*n)}finally{if(ix)ix.cap=null}
+  const spd=typeof CRAFT_SPEED!=='undefined'&&CRAFT_SPEED>0?CRAFT_SPEED:3;const tm=(d.time||10)/spd;
+  const q={id:d.out,left:n,t:tm,time:tm,cost:Object.assign({},cost),out:d.n||1,crBp:d.id};if(Object.keys(cap).length)q.ixC=cap;
+  if(IX_T[d.out]&&crPerk('sv_crafter'))q.out*=2;S.queue.push(q);sfx('pick');
+  tip('cr_queue','Blueprint crafting','Blueprint crafts use the same queue as everything else (bottom right). Weapons you use as parts keep their condition, and cancelling gives back exactly what you put in.');return true}
+const BPX={cats:BPX_CATS,defs:BPX_DEFS,
+  list(){const out=[];for(const d of BPX_DEFS){if(!crDefOK(d))continue;const it=ITEMS[d.out],blk=crBlock(d,1);
+    out.push({id:d.id,name:it.n,cat:d.cat,desc:it.d,icon:crIcon(d.out),color:it.c,known:crKnown(d),canCraft:!blk,block:blk,parts:Object.assign({},crParts(d)),result:{id:d.out,n:d.core?((crRecipe(d)||{}).out||1):(d.n||1)},
+      wb:d.wb|0||((d.core&&(crRecipe(d)||{}).wb)|0),time:d.core?((crRecipe(d)||{}).time||5):(d.time||10),tier:d.tier||0,how:crHow(d)})}return out},
+  known(id){return crKnown(BPX_BY[id])},
+  learn(id,src){const d=BPX_BY[id];if(!d||!S||!crDefOK(d)||crKnown(d))return false;crKnownList().push(id);if(!SAV_RESTORING())crLearnFx(d,src);return true},
+  craft(id,n){try{n=Math.max(1,Math.floor(+n||1));const d=BPX_BY[id];if(!d||!S||!P||!P.alive)return false;const blk=crBlock(d,n);if(blk){feedMsg(blk);return false}
+    let ok;if(d.core){const l=S.queue.length;craft(d.out,n);ok=S.queue.length>l}else ok=crQueue(d,n);
+    if(ok&&crInvOpen())renderInv();return !!ok}catch(e){crErr('craft',e);return false}},
+  open(){try{if(!S||!P||!P.alive)return;if(!crInvOpen())toggleInv();setTimeout(()=>{try{const el=document.getElementById('crBpx');if(el&&el.scrollIntoView)el.scrollIntoView({block:'start'})}catch(e){}},30)}catch(e){crErr('open',e)}}};
+try{window.BPX=BPX}catch(e){}
+function SAV_RESTORING(){return typeof SAV!=='undefined'&&SAV&&!!SAV.restoring}
+function crLearnFx(d,src){const n=crName(d);sfx('ixlearn',.8);feedMsg('Blueprint learned: '+n);if(typeof ixXP==='function')ixXP('survivor',15,'blueprint');
+  if(typeof hudToast==='function'){try{hudToast('Blueprint learned · '+n,'info')}catch(e){}}
+  tip('cr_bp','Blueprint learned',`You can now craft <b>${crEsc(n)}</b>. Open the inventory (<b>Tab</b>) — it is in the <b>Blueprints</b> list${d.wb?' (stand next to a Workbench)':''}.`,true);
+  if(crInvOpen())renderInv()}
+// random unknown learnable blueprint: weights favour common ones for schematics and rare ones for story rewards
+function crLearnRandom(src,minTier){if(!S)return null;const pool=BPX_DEFS.filter(d=>!d.core&&!d.known&&crDefOK(d)&&!crKnown(d));if(!pool.length)return null;
+  let P0=pool.filter(d=>(d.tier||1)>=(minTier||1));if(!P0.length)P0=pool;const w=d=>src==='story'?(d.tier||1):(4-(d.tier||1));
+  let tot=0;for(const d of P0)tot+=w(d);let r=Math.random()*tot,pick0=P0[0];for(const d of P0){r-=w(d);if(r<=0){pick0=d;break}}BPX.learn(pick0.id,src);return pick0}
+
+/* ---------- fallback list in the crafting panel + inventory extras ---------- */
+function crPartsHtml(d,n){return Object.entries(crParts(d)).map(([k,v])=>`<span class="${has(k,v*(n||1))?'':'no'}">${v} ${crEsc(ITEMS[k].n)}</span>`).join('<br>')}
+function crRowHtml(d){const it=ITEMS[d.out],kn=crKnown(d),blk=kn?crBlock(d,1):null;const outN=d.core?((crRecipe(d)||{}).out||1):(d.n||1);
+  const tags=`${(d.wb||(d.core&&(crRecipe(d)||{}).wb))?'<span class="tag2">Workbench</span>':''}${d.core?'':`<span class="tag2 ${kn?'ok':'bad'}">${kn?'Blueprint ✓':'Locked'}</span>`}${it.mod&&IX_MODS[it.mod]?`<span class="tag2" style="color:${IX_MODS[it.mod].hc}">${IX_MODS[it.mod].tag}</span>`:''}`;
+  const sub=kn?(blk?`<span class="warn">${crEsc(blk)}</span>`:crEsc(it.d.length>86?it.d.slice(0,84)+'…':it.d)):crEsc(crHow(d));
+  return `<div class="recipe crrec ${kn?(blk?'dim':''):'crlock'}"><div class="sw cri">${crIcon(d.out)}</div><div class="nm"><b>${crEsc(it.n)}${outN>1?' ×'+outN:''}</b><small>${sub}</small><div>${tags}</div></div><div class="cost">${crPartsHtml(d)}</div>${kn?`<div style="display:flex;flex-direction:column;gap:3px"><button class="btn" ${blk?'disabled':''} onclick="BPX.craft('${d.id}')">Craft</button></div>`:''}</div>`}
+function crListHtml(){const defs=BPX_DEFS.filter(crDefOK);const kn=defs.filter(crKnown),lk=defs.filter(d=>!crKnown(d));let h=`<div class="sec" id="crBpx" style="margin:14px 0 4px">Blueprints · scavenged crafting</div><div class="lab" style="margin-bottom:4px">Known ${kn.length} / ${defs.length}. Find <b class="crnote">Blueprint Schematics</b> in town, buy them from Mags or level your skills to learn more.</div>`;
+  for(const c of BPX_CATS){const L=kn.filter(d=>d.cat===c);if(!L.length)continue;h+=`<div class="crcat">${c}</div>`+L.map(crRowHtml).join('')}
+  if(lk.length)h+=`<details class="crbpx"><summary>Locked blueprints (${lk.length})</summary>${lk.map(crRowHtml).join('')}</details>`;return h}
+function crCopy(id){try{if(!P||!(P.inv[id]>0)||typeof ixDurArr!=='function')return null;const a=ixDurArr(id);return a[ixActiveIdx(id)]||null}catch(e){return null}}
+function crInvExtras(){if(!P||!S)return;const D=$('#invDesc');const id=typeof selItem!=='undefined'?selItem:null;
+  if(id&&P.inv[id]>0&&ITEMS[id]&&D){const it=ITEMS[id];let h='';
+    if(CR_JUNK[id])h+=`<div class="actions"><button class="btn" onclick="crDismantle('${id}')">Dismantle · ${Object.entries(CR_JUNK[id]).map(([k,v])=>v+' '+ITEMS[k].n).join(', ')} (a recycler gives a bit more)</button></div>`;
+    if(CR_ARROW[id])h+=`<div class="actions"><button class="btn" ${CR.ammo===id?'disabled':''} onclick="crNock('${id}')">${CR.ammo===id?'Nocked — bows and crossbows shoot these first':'Nock these arrows'}</button>${CR.ammo===id?`<button class="btn gray" onclick="crNock(null)">Back to Wooden Arrows</button>`:''}</div>`;
+    if(id==='bpx_note')h+=`<div class="actions"><button class="btn" onclick="crReadNote()">Study the schematic</button></div>`;
+    if(it.ixW){const c=crCopy(id);const cu=(c&&c.cu)||'';const ups=Object.entries(CR_UP).filter(([k,U])=>cu.indexOf(U.f)>=0).map(([k,U])=>`<span class="crup">${U.n}</span>`).join('');
+      h+=`<div class="sec" style="margin:10px 0 4px">Upgrades</div><div>${ups||'<span class="lab">None fitted (to the copy in use).</span>'}</div>`;const fit=Object.entries(CR_UP).filter(([k,U])=>cu.indexOf(U.f)<0&&has(k));
+      if(fit.length)h+=`<div class="actions">${fit.map(([k,U])=>`<button class="btn sm" onclick="crFit('${id}','${k}')">Fit ${U.n}</button>`).join('')}</div>`}
+    if(CR_UP[id])h+=`<div class="lab" style="margin-top:6px">Select a melee weapon in this inventory to fit it.</div>`;
+    if(h&&D.insertAdjacentHTML)D.insertAdjacentHTML('beforeend',h)}
+  const L=$('#craftList');if(L&&L.insertAdjacentHTML)L.insertAdjacentHTML('beforeend',crListHtml());crDecorate()}
+function crDecorate(){try{document.querySelectorAll('#invGrid .slot[data-id] .sw').forEach(el=>{const s=el.parentNode;const id=s&&s.dataset?s.dataset.id:null;if(!id||!ITEMS[id]||!ITEMS[id].ico||el.classList.contains('cri'))return;el.classList.add('cri');el.innerHTML=crIcon(id)})}catch(e){crErr('decorate',e)}}
+{const _ri=renderInv;renderInv=function(){const r=_ri.apply(this,arguments);try{crInvExtras()}catch(e){crErr('inv',e)}return r}}
+{const _uh=updateHotbar;updateHotbar=function(){const r=_uh.apply(this,arguments);try{if(P&&P.hot){const sl=document.querySelectorAll('#hotbar .hslot');for(let i=0;i<P.hot.length;i++){const id=P.hot[i];if(!id||!ITEMS[id]||!ITEMS[id].ico)continue;const el=sl[i]&&sl[i].querySelector?sl[i].querySelector('.sw'):null;if(el&&!el.classList.contains('cri')){el.classList.add('cri');el.innerHTML=crIcon(id)}}}}catch(e){crErr('hotbar',e)}return r}}
+{const _hf=hintFor;hintFor=function(id){const it=ITEMS[id];if(it){if(CR_ARROW[id])return 'Left click to nock these arrows (bows and crossbows shoot them first)';if(id==='bpx_note')return 'Left click to study the schematic and learn a blueprint';
+    if(id==='repair_kit')return 'Left click: fully repairs the most worn tool or weapon on your hotbar';if(id==='stamina_shot')return 'Left click to inject: full stamina and fast recovery for 25 s'}return _hf.apply(this,arguments)}}
+
+/* ---------- item actions ---------- */
+function crDismantle(id){if(!P||!P.alive||!CR_JUNK[id]||!has(id))return;take(id,1);let got=0;const Y=CR_JUNK[id],ks=Object.keys(Y);
+  for(const k of ks){let n=Y[k];if(Math.random()<.35)n=Math.max(0,n-1);if(n>0){gain(k,n);got+=n}}if(!got)gain(ks[0],1);sfx('ixtape',.6);feedMsg('Dismantled '+ITEMS[id].n);
+  tip('cr_junk','Dismantling junk','Junk breaks down into parts by hand anywhere. A <b>Recycler</b> returns the full amount plus a little scrap.');if(crInvOpen())renderInv()}
+function crNock(id){if(!P)return;if(id&&(!CR_ARROW[id]||!has(id)))return;CR.ammo=id||null;if(id){feedMsg(ITEMS[id].n+'s nocked: bows and crossbows shoot them until they run out');sfx('click',.5);
+    const ri=P.hot.findIndex(h=>h&&ITEMS[h]&&ITEMS[h].ranged&&ITEMS[h].ranged.ammo==='arrow');if(ri>=0&&P.alive&&ri!==P.sel&&!crInvOpen()){P.sel=ri;if(typeof selChanged==='function')selChanged()}
+    tip('cr_nock','Special arrows','Nocked special arrows are fired by every bow and crossbow until they run out, then you go back to Wooden Arrows. The spent shaft can be picked up as a plain arrow.')}
+  else feedMsg('Back to Wooden Arrows');if(typeof mouseL!=='undefined')mouseL=false;if(crInvOpen())renderInv();updateHotbar()}
+function crReadNote(){if(!P||!P.alive||!S||!has('bpx_note'))return;if(P.cd>0&&!crInvOpen())return;P.cd=.6;if(typeof mouseL!=='undefined')mouseL=false;startAnim('use',.5);take('bpx_note',1);
+  const d=crLearnRandom('note',1);if(!d){gain('scrap',20);feedMsg('Nothing new on this schematic — 20 scrap for the paper')}if(crInvOpen())renderInv()}
+function crStimUse(id){if(!P||!P.alive||P.cd>0||!has(id))return;P.cd=1;if(typeof mouseL!=='undefined')mouseL=false;startAnim('use',.9);
+  P.pending={fn:()=>{if(!has(id))return;take(id,1);P.stam=100;P.exhausted=false;CR.stim=25;feedMsg('Stamina Shot: stamina refilled');sfx('ixsizzle',.3)},at:.6,done:false}}
+function crRepairKitUse(id){if(!P||!P.alive||P.cd>0||!has(id))return;if(typeof mouseL!=='undefined')mouseL=false;let best=null,bf=1;
+  for(const h of P.hot){if(!h||h===id||!(P.inv[h]>0))continue;let f=null;try{f=typeof wpDurability==='function'?wpDurability(h):null;if(f===null&&typeof weaponDurability==='function'){const w=weaponDurability(h);if(w)f=w.cur/w.max}}catch(e){f=null}
+    if(typeof f==='number'&&f<bf-.001){bf=f;best=h}}
+  if(!best){feedMsg('Nothing on your hotbar needs repairing');P.cd=.4;return}P.cd=.9;startAnim('use',.8);
+  P.pending={fn:()=>{if(!has(id)||!(P.inv[best]>0))return;try{const a=ixDurArr(best),mx=ITEMS[best].dmax||1;let i=0,lo=1e9;for(let k=0;k<a.length;k++)if(a[k].d<lo){lo=a[k].d;i=k}if(a[i])a[i].d=mx}catch(e){crErr('kit',e);return}
+    take(id,1);sfx('ixtape',.8);feedMsg('Repaired '+ITEMS[best].n+' with a Repair Kit');updateHotbar()},at:.6,done:false}}
+function crFit(wid,kit){if(!P||!S)return false;const it=ITEMS[wid],U=CR_UP[kit];if(!it||!it.ixW||!U||!has(kit)||!has(wid))return false;const c=crCopy(wid);if(!c)return false;
+  c.cu=typeof c.cu==='string'?c.cu:'';if(c.cu.indexOf(U.f)>=0){feedMsg('Already fitted');return false}take(kit,1);c.cu+=U.f;if(U.f==='b')c.r=(c.r|0)+1;
+  sfx('ixtape',.8);feedMsg(`${U.n} fitted to your ${it.n}`);if(typeof ixXP==='function')ixXP('survivor',5,'upgrade');updateHotbar();if(crInvOpen())renderInv();return true}
+
+/* ---------- melee: procs and upgrades on top of the items module ---------- */
+{const _dh=ixDoHit;ixDoHit=function(id,heavy,weak){const it=ITEMS[id];if(!it||!it.ixW)return _dh.apply(this,arguments);const w=it.ixW;const c=crCopy(id);const edge=!!(c&&c.cu&&c.cu.indexOf('e')>=0);
+  let tgt=null;if(it.crProc){try{const a=aim((w.reach||2.5)+(heavy?.35:0)+.6);if(a&&a.e&&!a.e.dead&&(a.kind==='z'||a.kind==='npc'||a.kind==='animal'))tgt=a.e}catch(e){}}
+  const A=P.anim;if(A)A.impact=0;const d0=w.dmg;if(edge)w.dmg=Math.round(d0*1.18);let r;try{r=_dh.apply(this,arguments)}finally{w.dmg=d0}
+  try{if(tgt&&!tgt.dead&&A&&A.impact===1&&Math.random()<it.crProc.ch*(heavy?1.4:1)){applyStatus(tgt,it.crProc.st,it.crProc.secs,'player');if(typeof burst==='function'&&typeof CHIP!=='undefined')burst({x:tgt.x,y:(tgt.y||0)+1.1,z:tgt.z},CHIP.flesh,6,1.6,1.2)}}catch(e){crErr('proc',e)}return r}}
+{const _sw=ixSwing;ixSwing=function(id){const it=ITEMS[id];const c=it&&it.ixW?crCopy(id):null;if(!c||!c.cu||c.cu.indexOf('g')<0)return _sw.apply(this,arguments);
+  const w=it.ixW,r0=w.rate,s0=it.stam;w.rate=r0*.88;it.stam=(s0||w.stam)*.8;try{return _sw.apply(this,arguments)}finally{w.rate=r0;it.stam=s0}}}
+{const _wr=ixWear;ixWear=function(id,amt){const c=crCopy(id);if(c&&c.cu&&c.cu.indexOf('b')>=0)amt=(+amt||0)*.6;return _wr.call(this,id,amt)}}
+
+/* ---------- ranged: special arrows through the weapons module ---------- */
+function crAmmoFor(id){const it=id&&ITEMS[id];const r=it&&it.ranged;if(!r||r.ammo!=='arrow')return null;const a=CR.ammo;if(a&&CR_ARROW[a]&&has(a))return a;if(a&&!has(a)){CR.ammo=null;feedMsg('Out of special arrows — back to Wooden Arrows')}return null}
+function crWithAmmo(id,am,fn){const it=id&&ITEMS[id];const r=it&&it.ranged;if(!r||!am||am===r.ammo)return fn();const old=r.ammo;r.ammo=am;try{return fn()}finally{r.ammo=old}}
+if(typeof wpFireBow==='function'){const _fb=wpFireBow;wpFireBow=function(){const id=P&&P.hot[P.sel];const am=crAmmoFor(id);return crWithAmmo(id,am,()=>_fb.apply(this,arguments))}}
+if(typeof wpXbowReload==='function'){const _xr=wpXbowReload;wpXbowReload=function(){const id=P&&P.hot[P.sel];const am=crAmmoFor(id)||'arrow';const was=typeof WP!=='undefined'&&WP?WP.xl:false;
+  const r=crWithAmmo(id,am,()=>_xr.apply(this,arguments));if(!was)CR.xbAm=am;return r}}
+function crXbowWrap(it){if(!it||it.crXw||typeof it.onUse!=='function')return;const _u=it.onUse;it.onUse=function(id){const loaded=typeof WP!=='undefined'&&WP&&WP.xl;
+    if(loaded&&CR.xbAm&&CR.xbAm!=='arrow')return crWithAmmo(id,CR.xbAm,()=>_u.apply(this,arguments));return _u.apply(this,arguments)};it.crXw=1}
+try{if(typeof wpBindItems==='function')wpBindItems();for(const id of Object.keys(ITEMS)){const it=ITEMS[id];if(it&&it.ranged&&it.ranged.xbow)crXbowWrap(it)}}catch(e){crErr('xbow',e)}
+{const _sp=spawnProj;spawnProj=function(pos,vel,owner,dmg,opt){const el=owner==='player'&&opt&&CR_ARROW[opt.wpAmmo]?opt.wpAmmo:null;
+  if(!el)return _sp.apply(this,arguments);opt=Object.assign({},opt,{crEl:el,wpAmmo:'arrow'});dmg=Math.max(1,Math.round(dmg*(CR_ARROW[el].mul||1)));const n=projs.length;const r=_sp.call(this,pos,vel,owner,dmg,opt);
+  try{const pr=projs.length>n?projs[projs.length-1]:null;if(pr&&pr.mesh&&CR_AMAT[el])pr.mesh.material=CR_AMAT[el]}catch(e){}return r}}
+function crArrowImpact(pr){const el=pr.crEl,A=CR_ARROW[el],p=pr.pos;if(!A||!p)return;pr.crEl=null;
+  if(el==='arrow_blast'){explode({x:p.x,y:p.y,z:p.z},3.5,65,'player',{wname:'Blast Arrow'});return}
+  let t=null,bd=1e9;for(const f of ixFoesNear(p.x,p.z,1.6)){if(!f||f.dead)continue;const dy=Math.abs(((f.y||0)+.9)-p.y);if(dy>1.5)continue;const d=dist2(f.x,f.z,p.x,p.z);if(d<bd){bd=d;t=f}}
+  if(el==='arrow_fire'){ixSparks(p.x,p.y,p.z,'#ffb050',10,2.5,1.5,4,.5);sfx('ixwhoosh',.4,p)}
+  else if(el==='arrow_shock'){ixSparks(p.x,p.y,p.z,'#9fe6ff',12,3,1.5,6,.35);sfx('ixzap',.6,p)}
+  else if(el==='arrow_toxin'){for(let i=0;i<3;i++)ixPuff(p.x+R(-.2,.2),p.y+R(-.1,.2),p.z+R(-.2,.2),'#7fd04a',.35,R(.9,1.4),.4,.4,2.2);sfx('ixsizzle',.35,p)}
+  if(!t)return;applyStatus(t,A.st,A.secs,'player');
+  if(el==='arrow_shock')for(const o of ixFoesNear(t.x,t.z,4.5)){if(o===t||o.dead)continue;ixBolt({x:t.x,y:(t.y||0)+1.1,z:t.z},{x:o.x,y:(o.y||0)+1.1,z:o.z});applyStatus(o,'shock',1.4,'player');damageAny(o,8,'player',{wname:'Shock Arrow'});break}}
+{const _up=updateProjs;updateProjs=function(dt){const L=[];for(const pr of projs)if(pr&&pr.crEl&&!pr.stuck&&pr.life>0)L.push(pr);const r=_up.apply(this,arguments);
+  for(const pr of L){if(pr.crEl&&(pr.stuck||!(pr.life>0))){try{crArrowImpact(pr)}catch(e){crErr('arrow',e)}}}return r}}
+
+/* ---------- loot: parts, junk and schematics on top of the items module's tables ---------- */
+const CR_LOOT={
+ infected:{n:[0,1],t:[['rags',3,1,2],['wire',1.2,1,2],['electronics',.7,1,1],['spring',.6,1,1],['fuse',.5,1,1],['dead_phone',.6,1,1],['wind_clock',.3,1,1],['bpx_note',.18,1,1]]},
+ town:{n:[1,2],t:[['electronics',2,1,1],['wire',2,1,3],['spring',1.6,1,2],['fuse',1.2,1,2],['rags',2,1,3],['busted_radio',.8,1,1],['wind_clock',.7,1,1],['dead_phone',.7,1,1],['old_toaster',.5,1,1],['painkillers',.3,1,1],['bpx_note',.4,1,1]]},
+ cabinet:{n:[1,2],t:[['rags',3,1,3],['electronics',1.4,1,1],['fuse',1.4,1,2],['dead_phone',1,1,1],['wind_clock',1,1,1],['busted_radio',.9,1,1],['painkillers',.5,1,1],['bpx_note',.35,1,1]]},
+ trunk:{n:[1,2],t:[['wire',2.5,1,3],['spring',2,1,2],['fuse',1.6,1,2],['electronics',1.4,1,1],['rags',1.4,1,2],['old_toaster',.5,1,1],['busted_radio',.6,1,1],['bpx_note',.3,1,1]]},
+ toolbox:{n:[1,2],t:[['spring',3,1,3],['wire',2.5,1,3],['fuse',1.6,1,2],['electronics',1.2,1,1],['old_toaster',.6,1,1],['repair_kit',.25,1,1],['up_bands',.08,1,1],['up_grip',.08,1,1],['bpx_note',.4,1,1]]},
+ barrel:{n:[0,1],t:[['rags',2,1,2],['wire',1.4,1,2],['spring',1,1,1],['fuse',.8,1,1],['electronics',.5,1,1]]},
+ crate:{n:[1,2],t:[['electronics',2,1,2],['spring',1.8,1,2],['wire',1.8,1,3],['fuse',1.4,1,2],['repair_kit',.3,1,1],['bpx_note',.45,1,1]]},
+ airdrop:{n:[2,3],t:[['bpx_note',1.6,1,2],['electronics',1,2,3],['up_edge',.4,1,1],['shock_grenade',.5,1,2],['arrow_blast',.4,2,4],['stamina_shot',.5,1,2],['repair_kit',.6,1,1]]},
+};
+function crRollParts(kind,mult){const T=CR_LOOT[kind]||CR_LOOT.town;const out={};let n=RI(T.n[0],T.n[1]);if(mult>1&&Math.random()<Math.min(1,mult-1))n++;
+  const tot=T.t.reduce((a,e)=>a+e[1],0);for(let i=0;i<n;i++){let r=Math.random()*tot,e=T.t[T.t.length-1];for(const x of T.t){r-=x[1];if(r<=0){e=x;break}}
+    if(!ITEMS[e[0]])continue;let q=RI(e[2],e[3]);if(e[3]>1&&mult>1)q=Math.max(1,Math.round(q*mult));out[e[0]]=(out[e[0]]||0)+q}return out}
+if(typeof rollLoot==='function'){const _rl=rollLoot;rollLoot=function(kind,mult){const r=_rl.apply(this,arguments);try{const o=r&&typeof r==='object'?r:{};const add=crRollParts(kind,mult>0?mult:1);
+    for(const [k,v] of Object.entries(add))o[k]=(o[k]||0)+v;return o}catch(e){crErr('loot',e);return r}}}
+
+/* ---------- learning sources: trader, story, skills ---------- */
+const CR_PRICE=[0,60,110,180];
+function crTraderOffers(){if(!S)return[];const day=Math.floor(S.time/(S.dayLen||600));const pool=BPX_DEFS.filter(d=>!d.core&&!d.known&&crDefOK(d)&&!crKnown(d));if(!pool.length)return[];
+  const out=[];for(let i=0;i<pool.length&&out.length<3;i++){const d=pool[(day*7+i*5+Math.floor(i/pool.length))%pool.length];if(!out.includes(d))out.push(d)}
+  for(const d of pool)if(out.length<Math.min(3,pool.length)&&!out.includes(d))out.push(d);return out}
+function crTraderExtras(){const cols=document.querySelectorAll('#panelBody .cols > div');const buy=cols&&cols[0];if(!buy||!buy.insertAdjacentHTML)return;const sc=(P&&P.inv.scrap)||0;const L=crTraderOffers();
+  let h=`<div class="sec" style="margin-top:10px">Schematics</div>`;if(!L.length)h+='<p class="lab">You know every schematic Mags has seen.</p>';
+  for(const d of L){const p=CR_PRICE[d.tier||1]||100;h+=`<div class="recipe"><div class="dfsw cri sw" style="width:22px;height:22px">${crIcon(d.out)}</div><div class="nm"><b>Blueprint: ${crEsc(crName(d))}</b><small>${crEsc(d.cat)} · learn it for good</small></div><div class="cost"><span class="${sc>=p?'':'no'}">${p} Scrap</span></div><button class="btn sm" data-crbp="${d.id}" ${sc>=p?'':'disabled'}>Learn</button></div>`}
+  buy.insertAdjacentHTML('beforeend',h);document.querySelectorAll('#panelBody [data-crbp]').forEach(b=>b.onclick=()=>crBuyBp(b.dataset.crbp))}
+function crBuyBp(id){const d=BPX_BY[id];if(!d||!S||!P||crKnown(d))return;const p=CR_PRICE[d.tier||1]||100;if(!has('scrap',p)){sfx('click');return}take('scrap',p);feed('scrap',-p);BPX.learn(id,'trader');
+  if(typeof DF!=='undefined'&&DF&&DF.trader)DF.trader.use=.9;sfx('df_coin',.9);try{if(typeof dfRenderTrader==='function')dfRenderTrader()}catch(e){crErr('trader2',e)}}
+if(typeof dfRenderTrader==='function'){const _tr=dfRenderTrader;dfRenderTrader=function(){const r=_tr.apply(this,arguments);try{crTraderExtras()}catch(e){crErr('trader',e)}return r}}
+if(typeof syApplyRw==='function'){const _ar=syApplyRw;syApplyRw=function(key){let was=true;try{was=!!(SY&&SY.me&&SY.me.cl&&SY.me.cl[key])}catch(e){}const r=_ar.apply(this,arguments);
+  try{if(!was&&SY&&SY.me&&SY.me.cl&&SY.me.cl[key]){const d=crLearnRandom('story',2);if(!d&&ITEMS.scrap)gain('scrap',30)}}catch(e){crErr('story',e)}return r}}
+if(typeof syRwText==='function'){const _rt=syRwText;syRwText=function(){const o=_rt.apply(this,arguments);try{if(Array.isArray(o)&&arguments[0])o.push('A blueprint schematic')}catch(e){}return o}}
+function crSkillCheck(){if(typeof sklS!=='function')return;const s=sklS();if(!s||!s.lv)return;for(const d of BPX_DEFS){if(!d.lvl||crKnown(d)||!crDefOK(d))continue;if((s.lv[d.lvl[0]]|0)>=d.lvl[1]){if(BPX.learn(d.id,'skill'))feedMsg(`${d.lvl[0].charAt(0).toUpperCase()+d.lvl[0].slice(1)} level ${d.lvl[1]}: new blueprint`)}}}
+
+/* ---------- starting kit ---------- */
+function crGiveKit(){if(!P||!S)return;try{
+  if(typeof IX!=='undefined'&&IX&&IX.pool)for(const id of Object.keys(CR_KIT))delete IX.pool[id];
+  for(const [id,n] of Object.entries(CR_KIT)){if(!ITEMS[id])continue;const need=n-(P.inv[id]||0);if(need>0)gain(id,need,true)}
+  for(const id of Object.keys(CR_KIT)){if(!(ITEMS[id]&&ITEMS[id].dmax>0)||typeof ixDurArr!=='function')continue;for(const c of ixDurArr(id)){c.d=ITEMS[id].dmax;c.r=3}}
+  const hot=[];for(const id of CR_HOT)if(P.inv[id]>0&&hot.length<6&&!hot.includes(id))hot.push(id);
+  for(const id of P.hot||[])if(id&&P.inv[id]>0&&!hot.includes(id)&&hot.length<6)hot.push(id);while(hot.length<6)hot.push(null);P.hot=hot;P.sel=0;
+  S.crKit=(S.crKit|0)+1;updateHotbar()}catch(e){crErr('kit',e)}}
+// kit items stay with the player like the rock and torch: they never go into the death backpack, so dying cannot farm them
+function crStripKit(){for(const [id,n] of Object.entries(CR_KIT)){const k=Math.min(n,P.inv[id]|0);if(k>0)take(id,k)}}
+{const _die=die;die=function(){try{if(P&&P.alive){CR.needKit=true;crStripKit()}}catch(e){crErr('die',e)}return _die.apply(this,arguments)}}
+try{if(typeof SAV_KIT!=='undefined'&&SAV_KIT){delete SAV_KIT.stone_hatchet;delete SAV_KIT.stone_pickaxe;if(SAV_KIT.bandage)SAV_KIT.bandage=Math.max(0,SAV_KIT.bandage-3)||undefined;if(SAV_KIT.bandage===undefined)delete SAV_KIT.bandage}}catch(e){}
+try{if(typeof OBJ!=='undefined'&&OBJ[1]&&OBJ[3]){OBJ[1].d='Select the <b>Stone Hatchet</b> (press 2), look at a tree and <b>left click</b> to chop it. The Rock works too, just slower.';
+  OBJ[3].t='Check your Stone Hatchet & Pickaxe';OBJ[3].d='Your starting kit has both, already on the hotbar (2 and 3). Tab shows crafting and the new Blueprints list.'}}catch(e){}
+onHook('newGame',()=>{CR.needKit=false;CR.stim=0;CR.ammo=null;CR.xbAm='arrow';CR.lvT=0;if(!S||!P)return;S.crBp=[];crGiveKit();S.c_stone_hatchet=true;S.c_stone_pickaxe=true});
+onHook('respawn',()=>{if(CR.needKit&&P&&P.alive){CR.needKit=false;crGiveKit();feedMsg('Starting kit: Nailed Plank, hatchet, pickaxe, 5 bandages')}});
+onHook('death',()=>{CR.stim=0;CR.ammo=CR.ammo&&P&&has(CR.ammo)?CR.ammo:null});
+onHook('playerTick',dt=>{if(!P||!S)return;
+  if(CR.needKit&&P.alive){CR.kitTick+=dt;if(CR.kitTick>.5){CR.kitTick=0;CR.needKit=false;crGiveKit()}}else CR.kitTick=0;
+  if(CR.stim>0&&P.alive){CR.stim-=dt;if(P.stam<100)P.stam=Math.min(100,(P.stam||0)+30*dt);if(P.exhausted&&P.stam>30)P.exhausted=false}
+  CR.lvT-=dt;if(CR.lvT<=0){CR.lvT=1;try{crSkillCheck()}catch(e){crErr('skill',e)}}});
+onHook('status',o=>{if(CR.stim>0&&P&&P.alive)o.push('<span style="color:#f0c84a">STIM '+Math.ceil(CR.stim)+'s</span>');if(CR.ammo&&P&&has(CR.ammo))o.push('<span style="color:'+ITEMS[CR.ammo].c+'">'+ITEMS[CR.ammo].n.toUpperCase()+'S ×'+P.inv[CR.ammo]+'</span>')});
+
+/* ---------- persistence ---------- */
+onHook('saveChar',ch=>{if(!ch)return;ch.ext=ch.ext||{};ch.ext.craft={v:1,bps:crKnownList().filter(id=>BPX_BY[id]),ammo:CR.ammo||null,needKit:!!(CR.needKit&&P&&!P.alive)}});
+onHook('loadChar',ch=>{const x=ch&&ch.ext&&ch.ext.craft;if(!S)return;const cur=Array.isArray(S.crBp)?S.crBp.filter(id=>BPX_BY[id]):[];
+  if(x&&typeof x==='object'){for(const id of Array.isArray(x.bps)?x.bps:[])if(BPX_BY[id]&&!cur.includes(id))cur.push(id);CR.ammo=CR_ARROW[x.ammo]?x.ammo:null;if(x.needKit){CR.needKit=false;crGiveKit()}}
+  S.crBp=cur});
+
+/* ---------- look-at info and field guide ---------- */
+for(const id of [...CR_PARTS,...Object.keys(CR_JUNK),...CR_WEAPONS,...Object.keys(CR_ARROW),'cr_heavy_xbow','shock_grenade','nail_bomb','painkillers','stamina_shot','repair_kit','up_edge','up_grip','up_bands','bpx_note'])
+  if(ITEMS[id])INFO[id]={k:ITEMS[id].cat,t:ITEMS[id].n,d:ITEMS[id].d,rows:[['Found',ITEMS[id].f],['Use',ITEMS[id].u]],g:'crafting2'};
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='crafting2'))GUIDE.push({id:'crafting2',t:'Blueprints & Scavenged Parts',h:`<h2>Blueprints &amp; Scavenged Parts</h2>
+<p>Every new life starts with a <b>Nailed Plank</b>, a <b>Stone Hatchet</b>, a <b>Stone Pickaxe</b>, <b>5 bandages</b>, the rock and the torch. Those kit items never drop in your death backpack — you get a fresh set when you respawn.</p>
+<h3>Parts</h3><p>Search town and city cabinets, car trunks, toolboxes, crates and fallen infected for <b>duct tape, nails, alcohol, batteries, chemicals, electronics, springs, copper wire, fuses and rags</b>, plus metal pipes, blades and gears. <b>Junk</b> (radios, clocks, phones, toasters) can be dismantled in the inventory or recycled for parts.</p>
+<h3>Blueprints</h3><p>Open the inventory (<b>Tab</b>) and scroll to <b>Blueprints</b>. Learn new ones by studying <b>Blueprint Schematics</b> from loot, buying them from Mags at Haven Camp, finishing story missions and levelling your skills. Crafting uses the normal queue; weapons used as parts keep their condition.</p>
+<h3>Elemental weapons</h3><p>Spiked and saw-blade weapons make enemies <b>bleed</b>, volt weapons <b>shock</b> and arc, ember and firebrand weapons <b>burn</b>, toxic ones <b>poison</b>. Special arrows are nocked from the inventory and fired by any bow or crossbow.</p>
+<h3>Upgrades</h3><p><b>Honed Edge</b> (+18% damage), <b>Grip Wrap</b> (faster swings, less stamina) and <b>Steel Bands</b> (slower wear, +1 field repair) fit onto a melee weapon from its inventory card. A <b>Repair Kit</b> fully fixes the most worn item on your hotbar.</p>`});
+
+/* ================= UI: UNIFIED MENU, MAIN MENU AND PAUSE ================= */
+// One full-screen in-game menu with tabs MAP · QUESTS · INVENTORY · SKILLS · BLUEPRINTS.
+// The existing panels (#mapov, #syJ, #inv, #skills) are re-parented into the tabs, so their own logic keeps working.
+// Keys: I/Tab inventory · M map · L quests · U/K skills · Q/E or arrows switch tabs · same key or Esc closes.
+// Also restyles the main menu foreground (#menu) and the pause screen, and adds Settings (Graphics / Voice).
+const UIM={open:false,tab:'inv',busy:0,built:false,el:{},bpCat:'all',bpSel:null,invCat:'all',mapT:0,bpT:0,qT:0,drag:null};
+const UIM_TABS=[{id:'map',n:'Map',k:'M'},{id:'quests',n:'Quests',k:'L'},{id:'inv',n:'Inventory',k:'I'},{id:'skills',n:'Skills',k:'U'},{id:'bp',n:'Blueprints',k:''}];
+const UIM_OV=['#inv','#mapov','#skills'];
+const UIM_RAR=[['common','Common','#a7adb2'],['uncommon','Uncommon','#6cc24a'],['rare','Rare','#3fa2ee'],['epic','Epic','#b06cf0'],['legendary','Legendary','#f5a623']];
+const UIM_IC={
+ blade:'M5 19l3-3M3.5 16.5l4 4M8 16L19.5 4.5V3h-1.5L6.5 14.5',
+ gun:'M3 8h15l1.5-1.5H21V11h-4l-1.2 2h-3l-1.3 5H8.6l1.2-5H3z',
+ bow:'M7 3c6 4 6 14 0 18M7 3v18M4 12h15M16 9l3 3-3 3',
+ tool:'M4 9c4-4.5 10-5.5 16-3.5-5.5 0-9.5 2-12 5M10.5 8.5L4 20',
+ med:'M10 4h4v6h6v4h-6v6h-4v-6H4v-4h6z',
+ food:'M12 6c-4 0-7 2.5-7 7 0 4.5 3 8 7 8s7-3.5 7-8c0-4.5-3-7-7-7zM12 6c0-2 1-3.5 3-4',
+ ammo:'M7 21V9.5l2-5.5 2 5.5V21zM13 21V9.5l2-5.5 2 5.5V21zM6 16h12',
+ build:'M3 21V10l9-6 9 6v11zM9 21v-6h6v6',
+ cloth:'M8 3L3 6l2 4 3-1v12h8V9l3 1 2-4-5-3c-1 2-2 3-4 3S9 5 8 3z',
+ gear:'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 1 0 0-7zM12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1',
+ res:'M5 15l3.5-8h7L19 15l-3.5 5h-7zM8.5 7l3.5 4 3.5-4M12 11v9',
+ box:'M3 7.5l9-4.5 9 4.5v9L12 21l-9-4.5zM3 7.5L12 12l9-4.5M12 12v9',
+ nade:'M12 8.5a6 6 0 1 0 0 12 6 6 0 1 0 0-12zM10 8.5V5.5h4v3M14 5.5l3-2.5',
+ key:'M7.5 15a4 4 0 1 1 0-8 4 4 0 0 1 0 8zM11.5 11H21M18 11v3M21 11v3',
+ hook:'M14 3v11a4 4 0 0 1-8 0v-2l2.5 2.5M14 3h3',
+ scrap:'M12 3l8 4.5v9L12 21l-8-4.5v-9zM8 12h8M12 8v8',
+ grap:'M12 3v9M7 8l5-5 5 5M12 12a4.5 4.5 0 1 0 0 9',
+ paw:'M8 9a1.8 2.2 0 1 0 0-.1M16 9a1.8 2.2 0 1 0 0-.1M5 13a1.6 2 0 1 0 0-.1M19 13a1.6 2 0 1 0 0-.1M12 13c-3 0-5 3-5 5s2 2.5 5 2.5 5-.5 5-2.5-2-5-5-5z',
+ doc:'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7',
+ map:'M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15',
+ quest:'M6 3h12v18l-6-4-6 4z',
+ skill:'M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.5 6.7 19.4l1.2-6L3.4 9.3l6-.7z'};
+function uiSvg(k,cls){const p=UIM_IC[k]||UIM_IC.box;return `<svg class="${cls||''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${p}"/></svg>`}
+function uiEsc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function uiItem(id){return (typeof ITEMS!=='undefined'&&ITEMS[id])||{n:String(id),c:'#888',cat:'Item',d:'',f:'',u:''}}
+function uiIconKey(id){const it=uiItem(id),c=it.cat||'';
+  if(it.ranged)return it.ranged.ammo==='arrow'?'bow':'gun';
+  if(it.heal||c==='Medical')return 'med';if(it.food||c==='Food')return 'food';
+  if(it.melee||it.ixW)return c==='Weapon'||it.ixW?'blade':'tool';
+  if(it.wear||c==='Clothing'||c==='Armour')return 'cloth';
+  const m={Ammo:'ammo',Building:'build',Deployable:'box',Defense:'box',Defenses:'box',Component:'gear',Material:'gear','Mod kit':'gear','Weapon mods':'gear',Resource:'res',Ore:'res',Currency:'scrap',
+    Throwable:'nade',Throwables:'nade',Key:'key',Fishing:'hook',Traversal:'grap','Parkour gear':'grap',Companion:'paw',Blueprint:'doc',Tool:'tool',Weapon:'blade',Survival:'box',Equipment:'tool'};
+  return m[c]||'box'}
+function uiRecipe(id){try{return typeof recipeOf==='function'?recipeOf(id):null}catch(e){return null}}
+function uiRarity(id){const it=uiItem(id);const ex=it.rarity!=null?it.rarity:it.rar;
+  if(ex!=null){if(typeof ex==='number')return clamp(ex|0,0,4);const i=UIM_RAR.findIndex(r=>r[0]===String(ex).toLowerCase());if(i>=0)return i}
+  const r=uiRecipe(id),c=it.cat||'';let s=0;
+  if(it.ranged){s+=2;if(it.ranged.hitscan)s+=1}
+  if(it.melee&&it.melee.dmg>=30)s+=1;if(it.melee&&it.melee.dmg>=45)s+=1;
+  if(r&&r.bp)s+=1;if(r&&r.wb)s+=1;
+  if(['Armour','Parkour gear','Traversal','Weapon mods','Mod kit','Infected gear'].includes(c))s+=2;
+  if(id==='hqm'||id==='hqm_ore'||c==='Currency'||c==='Key')s+=1;
+  return s>=5?4:s>=3?3:s>=2?2:s>=1?1:0}
+function uiGroup(id){const it=uiItem(id),c=it.cat||'';
+  if(it.ranged||it.ixW||c==='Weapon'||c==='Ammo'||c==='Throwable'||c==='Throwables'||c==='Weapon mods')return 'weapons';
+  if(it.food||it.heal||c==='Food'||c==='Medical')return 'consum';
+  if(it.melee||['Tool','Traversal','Parkour gear','Fishing','Equipment'].includes(c))return 'tools';
+  if(['Resource','Ore','Component','Material','Currency','Mod kit'].includes(c))return 'res';
+  if(it.wear||['Clothing','Armour','Infected gear'].includes(c))return 'gear';
+  return 'build'}
+const UIM_GROUPS=[['all','All'],['weapons','Weapons'],['tools','Tools'],['consum','Food & meds'],['res','Materials'],['build','Base & gear']];
+function uiDur(id){try{if(typeof wpDurability==='function'){const f=wpDurability(id);if(f!=null&&isFinite(f))return clamp(f,0,1)}}catch(e){}
+  try{if(typeof weaponDurability==='function'&&typeof ixDurable==='function'&&ixDurable(id)){const w=weaponDurability(id);if(w&&w.max)return clamp(w.cur/w.max,0,1)}}catch(e){}return null}
+function uiDurCol(f){return f>.6?'#7ed957':f>.3?'#f2c94c':'#ff5a40'}
+function uiToast(t,k){try{if(typeof hudToast==='function'){hudToast(t,k||'info');return}}catch(e){}try{feedMsg(t)}catch(e){}}
+
+/* ---------- CSS ---------- */
+{const st=document.createElement('style');st.id='uiCss';st.textContent=`
+:root{--uiA:#f2a23a;--uiA2:#57c7d4;--uiBg:rgba(7,9,11,.9);--uiCard:rgba(255,255,255,.045);--uiLine:rgba(255,255,255,.09);--uiTx:#ebe7df;--uiDim:#8f8b83}
+#uiM{position:fixed;inset:0;z-index:22;display:flex;flex-direction:column;color:var(--uiTx);font-family:"Roboto Condensed",Arial Narrow,Arial,sans-serif;
+  background:radial-gradient(ellipse at 50% -10%,rgba(242,162,58,.10),transparent 55%),linear-gradient(180deg,rgba(4,6,8,.93),rgba(8,10,12,.88) 40%,rgba(3,4,5,.95));backdrop-filter:blur(7px) saturate(.8);animation:uiIn .2s ease-out}
+@keyframes uiIn{from{opacity:0}}
+@keyframes uiPaneIn{from{opacity:0;transform:translateY(8px)}}
+#uiM .uiTop{display:flex;align-items:flex-end;gap:20px;padding:16px 3vw 0;border-bottom:1px solid var(--uiLine);flex:none}
+#uiM .uiBrand{font-weight:700;font-size:22px;letter-spacing:.22em;line-height:1;padding-bottom:14px;white-space:nowrap}
+#uiM .uiBrand small{display:block;font-size:10px;letter-spacing:.3em;color:var(--uiA);margin-top:5px}
+#uiM .uiTabs{display:flex;gap:2px;align-items:flex-end;flex:1;justify-content:center;min-width:0}
+#uiM .uiTabs>kbd{margin:0 8px 16px}
+#uiM .uiTab{all:unset;cursor:pointer;padding:10px 16px 13px;font-weight:700;font-size:19px;letter-spacing:.13em;text-transform:uppercase;color:#7f7c75;position:relative;transition:color .15s;white-space:nowrap}
+#uiM .uiTab:hover{color:#d9d4ca}
+@media(max-width:1250px){#uiM .uiBrand{display:none}#uiM .uiTab{font-size:16px;padding:10px 10px 13px;letter-spacing:.1em}#uiM .uiTabs{justify-content:flex-start}}
+#uiM .uiTab:after{content:'';position:absolute;left:10px;right:10px;bottom:-1px;height:3px;background:var(--uiA);transform:scaleX(0);transition:transform .22s cubic-bezier(.2,.8,.2,1);box-shadow:0 0 12px var(--uiA)}
+#uiM .uiTab.on{color:#fff}#uiM .uiTab.on:after{transform:scaleX(1)}
+#uiM .uiTab i{font-style:normal;font-size:10px;color:var(--uiDim);margin-left:6px;vertical-align:top;letter-spacing:0;border:1px solid rgba(255,255,255,.15);padding:0 4px}
+#uiM .uiTab.on i{color:var(--uiA);border-color:var(--uiA)}
+#uiM .uiMeta{text-align:right;font-size:12px;letter-spacing:.14em;color:var(--uiDim);padding-bottom:14px;white-space:nowrap}
+#uiM .uiMeta b{display:block;color:var(--uiTx);font-size:14px}
+#uiM .uiX{all:unset;cursor:pointer;margin-bottom:12px;padding:5px 10px;border:1px solid var(--uiLine);font-size:12px;letter-spacing:.14em;color:#cfc9be}
+#uiM .uiX:hover{border-color:var(--uiA);color:#fff}
+#uiM kbd,#menu kbd,#pause kbd{display:inline-block;min-width:20px;text-align:center;padding:1px 5px;font:700 11px "Roboto Condensed",Arial;color:#111;background:#e9e4d8;border-radius:2px;box-shadow:0 2px 0 #7c776c}
+#uiM .uiBody{flex:1;min-height:0;display:flex;padding:14px 3vw 0}
+#uiM .uiPane{flex:1;min-width:0;min-height:0;display:none;gap:16px}
+#uiM .uiPane.on{display:flex;animation:uiPaneIn .24s ease-out}
+#uiM .uiFoot{flex:none;display:flex;gap:22px;flex-wrap:wrap;padding:10px 3vw 12px;font-size:12px;color:var(--uiDim);letter-spacing:.08em;text-transform:uppercase;border-top:1px solid var(--uiLine)}
+#uiM .uiFoot span{display:flex;align-items:center;gap:6px}
+#uiM .uiPane .ov{position:relative;inset:auto;z-index:auto;background:none;padding:0;display:flex;flex:1;min-width:0;min-height:0;align-items:stretch;justify-content:stretch}
+#uiM .uiPane .ov>.win{width:100%!important;max-width:none!important;height:100%!important;max-height:none!important;background:none!important;box-shadow:none!important;border:0!important}
+#uiM .uiPane .ov>.win>.hd{display:none}
+#uiM .uiPane .ov>.win>.bd{min-height:0}
+#uiM .sec,#uiM .uiH{font-size:12px;letter-spacing:.2em;color:var(--uiA);font-weight:700;text-transform:uppercase;margin:0 0 8px;display:flex;align-items:center;gap:8px}
+#uiM .sec:after,#uiM .uiH:after{content:'';flex:1;height:1px;background:linear-gradient(90deg,var(--uiLine),transparent)}
+#uiM .btn{background:var(--uiA);color:#14110c;border:0;font-weight:700;letter-spacing:.08em;transition:filter .12s,transform .12s}
+#uiM .btn:hover{filter:brightness(1.12);background:var(--uiA)}#uiM .btn:active{transform:translateY(1px)}
+#uiM .btn.gray{background:rgba(255,255,255,.1);color:#e6e1d6}#uiM .btn.gray:hover{background:rgba(255,255,255,.18)}
+#uiM .btn.red{background:#c4432c;color:#fff}
+#uiM .btn:disabled{background:rgba(255,255,255,.06)!important;color:#6d6a64!important;filter:none}
+#uiM ::-webkit-scrollbar{width:8px}#uiM ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14)}#uiM ::-webkit-scrollbar-track{background:transparent}
+/* inventory */
+#uiM #inv .bd{padding:0;overflow:hidden;display:flex;flex:1;user-select:none}
+#uiM #inv .cols{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(240px,.85fr) minmax(0,1fr);gap:18px;flex:1;min-height:0}
+#uiM #inv .cols>div{overflow:auto;min-height:0;padding:0 6px 14px 0}
+#uiM .uiFil{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 10px}
+#uiM .uiFil button{all:unset;cursor:pointer;padding:4px 10px;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:#a29e95;background:var(--uiCard);border:1px solid transparent}
+#uiM .uiFil button:hover{color:#fff}#uiM .uiFil button.on{color:#15110b;background:var(--uiA)}
+#uiM .uiHot{display:grid;grid-template-columns:repeat(6,1fr) 1.3fr;gap:6px;margin-bottom:14px}
+#uiM .uiHot>div{height:54px;background:rgba(0,0,0,.35);border:1px dashed rgba(255,255,255,.14);position:relative;display:flex;align-items:center;justify-content:center;font-size:11px;text-transform:uppercase;color:#bdb7ac;text-align:center;line-height:1.05;padding:3px;transition:border-color .12s,background .12s;cursor:pointer}
+#uiM .uiHot>div b{position:absolute;left:4px;top:2px;font-size:10px;color:var(--uiDim)}
+#uiM .uiHot>div svg{width:24px;height:24px;color:var(--rc,#ccc)}
+#uiM .uiHot>div.on{border-style:solid;border-color:var(--uiA2)}
+#uiM .uiHot>div.over{border-color:var(--uiA);background:rgba(242,162,58,.15)}
+#uiM .uiHot .uiDropZ{border-color:rgba(255,90,64,.4);color:#ff9a86}
+#uiM .uiHot .uiDropZ.over{background:rgba(255,90,64,.18);border-color:#ff5a40}
+#uiM #gearGrid{grid-template-columns:repeat(3,1fr)}
+#uiM #gearGrid .slot{height:70px}
+#uiM .grid{gap:6px}
+#uiM #invGrid{grid-template-columns:repeat(auto-fill,minmax(98px,1fr))}
+#uiM .slot{background:linear-gradient(180deg,rgba(255,255,255,.06),rgba(0,0,0,.28));border:1px solid rgba(255,255,255,.07);border-bottom:3px solid var(--rc,rgba(255,255,255,.07));transition:transform .12s,box-shadow .12s,background .12s}
+#uiM #invGrid .slot{height:118px;justify-content:flex-end;padding:6px 7px 9px;font-size:12px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:#e5e0d6}
+#uiM #invGrid .slot[data-id]:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.5),inset 0 0 0 1px var(--rc);background:linear-gradient(180deg,rgba(255,255,255,.1),rgba(0,0,0,.2))}
+#uiM #invGrid .slot.sel{border-color:var(--uiA);border-bottom-color:var(--rc);box-shadow:0 0 0 1px var(--uiA),0 0 20px rgba(242,162,58,.25)}
+#uiM #invGrid .slot .sw{position:absolute;left:0;top:0;width:100%;height:100%;opacity:.07;pointer-events:none}
+#uiM #invGrid .slot.uiOff{display:none}
+#uiM .uiIc{position:absolute;left:50%;top:14px;transform:translateX(-50%);width:44px;height:44px;color:var(--rc);filter:drop-shadow(0 0 6px rgba(0,0,0,.6))}
+#uiM .uiIc svg{width:100%;height:100%}
+#uiM .uiRb{position:absolute;left:6px;top:5px;font-size:9px;letter-spacing:.14em;color:var(--rc);font-weight:700}
+#uiM #invGrid .slot .cnt{top:4px;bottom:auto;right:6px;font-size:13px;color:#fff}
+#uiM #invGrid .slot .hb{top:auto;bottom:16px;left:auto;right:6px;font-size:9px;color:var(--uiA2)}
+#uiM #invGrid .slot .ixdur2{left:7px;right:7px;bottom:4px;height:3px}
+#uiM .idesc{margin:0;background:var(--uiCard);border:1px solid var(--uiLine);padding:14px;font-size:13.5px;line-height:1.45;min-height:100%;user-select:text}
+#uiM .uiDH{display:flex;gap:14px;align-items:center;margin:-14px -14px 12px;padding:16px 14px;background:linear-gradient(135deg,color-mix(in srgb,var(--rc) 22%,transparent),transparent 70%);border-bottom:1px solid var(--uiLine)}
+#uiM .uiDIc{width:74px;height:74px;flex:none;color:var(--rc);background:rgba(0,0,0,.35);border:1px solid var(--rc);display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 22px color-mix(in srgb,var(--rc) 30%,transparent)}
+#uiM .uiDIc svg{width:50px;height:50px}
+#uiM .uiDH h3{margin:2px 0;font-size:22px;text-transform:uppercase;letter-spacing:.05em;line-height:1.05}
+#uiM .uiDR{font-size:11px;letter-spacing:.2em;font-weight:700;color:var(--rc);text-transform:uppercase}
+#uiM .uiDC{font-size:12px;color:var(--uiDim);letter-spacing:.08em}
+#uiM .uiSt{display:grid;grid-template-columns:96px 1fr 52px 44px;gap:5px 8px;align-items:center;font-size:12px;margin:0 0 12px}
+#uiM .uiSt span{color:var(--uiDim);text-transform:uppercase;letter-spacing:.08em;font-size:11px}
+#uiM .uiSt i{display:block;height:5px;background:rgba(255,255,255,.08);position:relative}
+#uiM .uiSt i b{position:absolute;left:0;top:0;bottom:0;background:var(--uiTx)}
+#uiM .uiSt em{font-style:normal;font-weight:700;text-align:right}
+#uiM .uiSt u{text-decoration:none;font-size:11px;font-weight:700;text-align:right}
+#uiM .uiSt u.up{color:#7ed957}#uiM .uiSt u.dn{color:#ff6a50}
+#uiM .uiCmp{font-size:11px;color:var(--uiDim);letter-spacing:.08em;text-transform:uppercase;margin:-6px 0 10px}
+#uiM .uiAct{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 0;padding-top:12px;border-top:1px solid var(--uiLine)}
+#uiM .idesc .lab{color:var(--uiA2)}
+#uiM #craftList .recipe,#uiM #queueList .recipe{background:var(--uiCard);border-left:3px solid transparent;transition:background .12s}
+#uiM #craftList .recipe:hover{background:rgba(255,255,255,.08);border-left-color:var(--uiA)}
+#uiM #craftList .recipe .nm b{text-transform:uppercase;letter-spacing:.04em}
+/* map */
+#uiM #mapov .bd{display:flex!important;flex-wrap:nowrap!important;gap:16px!important;padding:0 0 12px;justify-content:flex-start!important;align-items:flex-start;overflow:hidden;flex:1}
+#uiM #bigmap{width:auto;height:calc(100vh - 196px);max-height:none;max-width:calc(100vw - 6vw - 330px);aspect-ratio:1/1;border:1px solid var(--uiLine);box-shadow:0 10px 40px rgba(0,0,0,.6);cursor:crosshair;flex:none}
+#uiM #uiMapSide{flex:1;min-width:230px;max-width:340px;height:calc(100vh - 196px);overflow:auto;display:flex;flex-direction:column;gap:12px}
+#uiM #bsPanel{width:auto!important;max-height:none!important;background:var(--uiCard);border:1px solid var(--uiLine);padding:12px}
+#uiM .uiCard{background:var(--uiCard);border:1px solid var(--uiLine);padding:12px;font-size:13px;line-height:1.4}
+#uiM .uiLeg{display:grid;grid-template-columns:14px 1fr;gap:4px 8px;align-items:center;font-size:12px;color:#cfc9be}
+#uiM .uiLeg i{width:10px;height:10px;display:block;border-radius:50%}
+#uiM .uiWp{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--uiLine);font-size:13px}
+#uiM .uiWp i{width:9px;height:9px;transform:rotate(45deg);flex:none}
+#uiM .uiWp span{flex:1}#uiM .uiWp em{font-style:normal;color:var(--uiDim);font-size:12px}
+/* quests */
+#uiM .uiQL{width:320px;flex:none;overflow:auto;display:flex;flex-direction:column;gap:12px;padding-bottom:12px}
+#uiM .uiQA{border-left:3px solid var(--uiA);background:linear-gradient(90deg,rgba(242,162,58,.14),rgba(255,255,255,.03))}
+#uiM .uiQA .k{font-size:11px;letter-spacing:.2em;color:var(--uiA);font-weight:700}
+#uiM .uiQA .t{font-size:20px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;margin:4px 0}
+#uiM .uiQA .d{color:#d2ccc1;font-size:14px}
+#uiM .uiQB{display:flex;gap:6px;flex-wrap:wrap}
+#uiM #syJ{position:relative!important;inset:auto!important;z-index:auto!important;background:none!important;flex:1;min-width:0;display:flex;align-items:stretch;justify-content:stretch;padding-bottom:12px}
+#uiM #syJ.hidden{display:none!important}
+#uiM #syJ .jw{width:100%!important;height:100%!important;background:var(--uiCard)!important;border:1px solid var(--uiLine)!important;box-shadow:none!important}
+#uiM #syJ .jh button{display:none}
+#uiM #syJ .jh b{font-size:20px}
+#uiM #syJ .jt button{text-transform:uppercase;letter-spacing:.1em;font-weight:700;font-size:13px}
+#uiM #syJ .jt button.on{background:var(--uiA)!important;color:#15110b!important}
+#uiM #syJ .jf{display:none}
+/* skills */
+#uiM #skills .win.sk2w,#uiM #skills .win{height:100%!important}
+#uiM #skills .bd{padding:0 0 12px!important}
+/* blueprints */
+#uiM #uiBp{flex:1;min-width:0;display:grid;grid-template-columns:190px minmax(0,1fr) 310px;gap:16px;min-height:0}
+#uiM #uiBp>div{overflow:auto;min-height:0;padding-bottom:14px}
+#uiM .uiBpCats button{all:unset;display:flex;justify-content:space-between;box-sizing:border-box;width:100%;cursor:pointer;padding:9px 12px;font-size:14px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#a6a197;border-left:3px solid transparent;margin-bottom:2px;transition:background .12s,color .12s}
+#uiM .uiBpCats button em{font-style:normal;color:var(--uiDim);font-size:12px}
+#uiM .uiBpCats button:hover{background:var(--uiCard);color:#fff}
+#uiM .uiBpCats button.on{border-left-color:var(--uiA);background:linear-gradient(90deg,rgba(242,162,58,.16),transparent);color:#fff}
+#uiM .uiBpG{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;align-content:start}
+#uiM .uiBpC{position:relative;height:150px;cursor:pointer;background:linear-gradient(180deg,rgba(255,255,255,.06),rgba(0,0,0,.3));border:1px solid rgba(255,255,255,.07);border-bottom:3px solid var(--rc);padding:8px 10px;display:flex;flex-direction:column;justify-content:flex-end;transition:transform .12s,box-shadow .12s}
+#uiM .uiBpC:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.5),inset 0 0 0 1px var(--rc)}
+#uiM .uiBpC.sel{box-shadow:0 0 0 1px var(--uiA),0 0 22px rgba(242,162,58,.25)}
+#uiM .uiBpC .uiIc{top:20px;width:52px;height:52px}
+#uiM .uiBpC b{font-size:13px;text-transform:uppercase;letter-spacing:.04em;line-height:1.1}
+#uiM .uiBpC small{font-size:11px;color:var(--uiDim);letter-spacing:.06em;text-transform:uppercase}
+#uiM .uiBpC .ok{position:absolute;right:8px;top:6px;font-size:10px;font-weight:700;letter-spacing:.12em;color:#7ed957}
+#uiM .uiBpC.lock{filter:grayscale(.85) brightness(.6)}
+#uiM .uiBpC.lock:before{content:'';position:absolute;inset:0;background:repeating-linear-gradient(135deg,rgba(255,255,255,.03) 0 6px,transparent 6px 12px)}
+#uiM .uiBpC .lk{position:absolute;right:8px;top:6px;font-size:10px;font-weight:700;letter-spacing:.12em;color:#ff8a70}
+#uiM .uiPart{display:grid;grid-template-columns:26px 1fr auto;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--uiLine);font-size:13px}
+#uiM .uiPart svg{width:22px;height:22px}
+#uiM .uiPart em{font-style:normal;font-weight:700}
+#uiM .uiPart em.no{color:#ff6a50}#uiM .uiPart em.ok{color:#7ed957}
+#uiM .uiEmpty{color:var(--uiDim);font-size:14px;padding:20px 4px}
+/* restyle of the shared windows (TC, traders, guide, crafting panels) */
+.ov{background:rgba(5,7,9,.8);backdrop-filter:blur(5px)}
+.ov .win{background:linear-gradient(180deg,rgba(26,28,30,.97),rgba(14,15,17,.97));border:1px solid rgba(255,255,255,.08);border-top:3px solid var(--uiA)}
+.ov .win .hd{background:transparent;border-bottom:1px solid rgba(255,255,255,.07);padding:12px 16px}
+.ov .win .hd h2{font-size:22px;letter-spacing:.16em}
+.ov .win .close{background:transparent;border:1px solid rgba(255,255,255,.18);color:#ddd;letter-spacing:.12em;font-size:12px}
+.ov .win .close:hover{border-color:var(--uiA);color:#fff}
+/* main menu foreground */
+#menu{background:linear-gradient(90deg,rgba(4,5,7,.84) 0%,rgba(4,5,7,.55) 34%,rgba(4,5,7,0) 62%),linear-gradient(0deg,rgba(0,0,0,.55),transparent 30%)!important;padding:0 0 0 7vw;align-items:stretch}
+#menu>.uiMC{display:flex;flex-direction:column;justify-content:center;min-width:0;padding:40px 0 70px;animation:uiMenuIn .7s ease-out}
+@keyframes uiMenuIn{from{opacity:0;transform:translateX(-24px)}}
+#menu .uiLogo{display:flex;align-items:center;gap:18px;margin-bottom:6px}
+#menu .uiMark{width:64px;height:64px;color:var(--uiA);filter:drop-shadow(0 0 12px rgba(242,162,58,.45));flex:none}
+#menu .logo{font-size:clamp(54px,8.5vw,112px);letter-spacing:.06em;line-height:.85;background:linear-gradient(180deg,#fff 0%,#e8e1d2 55%,#9d968a 100%);-webkit-background-clip:text;background-clip:text;color:transparent;text-shadow:none;filter:drop-shadow(0 4px 0 rgba(0,0,0,.6))}
+#menu .sub{color:var(--uiA);letter-spacing:.42em;margin:10px 0 4px 84px;font-size:15px;display:flex;align-items:center;gap:12px}
+#menu .sub:after{content:'';width:90px;height:2px;background:linear-gradient(90deg,var(--uiA),transparent)}
+#menu .uiDisc{color:rgba(255,255,255,.38);font-size:10.5px;letter-spacing:.2em;margin:0 0 34px 84px!important}
+#menu .uiList{display:flex;flex-direction:column;gap:2px;margin-left:84px;counter-reset:mi}
+#menu .mbtn{position:relative;width:340px;max-width:80vw;font-size:24px;padding:8px 0;color:#bdb6aa;letter-spacing:.12em;transition:color .15s,padding .2s cubic-bezier(.2,.8,.2,1),background .2s;outline:none}
+#menu .mbtn:before{content:'';position:absolute;left:0;top:8px;bottom:8px;width:3px;background:var(--uiA);transform:scaleY(0);transition:transform .2s}
+#menu .mbtn:hover,#menu .mbtn.uiSel,#menu .mbtn:focus-visible{color:#fff;padding-left:20px;background:linear-gradient(90deg,rgba(242,162,58,.16),transparent 80%)}
+#menu .mbtn:hover:before,#menu .mbtn.uiSel:before,#menu .mbtn:focus-visible:before{transform:scaleY(1)}
+#menu .mbtn small{display:block;font-size:11px;letter-spacing:.14em;color:var(--uiA);font-weight:400;margin-top:2px}
+#menu .mbtn.sv2{font-size:24px;padding:8px 0;color:#bdb6aa}#menu .mbtn.sv2:hover,#menu .mbtn.sv2.uiSel{padding-left:20px;color:#fff}
+#menu .uiSub{display:flex;flex-direction:column;gap:2px;margin:0 0 6px 22px;border-left:1px solid rgba(255,255,255,.14);overflow:hidden;max-height:0;transition:max-height .3s ease}
+#menu .uiSub.open{max-height:200px}
+#menu .uiSub .mbtn{font-size:17px;width:300px;padding:5px 0 5px 14px}#menu .uiSub .mbtn:hover,#menu .uiSub .mbtn.uiSel{padding-left:26px}
+#menu .note{position:absolute;right:4vw;bottom:70px;width:360px;max-width:40vw;margin:0;padding:16px 18px;background:rgba(8,10,12,.72);border:1px solid rgba(255,255,255,.1);border-top:3px solid var(--uiA);backdrop-filter:blur(6px);color:#cfc8bb;font-size:13px;line-height:1.5;animation:uiMenuIn .9s ease-out}
+#menu .note .uiNk{font-size:11px;letter-spacing:.24em;color:var(--uiA);font-weight:700;margin-bottom:6px}
+#menu .note .uiNt{font-size:19px;font-weight:700;color:#fff;letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px}
+#menu .uiFootL{position:absolute;left:7vw;right:4vw;bottom:22px;display:flex;justify-content:space-between;gap:16px;font-size:11px;letter-spacing:.18em;color:rgba(255,255,255,.4);text-transform:uppercase}
+#menu .uiFootL span{display:flex;gap:6px;align-items:center}
+@media(max-width:900px){#menu .note{display:none}#menu .sub,#menu .uiDisc,#menu .uiList{margin-left:0!important}}
+/* pause */
+#pause{background:linear-gradient(90deg,rgba(4,5,7,.9),rgba(4,5,7,.7) 45%,rgba(4,5,7,.55));backdrop-filter:blur(5px);align-items:stretch;justify-content:flex-start}
+#pause .card{background:none;max-width:none;width:100%;display:flex;gap:4vw;padding:6vh 6vw;text-align:left;animation:uiMenuIn .3s ease-out}
+#pause .uiPL{width:340px;flex:none;display:flex;flex-direction:column;justify-content:center}
+#pause .uiPR{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;max-width:760px}
+#pause h2{font-size:54px;letter-spacing:.14em;margin:0;line-height:1}
+#pause .uiPk{color:var(--uiA);font-size:12px;letter-spacing:.3em;font-weight:700;margin:6px 0 26px}
+#pause .uiPL .actions{display:flex;flex-direction:column;gap:2px;margin:0!important;justify-content:flex-start!important}
+#pause .uiPL .btn,#pause .uiPL .uiPB{all:unset;position:relative;cursor:pointer;font-weight:700;font-size:21px;letter-spacing:.12em;text-transform:uppercase;color:#bdb6aa;padding:7px 0 7px 16px;transition:color .15s,padding .2s,background .2s}
+#pause .uiPL .btn:hover,#pause .uiPL .uiPB:hover{color:#fff;padding-left:26px;background:linear-gradient(90deg,rgba(242,162,58,.16),transparent 80%)}
+#pause .uiPL .btn:before,#pause .uiPL .uiPB:before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;background:var(--uiA);transform:scaleY(0);transition:transform .2s}
+#pause .uiPL .btn:hover:before,#pause .uiPL .uiPB:hover:before{transform:scaleY(1)}
+#pause .uiPL .uiResume{color:#fff;font-size:26px}
+#pause .uiPL .uiSet{font-size:12px;letter-spacing:.24em;color:var(--uiA);font-weight:700;margin:14px 0 2px}
+#pause .uiPL .uiSetB{font-size:16px!important}
+#pause #pNet{margin-top:14px;font-size:12px}
+#pause .uiPR .uiH{font-size:12px;letter-spacing:.24em;color:var(--uiA);font-weight:700;margin-bottom:8px}
+#pause .uiPR .uiCt{max-height:64vh;overflow:auto;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);padding:8px 12px}
+#pause table{margin:0;width:100%;font-size:13px}
+#pause td{padding:4px 8px;border-bottom:1px solid rgba(255,255,255,.05)}
+#pause td:first-child{color:var(--uiA);white-space:nowrap;width:1%}
+#pause .uiPd{color:var(--uiDim);font-size:12px;margin-top:10px;line-height:1.4}
+`;document.head.appendChild(st)}
+
+/* ---------- shell ---------- */
+function uiBuild(){if(UIM.built)return;UIM.built=true;
+  const m=document.createElement('div');m.id='uiM';m.className='hidden';
+  m.innerHTML=`<div class="uiTop"><div class="uiBrand">OUTBREAK<small>SURVIVOR'S LOG</small></div>
+    <div class="uiTabs"><kbd>Q</kbd>${UIM_TABS.map(t=>`<button class="uiTab" data-tab="${t.id}">${t.n}${t.k?`<i>${t.k}</i>`:''}</button>`).join('')}<kbd>E</kbd></div>
+    <div class="uiMeta"><b id="uiClock"></b><span id="uiSub"></span></div><button class="uiX" id="uiClose">ESC · CLOSE</button></div>
+   <div class="uiBody">
+    <div class="uiPane" data-p="map"></div>
+    <div class="uiPane" data-p="quests"><div class="uiQL" id="uiQL"></div></div>
+    <div class="uiPane" data-p="inv"></div>
+    <div class="uiPane" data-p="skills"></div>
+    <div class="uiPane" data-p="bp"><div id="uiBp" class="hidden"><div class="uiBpCats" id="uiBpCats"></div><div id="uiBpGrid" class="uiBpG"></div><div id="uiBpDet"></div></div></div>
+   </div><div class="uiFoot" id="uiFoot"></div>`;
+  document.body.appendChild(m);UIM.el.root=m;
+  UIM.el.pane={};m.querySelectorAll('.uiPane').forEach(p=>UIM.el.pane[p.dataset.p]=p);
+  m.querySelectorAll('.uiTab').forEach(b=>b.onclick=()=>uiShow(b.dataset.tab));
+  $('#uiClose').onclick=()=>closeAll();
+  // the hosted .ov panels close when their own backdrop is clicked; inside the menu that must not happen
+  m.addEventListener('mousedown',e=>{const t=e.target;if(t&&t.classList&&t.classList.contains('ov'))e.stopPropagation()},true);
+  // blueprints interactions
+  $('#uiBpCats').addEventListener('click',e=>{const b=e.target.closest('button[data-c]');if(!b)return;UIM.bpCat=b.dataset.c;uiRenderBp()});
+  $('#uiBpGrid').addEventListener('click',e=>{const c=e.target.closest('[data-bp]');if(!c)return;UIM.bpSel=c.dataset.bp;uiSfx();uiRenderBp()});
+  $('#uiBpDet').addEventListener('click',e=>{const b=e.target.closest('button[data-craft]');if(!b||b.disabled)return;uiBpCraft(b.dataset.craft,+(b.dataset.n||1))});
+  $('#uiQL').addEventListener('click',e=>{const b=e.target.closest('button[data-jt]');if(!b)return;try{SY.jTab=b.dataset.jt;syJRender()}catch(er){}});
+  uiAdopt()}
+function uiAdopt(){if(!UIM.built)return;const P2=UIM.el.pane;
+  const mv=(sel,pane)=>{const e=$(sel);if(e&&e.parentNode!==P2[pane])P2[pane].appendChild(e);return e};
+  const inv=mv('#inv','inv');if(inv&&!inv.dataset.ui)uiSetupInv(inv);
+  const mp=mv('#mapov','map');if(mp&&!mp.dataset.ui)uiSetupMap(mp);
+  mv('#skills','skills');
+  if($('#syJ'))mv('#syJ','quests');
+  const bp=$('#mapov .bd #bsPanel'),side=$('#uiMapSide');if(bp&&side&&bp.parentNode!==side)side.insertBefore(bp,side.firstChild)}
+function uiSfx(){try{if(typeof sfx==='function')sfx('pick',.25)}catch(e){}}
+function uiCan(){return !!(S&&typeof inGame==='function'&&inGame()&&P&&P.alive)}
+function uiHideShell(){if(UIM.el.root)UIM.el.root.classList.add('hidden');UIM.open=false;
+  for(const s of UIM_OV){const e=$(s);if(e)e.classList.add('hidden')}const bp=$('#uiBp');if(bp)bp.classList.add('hidden');
+  try{if(typeof SY!=='undefined'&&SY.jOpen){SY.jOpen=false;if(SY.el&&SY.el.j)SY.el.j.classList.add('hidden')}}catch(e){}}
+const _uiToggleInv=toggleInv,_uiOpenMap=openMap,_uiSklOpen=typeof sklOpen==='function'?sklOpen:null,_uiSyOpen=typeof syOpenJournal==='function'?syOpenJournal:null;
+function uiShow(tab){if(!uiCan())return;if(!UIM_TABS.some(t=>t.id===tab))tab='inv';uiBuild();
+  const was=UIM.open?UIM.tab:null;
+  for(const s of ['#panel','#guide','#raid']){const e=$(s);if(e)e.classList.add('hidden')}
+  for(const s of UIM_OV){const e=$(s);if(e)e.classList.add('hidden')}$('#uiBp').classList.add('hidden');
+  try{if(typeof SY!=='undefined'&&SY.jOpen){SY.jOpen=false;if(SY.el&&SY.el.j)SY.el.j.classList.add('hidden')}}catch(e){}
+  UIM.open=true;UIM.tab=tab;UIM.el.root.classList.remove('hidden');
+  for(const k in UIM.el.pane)UIM.el.pane[k].classList.toggle('on',k===tab);
+  UIM.el.root.querySelectorAll('.uiTab').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab));
+  uiAdopt();UIM.busy++;
+  try{
+    const free=()=>{openOverlay('#uiBp');if(tab!=='bp')$('#uiBp').classList.add('hidden')}; // pause the game + free the cursor without a hosted panel
+    if(tab==='inv'){_uiToggleInv()}
+    else if(tab==='map'){_uiOpenMap()}
+    else if(tab==='skills'){if(_uiSklOpen)_uiSklOpen();else free()}
+    else if(tab==='quests'){if(_uiSyOpen)_uiSyOpen();else free();uiRenderQuests()}
+    else if(tab==='bp'){uiRenderBp();free()}
+  }catch(e){console.warn('ui: tab',tab,e)}finally{UIM.busy--}
+  uiAdopt();
+  if(tab==='map')uiMapAfter();
+  if(!UIM.open)return; // an opener bailed out (e.g. closeAll) — keep state consistent
+  if(was!==tab)uiSfx();uiMeta();uiFoot()}
+function uiClose(){if(UIM.open)closeAll()}
+function uiCycle(d){const i=UIM_TABS.findIndex(t=>t.id===UIM.tab);uiShow(UIM_TABS[(i+d+UIM_TABS.length)%UIM_TABS.length].id)}
+function uiMeta(){try{const c=$('#uiClock');if(c)c.textContent=typeof clockStr==='function'?clockStr():'';const s=$('#uiSub');if(s)s.textContent=(typeof isNight==='function'&&isNight()?'NIGHT · ':'')+'HP '+Math.max(0,Math.round(P.hp))}catch(e){}}
+function uiFoot(){const f=$('#uiFoot');if(!f)return;const k=(a,b)=>`<span>${a.split(' ').map(x=>`<kbd>${x}</kbd>`).join('')} ${b}</span>`;
+  const t={inv:k('LMB','Select')+'<span>Drag an item onto a quick slot to equip · onto ✕ to drop</span>',map:k('LMB','Set waypoint')+k('RMB','Clear waypoint'),
+    quests:'<span>Missions · side jobs · story so far</span>',skills:k('1 2 3','Switch tree')+'<span>Click a perk to learn it</span>',bp:k('LMB','Inspect')+'<span>Craft from the detail panel</span>'}[UIM.tab]||'';
+  f.innerHTML=k('Q E','Switch tab')+k('Esc','Close')+t}
+
+/* ---------- overlay plumbing ---------- */
+{const _ao=anyOpen;anyOpen=function(){return UIM.open||_ao.apply(this,arguments)}}
+{const _ca=closeAll;closeAll=function(){if(UIM.open)uiHideShell();return _ca.apply(this,arguments)}}
+{const _oo=openOverlay;openOverlay=function(id){if(UIM.open&&!UIM.busy&&!['#inv','#mapov','#skills','#syJ','#uiBp'].includes(id))uiHideShell();return _oo.apply(this,arguments)}}
+toggleInv=function(){if(UIM.open&&UIM.tab==='inv'){closeAll();return}if(!P||!P.alive)return;uiShow('inv')};
+openMap=function(){if(UIM.open&&UIM.tab==='map'){closeAll();return}uiShow('map')};
+if(_uiSklOpen)sklOpen=function(){uiShow('skills')};
+if(_uiSyOpen)syOpenJournal=function(){uiShow('quests')};
+if(typeof openGuide==='function'){const _og=openGuide;openGuide=function(){if(UIM.open)uiHideShell();return _og.apply(this,arguments)}}
+if(typeof showMenu==='function'){const _sm=showMenu;showMenu=function(){if(UIM.open)uiHideShell();return _sm.apply(this,arguments)}}
+onHook('death',()=>{if(UIM.open)uiHideShell()});
+onHook('newGame',()=>{if(UIM.open)uiHideShell();UIM.bpSel=null});
+
+/* ---------- keys ---------- */
+addEventListener('keydown',e=>{if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if(!S||typeof inGame!=='function'||!inGame())return;const k=(e.key||'').toLowerCase();
+  if(UIM.open){
+    if(k==='q'||k==='arrowleft'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)uiCycle(-1);return}
+    if(k==='e'||k==='arrowright'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)uiCycle(1);return}
+    if(k==='u'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat){if(UIM.tab==='skills')closeAll();else uiShow('skills')}return}
+    if(k==='l'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat){if(UIM.tab==='quests')closeAll();else uiShow('quests')}return}
+    return}
+  if(k==='u'&&!e.repeat&&P&&P.alive&&!anyOpen()){e.preventDefault();e.stopImmediatePropagation();uiShow('skills');return}},true);
+
+/* ---------- inventory ---------- */
+function uiSetupInv(inv){inv.dataset.ui='1';const cols=inv.querySelector('.cols');if(!cols)return;const A=cols.children[0];const desc=$('#invDesc');
+  if(A&&desc){const mid=document.createElement('div');mid.className='uiInvMid';mid.appendChild(desc);cols.insertBefore(mid,cols.children[1]||null)}
+  if(A){const top=document.createElement('div');top.innerHTML=`<div class="sec">Quick slots</div><div class="uiHot" id="uiHot"></div><div class="uiFil" id="uiFil"></div>`;
+    const invSec=[...A.querySelectorAll('.sec')].find(s=>/inventory/i.test(s.textContent));
+    A.insertBefore(top,A.firstChild);if(invSec)invSec.textContent='Backpack'}
+  $('#uiFil').addEventListener('click',e=>{const b=e.target.closest('button[data-g]');if(!b)return;UIM.invCat=b.dataset.g;uiInvDecorate()});
+  const hot=$('#uiHot');
+  hot.addEventListener('click',e=>{const c=e.target.closest('[data-hs]');if(!c)return;const i=+c.dataset.hs;
+    if(i<0){if(selItem&&P.inv[selItem])uiDrop(selItem,P.inv[selItem]);return}
+    if(selItem&&P.inv[selItem]&&uiCanHot(selItem))assignHot(selItem,i);else if(P.hot[i]){selItem=P.hot[i];renderInv()}});
+  hot.addEventListener('contextmenu',e=>{const c=e.target.closest('[data-hs]');if(!c)return;e.preventDefault();const i=+c.dataset.hs;if(i>=0&&P.hot[i]){P.hot[i]=null;updateHotbar();renderInv()}});
+  hot.addEventListener('dragover',e=>{const c=e.target.closest('[data-hs]');if(!c||!UIM.drag)return;e.preventDefault();hot.querySelectorAll('.over').forEach(x=>x.classList.remove('over'));c.classList.add('over')});
+  hot.addEventListener('dragleave',e=>{const c=e.target.closest('[data-hs]');if(c)c.classList.remove('over')});
+  hot.addEventListener('drop',e=>{const c=e.target.closest('[data-hs]');hot.querySelectorAll('.over').forEach(x=>x.classList.remove('over'));if(!c||!UIM.drag)return;e.preventDefault();const id=UIM.drag;UIM.drag=null;const i=+c.dataset.hs;
+    if(!P.inv[id])return;if(i<0){uiDrop(id,P.inv[id]);return}if(!uiCanHot(id)){uiToast(uiItem(id).n+' cannot go in the hotbar','warn');return}selItem=id;assignHot(id,i);uiSfx()});
+  const grid=$('#invGrid');
+  grid.addEventListener('dragstart',e=>{const s=e.target.closest&&e.target.closest('.slot[data-id]');if(!s)return;UIM.drag=s.dataset.id;try{e.dataTransfer.setData('text/plain',s.dataset.id);e.dataTransfer.effectAllowed='move'}catch(er){}});
+  grid.addEventListener('dragend',()=>{UIM.drag=null;hot.querySelectorAll('.over').forEach(x=>x.classList.remove('over'))});
+  grid.addEventListener('dblclick',e=>{const s=e.target.closest('.slot[data-id]');if(s)uiUse(s.dataset.id)});
+  $('#invDesc').addEventListener('click',e=>{const b=e.target.closest('button[data-ua]');if(!b||b.disabled)return;const id=b.dataset.id,a=b.dataset.ua;
+    if(a==='use')uiUse(id);else if(a==='drop1')uiDrop(id,1);else if(a==='split')uiDrop(id,Math.floor((P.inv[id]||0)/2));else if(a==='dropall')uiDrop(id,P.inv[id]||0)})}
+function uiCanHot(id){const it=uiItem(id);return !!(it.hot||it.food||it.heal||it.dep||it.melee||it.ranged)}
+function uiUse(id){const it=uiItem(id);if(!P||!P.alive||!(P.inv[id]>0))return;
+  if(it.food&&typeof eat==='function'){eat(id);renderInv();return}
+  if(it.wear&&typeof wear==='function'){wear(id);renderInv();return}
+  if(uiCanHot(id)){let i=P.hot.indexOf(id);if(i<0){i=P.hot.indexOf(null);if(i<0)i=P.sel;P.hot[i]=id;updateHotbar()}P.sel=i;
+    closeAll();try{selChanged()}catch(e){}
+    if(it.heal){setTimeout(()=>{try{if(S.active&&P.alive&&P.hot[P.sel]===id)primary()}catch(e){}},60)}return}
+  uiToast('Nothing to use — craft with it or store it','info')}
+function uiDrop(id,n){n=Math.floor(n);if(!P||!P.alive||!(n>0)||!(P.inv[id]>=n))return;const it=uiItem(id);
+  if(typeof dropBag!=='function'){uiToast('Dropping is not available','warn');return}
+  const fx=-Math.sin(P.yaw),fz=-Math.cos(P.yaw);take(id,n);try{dropBag(P.x+fx*1.3,P.z+fz*1.3,{[id]:n},false)}catch(e){console.warn('ui drop',e)}
+  try{feedMsg(`Dropped ${n} × ${it.n}`)}catch(e){}if(!P.inv[id]&&selItem===id)selItem=null;renderInv()}
+function uiStatRows(id){const it=uiItem(id),r=[];
+  const W=it.melee||it.ranged;if(W){if(W.dmg!=null)r.push(['Damage',W.dmg,100]);if(it.melee&&W.reach!=null)r.push(['Reach',W.reach,4,' m']);if(it.ranged&&W.speed)r.push(['Velocity',W.speed,80]);
+    if(W.rate)r.push(['Speed',+(1/W.rate).toFixed(2),3,'/s'])}
+  if(it.food){r.push(['Calories',it.food.cal||0,100]);r.push(['Hydration',it.food.hyd||0,60]);if(it.food.poison)r.push(['Sickness',it.food.poison,50])}
+  if(it.heal)r.push(['Healing',it.heal,100]);if(it.regen)r.push(['Regen',it.regen,60]);
+  if(it.prot)r.push(['Protection',Math.round(it.prot*100),60,'%']);if(it.warm)r.push(['Warmth',it.warm,15,'°']);
+  return r}
+function uiInvDecorate(){if(!UIM.open||UIM.tab!=='inv'||!P)return;
+  const fil=$('#uiFil');if(fil){const cnt={all:0};for(const id in P.inv)if(P.inv[id]>0){cnt.all++;const g=uiGroup(id);cnt[g]=(cnt[g]||0)+1}
+    fil.innerHTML=UIM_GROUPS.map(([g,n])=>`<button data-g="${g}" class="${UIM.invCat===g?'on':''}">${n} ${cnt[g]||0}</button>`).join('')}
+  document.querySelectorAll('#invGrid .slot').forEach(s=>{const id=s.dataset.id;if(!id){s.classList.toggle('uiOff',UIM.invCat!=='all');return}
+    const rr=UIM_RAR[uiRarity(id)];s.style.setProperty('--rc',rr[2]);s.draggable=true;
+    if(!s.querySelector('.uiIc'))s.insertAdjacentHTML('afterbegin',`<div class="uiIc">${uiSvg(uiIconKey(id))}</div><div class="uiRb">${rr[1].toUpperCase()}</div>`);
+    s.classList.toggle('uiOff',UIM.invCat!=='all'&&uiGroup(id)!==UIM.invCat);
+    if(!s.querySelector('.ixdur2')){const f=uiDur(id);if(f!=null)s.insertAdjacentHTML('beforeend',`<i class="ixdur2"><b style="width:${Math.max(3,f*100).toFixed(0)}%;background:${uiDurCol(f)}"></b></i>`)}});
+  const hot=$('#uiHot');if(hot)hot.innerHTML=P.hot.map((id,i)=>{const it=id&&uiItem(id);return `<div data-hs="${i}" class="${i===P.sel?'on':''}" style="--rc:${id?UIM_RAR[uiRarity(id)][2]:'#888'}" title="${id?uiEsc(it.n)+' · right-click to clear':'Empty quick slot'}"><b>${i+1}</b>${id?uiSvg(uiIconKey(id)):''}</div>`}).join('')+`<div data-hs="-1" class="uiDropZ" title="Drop selected item">✕ Drop</div>`;
+  const D=$('#invDesc');const id=selItem;if(!D||!id||!P.inv[id])return;const it=uiItem(id),ri=uiRarity(id),rr=UIM_RAR[ri];D.style.setProperty('--rc',rr[2]);
+  const h3=D.querySelector(':scope>h3');if(h3)h3.remove();
+  let h=`<div class="uiDH"><div class="uiDIc">${uiSvg(uiIconKey(id))}</div><div><div class="uiDR">${rr[1]} · ${uiEsc(it.cat||'Item')}</div><h3>${uiEsc(it.n)}</h3><div class="uiDC">×${P.inv[id]} in backpack${P.hot.indexOf(id)>=0?' · quick slot '+(P.hot.indexOf(id)+1):''}</div></div></div>`;
+  const rows=uiStatRows(id);const eq=P.hot[P.sel];const cmp=eq&&eq!==id&&uiItem(eq)&&((it.melee&&uiItem(eq).melee)||(it.ranged&&uiItem(eq).ranged)||(it.food&&uiItem(eq).food))?eq:null;const er=cmp?uiStatRows(cmp):[];
+  if(rows.length){h+=`<div class="sec">Stats</div>`;if(cmp)h+=`<div class="uiCmp">Compared with ${uiEsc(uiItem(cmp).n)} (equipped)</div>`;h+='<div class="uiSt">';
+    for(const [n,v,mx,u] of rows){const o=er.find(x=>x[0]===n);const d=o?+(v-o[1]).toFixed(2):0;const bad=n==='Sickness';
+      h+=`<span>${n}</span><i><b style="width:${clamp(v/mx*100,2,100).toFixed(0)}%"></b></i><em>${v}${u||''}</em><u class="${d?((d>0)!==bad?'up':'dn'):''}">${d?(d>0?'▲ +':'▼ ')+d:''}</u>`}
+    h+='</div>'}
+  const f=uiDur(id);if(f!=null)h+=`<div class="uiSt"><span>Condition</span><i><b style="width:${Math.max(2,f*100).toFixed(0)}%;background:${uiDurCol(f)}"></b></i><em>${Math.round(f*100)}%</em><u></u></div>`;
+  const n=P.inv[id];const useL=it.food?'Eat':it.heal?'Use':it.wear?'Wear':uiCanHot(id)?'Equip':'';
+  h+=(`<div class="uiAct" style="margin:0 0 12px;padding:0 0 12px;border-top:0;border-bottom:1px solid var(--uiLine)">${useL?`<button class="btn sm" data-ua="use" data-id="${id}">${useL}</button>`:''}<button class="btn sm gray" data-ua="drop1" data-id="${id}">Drop 1</button><button class="btn sm gray" data-ua="split" data-id="${id}" ${n>1?'':'disabled'} title="Drop half the stack (for a teammate)">Split ½</button><button class="btn sm red" data-ua="dropall" data-id="${id}">Drop all</button></div>`);D.insertAdjacentHTML('afterbegin',h)}
+{const _ri=renderInv;renderInv=function(){const r=_ri.apply(this,arguments);try{uiInvDecorate()}catch(e){console.warn('ui: inv',e)}return r}}
+
+/* ---------- map ---------- */
+function uiSetupMap(mp){mp.dataset.ui='1';const bd=mp.querySelector('.bd');if(!bd)return;const side=document.createElement('div');side.id='uiMapSide';
+  side.innerHTML=`<div class="uiCard"><div class="uiH">Legend</div><div class="uiLeg"><i style="background:#3fb0ff"></i>You<i style="background:#ffd24a"></i>Objective / waypoint<i style="background:#4fd1ff"></i>Your waypoint<i style="background:#e05a40"></i>Sleeping bags<i style="background:#e8c84a"></i>Radiation zone<i style="background:#8fe08a"></i>Safe zone</div></div>
+   <div class="uiCard"><div class="uiH">Waypoints</div><div id="uiWpList"></div><div class="actions" style="margin-top:8px"><button class="btn sm gray" id="uiWpClr">Clear my waypoint</button></div></div>`;
+  bd.appendChild(side);
+  $('#uiWpClr').onclick=()=>{try{HUD.clearWaypoint('ui_user')}catch(e){}uiMapAfter()};
+  const c=$('#bigmap');if(!c)return;
+  const pos=e=>{const r=c.getBoundingClientRect();return{x:(e.clientX-r.left)/r.width*WS,z:(e.clientY-r.top)/r.height*WS}};
+  c.addEventListener('click',e=>{if(typeof HUD==='undefined'||!HUD.setWaypoint)return;const p=pos(e);HUD.setWaypoint('ui_user',{x:p.x,z:p.z,label:'Waypoint',color:'#4fd1ff'});uiSfx();uiMapAfter()});
+  c.addEventListener('contextmenu',e=>{e.preventDefault();try{HUD.clearWaypoint('ui_user')}catch(er){}uiMapAfter()})}
+function uiMapAfter(){try{drawBigMap()}catch(e){}const L=$('#uiWpList');if(!L)return;let w=[];try{w=typeof HUD!=='undefined'&&HUD.waypoints?HUD.waypoints:[]}catch(e){}
+  L.innerHTML=w.length?w.slice(0,12).map(p=>`<div class="uiWp"><i style="background:${uiEsc(p.color||'#ffd24a')}"></i><span>${uiEsc(p.label||(p.id==='ui_user'?'Waypoint':'Marker'))}</span><em>${Math.round(Math.hypot(p.x-P.x,p.z-P.z))} m</em></div>`).join(''):'<div class="lab">No waypoints. Click the map to place one.</div>'}
+
+/* ---------- quests ---------- */
+function uiRenderQuests(){const el=$('#uiQL');if(!el)return;let q=null;try{q=typeof HUD!=='undefined'?HUD.quest:null}catch(e){}
+  let t='',d='',st='';if(q&&q.title){t=q.title;d=q.text||'';st=q.step!=null&&q.step!==''?String(q.step):''}
+  else{const ob=$('#objective');if(ob){const tt=ob.querySelector('.t'),dd=ob.querySelector('.d');t=tt?tt.textContent:'';d=dd?dd.textContent:''}}
+  let wps=[];try{wps=(HUD.waypoints||[]).filter(w=>!w.marker)}catch(e){}
+  const has=!!_uiSyOpen;
+  el.innerHTML=`<div class="uiCard uiQA"><div class="k">ACTIVE${st?' · '+uiEsc(typeof st==='string'?st.toUpperCase():st):''}</div><div class="t">${uiEsc(t||'No active objective')}</div><div class="d">${uiEsc(d||'Explore, scavenge and listen to the radio. New jobs appear here.')}</div></div>
+   ${wps.length?`<div class="uiCard"><div class="uiH">Tracked</div>${wps.slice(0,6).map(p=>`<div class="uiWp"><i style="background:${uiEsc(p.color||'#ffd24a')}"></i><span>${uiEsc(p.label||'Waypoint')}</span><em>${Math.round(Math.hypot(p.x-P.x,p.z-P.z))} m</em></div>`).join('')}</div>`:''}
+   ${has?`<div class="uiCard"><div class="uiH">Journal</div><div class="uiQB"><button class="btn sm gray" data-jt="m">Missions</button><button class="btn sm gray" data-jt="s">Side jobs</button><button class="btn sm gray" data-jt="l">Story</button><button class="btn sm gray" data-jt="z">Safe zones</button></div></div>`
+     :'<div class="uiCard">The story journal is not available in this build.</div>'}`}
+
+/* ---------- blueprints ---------- */
+function uiBpList(){let L=null;
+  if(typeof BPX!=='undefined'&&BPX&&typeof BPX.list==='function'){try{L=BPX.list()}catch(e){L=null}}
+  if(Array.isArray(L))return L.map(b=>({id:b.id,name:b.name||uiItem(b.result&&b.result.id||b.id).n,cat:b.cat||'Other',desc:b.desc||'',icon:b.icon,known:!!b.known,canCraft:!!b.canCraft,parts:b.parts||{},result:b.result||{id:b.id,n:1},bpx:true,block:b.block||null,wb:b.wb|0,time:b.time,how:b.how||''}));
+  if(typeof RECIPES==='undefined')return [];
+  return RECIPES.filter(r=>r&&ITEMS[r.id]).map(r=>{let blk=null;try{blk=craftBlock(r)}catch(e){}const known=typeof bpKnown==='function'?bpKnown(r):true;
+    return {id:r.id,name:ITEMS[r.id].n,cat:r.wb?'Workbench':r.cat||'Basic',desc:ITEMS[r.id].u||ITEMS[r.id].d||'',known,canCraft:!blk,parts:r.cost||{},result:{id:r.id,n:r.out||1},block:blk,wb:r.wb,time:r.time,rc:r.rc}})}
+function uiBpIcon(b){const k=b.icon&&UIM_IC[b.icon]?b.icon:null;return k||uiIconKey(b.result&&b.result.id||b.id)}
+function uiRenderBp(){const L=uiBpList();const cats={};for(const b of L)cats[b.cat]=(cats[b.cat]||0)+1;
+  if(UIM.bpCat!=='all'&&!cats[UIM.bpCat])UIM.bpCat='all';
+  $('#uiBpCats').innerHTML=`<div class="sec">Categories</div><button data-c="all" class="${UIM.bpCat==='all'?'on':''}">All<em>${L.length}</em></button>`+Object.keys(cats).map(c=>`<button data-c="${uiEsc(c)}" class="${UIM.bpCat===c?'on':''}">${uiEsc(c)}<em>${cats[c]}</em></button>`).join('')+
+    `<div class="lab" style="margin-top:14px;line-height:1.4">${L.filter(b=>b.known).length} of ${L.length} known${typeof BPX==='undefined'?'<br>Recipes from the crafting list':''}</div>`;
+  const vis=L.filter(b=>UIM.bpCat==='all'||b.cat===UIM.bpCat).sort((a,b)=>(b.known-a.known)||(b.canCraft-a.canCraft));
+  if(!vis.some(b=>b.id===UIM.bpSel))UIM.bpSel=vis.length?vis[0].id:null;
+  $('#uiBpGrid').innerHTML=vis.length?vis.map(b=>{const rid=b.result&&b.result.id||b.id;const rr=UIM_RAR[uiRarity(rid)];
+    return `<div class="uiBpC ${b.known?'':'lock'} ${UIM.bpSel===b.id?'sel':''}" data-bp="${uiEsc(b.id)}" style="--rc:${rr[2]}"><div class="uiIc">${uiSvg(uiBpIcon(b))}</div>${b.known?(b.canCraft?'<span class="ok">READY</span>':''):'<span class="lk">LOCKED</span>'}<b>${uiEsc(b.name)}${b.result&&b.result.n>1?' ×'+b.result.n:''}</b><small>${rr[1]} · ${uiEsc(b.cat)}</small></div>`}).join(''):'<div class="uiEmpty">No blueprints in this category.</div>';
+  const b=vis.find(x=>x.id===UIM.bpSel);const D=$('#uiBpDet');if(!b){D.innerHTML='';return}
+  const rid=b.result&&b.result.id||b.id,rr=UIM_RAR[uiRarity(rid)];
+  const parts=Object.entries(b.parts||{}).map(([k,n])=>{const hv=P.inv[k]||0;return `<div class="uiPart" style="--rc:${UIM_RAR[uiRarity(k)][2]}"><span style="color:var(--rc)">${uiSvg(uiIconKey(k))}</span><span>${uiEsc(uiItem(k).n)}</span><em class="${hv>=n?'ok':'no'}">${hv} / ${n}</em></div>`}).join('');
+  let blk=b.block;if(!blk&&!b.known)blk='Blueprint not learned';if(!blk&&!b.canCraft)blk='Missing parts';
+  const can5=b.bpx?!blk:(()=>{try{return !craftBlock(recipeOf(b.id),5)}catch(e){return false}})();
+  D.innerHTML=`<div class="idesc" style="--rc:${rr[2]};min-height:0"><div class="uiDH"><div class="uiDIc">${uiSvg(uiBpIcon(b))}</div><div><div class="uiDR">${rr[1]} · ${uiEsc(b.cat)}</div><h3>${uiEsc(b.name)}</h3><div class="uiDC">${b.known?'<span class="good">Blueprint known</span>':'<span class="warn">Locked</span>'}${b.time?` · ${b.time}s`:''}${b.wb?` · Workbench ${b.wb}`:''}</div></div></div>
+    <div style="color:#d2ccc1">${uiEsc(b.desc)}</div>${(()=>{const r=uiStatRows(rid);return r.length?'<div class="sec" style="margin-top:12px">Stats</div><div class="uiSt">'+r.map(([n,v,mx,u])=>`<span>${n}</span><i><b style="width:${clamp(v/mx*100,2,100).toFixed(0)}%"></b></i><em>${v}${u||''}</em><u></u>`).join('')+'</div>':''})()}
+    <div class="sec" style="margin-top:12px">Required parts</div>${parts||'<div class="lab">No parts needed.</div>'}
+    ${blk?`<div class="warn" style="margin-top:10px">${uiEsc(blk)}</div>`:''}${!b.known?`<div class="lab" style="margin-top:6px;text-transform:none;letter-spacing:.02em">${b.how?uiEsc(b.how):`Find this blueprint while scavenging${b.rc?` or research it for ${b.rc} scrap`:''}.`}</div>`:''}
+    <div class="uiAct"><button class="btn" data-craft="${uiEsc(b.id)}" data-n="1" ${blk?'disabled':''}>Craft</button><button class="btn gray" data-craft="${uiEsc(b.id)}" data-n="5" ${can5?'':'disabled'}>Craft ×5</button></div></div>`}
+function uiBpCraft(id,n){let ok=false;try{if(typeof BPX!=='undefined'&&BPX&&typeof BPX.craft==='function'&&uiBpList().some(b=>b.bpx&&b.id===id))ok=!!BPX.craft(id,n||1);
+  else if(typeof craft==='function'){const q=S.queue?S.queue.length:0;craft(id,n||1);ok=!S.queue||S.queue.length>q}}catch(e){console.warn('ui: craft',e)}
+  if(!ok)uiToast('Cannot craft that right now','warn');uiRenderBp()}
+
+/* ---------- periodic refresh ---------- */
+onHook('hud',()=>{if(!UIM.open)return;const t=performance.now();
+  if(t-UIM.qT>1000){UIM.qT=t;uiMeta();if(UIM.tab==='quests')uiRenderQuests()}
+  if(UIM.tab==='map'&&t-UIM.mapT>600){UIM.mapT=t;uiMapAfter()}
+  if(UIM.tab==='bp'&&t-UIM.bpT>1500){UIM.bpT=t;uiRenderBp()}
+  if(!P.alive)uiHideShell()});
+
+/* ---------- controls table ---------- */
+{const tb=document.querySelector('#pause table');if(tb){const rows=[...tb.querySelectorAll('tr')];
+  const set=(re,a,b)=>{const r=rows.find(x=>re.test(x.cells[0]&&x.cells[0].textContent||''));if(r){r.cells[0].textContent=a;if(b!=null)r.cells[1].innerHTML=b}return r};
+  const r=set(/^Tab$/,'I / Tab','Menu: Inventory &amp; crafting');
+  set(/^G \/ M$/,'G / M','Field Guide / Menu: Map');
+  set(/^J \/ U$/,'J / O',null);
+  set(/^Q \/ K$/,'Q / U',null);
+  const add='<tr><td>L / U</td><td>Menu: Quests journal / Skills (K also works)</td></tr><tr><td>Q / E</td><td>Inside the menu: previous / next tab (Map · Quests · Inventory · Skills · Blueprints)</td></tr>';
+  if(r)r.insertAdjacentHTML('afterend',add);else tb.insertAdjacentHTML('beforeend',add)}}
+
+/* ---------- pause menu ---------- */
+function uiSettingsAvail(){return{gfx:typeof GFXS!=='undefined'&&GFXS&&typeof GFXS.open==='function',voice:typeof VOICE!=='undefined'&&VOICE&&typeof VOICE.open==='function'}}
+function uiOpenGfx(){const a=uiSettingsAvail();if(a.gfx){try{GFXS.open()}catch(e){console.warn('ui: GFXS',e)}}else{const b=$('#pGfx');if(b)b.click();else uiToast('Graphics settings are not available','info')}}
+function uiOpenVoice(){const a=uiSettingsAvail();if(a.voice){try{VOICE.open()}catch(e){console.warn('ui: VOICE',e)}}else uiToast('Voice chat is not available in this build','info')}
+{const card=document.querySelector('#pause .card');if(card&&!card.dataset.ui){card.dataset.ui='1';
+  const h2=card.querySelector('h2'),desc=h2&&h2.nextElementSibling,tb=card.querySelector('table'),net=$('#pNet'),act=card.querySelector('.actions');
+  const L=document.createElement('div');L.className='uiPL';const R2=document.createElement('div');R2.className='uiPR';
+  if(h2){h2.textContent='PAUSED';L.appendChild(h2)}L.insertAdjacentHTML('beforeend','<div class="uiPk">CLICK ANYWHERE TO RESUME</div>');
+  const res=document.createElement('button');res.className='uiPB uiResume';res.id='uiResume';res.textContent='Resume';L.appendChild(res);
+  if(act)L.appendChild(act);
+  L.insertAdjacentHTML('beforeend','<div class="uiSet">SETTINGS</div><button class="uiPB uiSetB" id="uiPGfx">Graphics</button><button class="uiPB uiSetB" id="pVoice">Voice</button>');
+  if(net)L.appendChild(net);
+  R2.insertAdjacentHTML('beforeend','<div class="uiH">CONTROLS</div>');const ct=document.createElement('div');ct.className='uiCt';if(tb)ct.appendChild(tb);R2.appendChild(ct);
+  if(desc){desc.className='uiPd';desc.removeAttribute('style');R2.appendChild(desc)}
+  card.innerHTML='';card.appendChild(L);card.appendChild(R2);
+  // order: Save, Graphics: High (post FX toggle), Sound, Main menu stay where the other modules put them
+  $('#uiPGfx').addEventListener('click',e=>{e.stopPropagation();uiOpenGfx()});
+  $('#pVoice').addEventListener('click',e=>{e.stopPropagation();uiOpenVoice()});
+  ct.addEventListener('click',e=>e.stopPropagation());
+  const pm=$('#pMenu');if(pm&&act)act.appendChild(pm);
+  const gs=$('#pGfxS');if(gs){gs.classList.add('uiSetB');$('#uiPGfx').replaceWith(gs)} // gfx3's own Graphics button takes the Settings slot
+  const pv=$('#pVoice');for(const id of ['pGfx','pSound']){const b=$('#'+id);if(b&&pv){b.classList.add('uiSetB');pv.parentNode.insertBefore(b,net&&net.parentNode===L?net:null)}}}}
+
+/* ---------- main menu foreground ---------- */
+function uiIntro(){try{if(typeof CINE!=='undefined'&&CINE&&typeof CINE.playIntro==='function'){CINE.playIntro();return}}catch(e){console.warn('ui: CINE',e)}
+  try{if(typeof OBI!=='undefined'&&OBI&&typeof OBI.play==='function')OBI.play()}catch(e){console.warn('ui: OBI',e)}}
+function uiMenuBuild(){const menu=$('#menu');if(!menu||menu.dataset.ui)return;const col=menu.firstElementChild;if(!col)return;menu.dataset.ui='1';col.classList.add('uiMC');
+  const logo=col.querySelector('.logo'),sub=col.querySelector('.sub'),disc=sub&&sub.nextElementSibling&&!sub.nextElementSibling.classList.contains('mbtn')?sub.nextElementSibling:null,note=col.querySelector('.note');
+  if(logo){const w=document.createElement('div');w.className='uiLogo';w.innerHTML=`<svg class="uiMark" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M32 6a26 26 0 1 1-18.4 7.6"/><path d="M32 18a14 14 0 1 0 9.9 4.1"/><path d="M8 8l14 14M32 32l22 22"/><circle cx="32" cy="32" r="3.5" fill="currentColor"/></svg>`;logo.parentNode.insertBefore(w,logo);w.appendChild(logo)}
+  if(disc){disc.className='uiDisc';disc.removeAttribute('style')}
+  const list=document.createElement('div');list.className='uiList';const btns=[...col.querySelectorAll(':scope>.mbtn')];
+  (note||null)?col.insertBefore(list,note):col.appendChild(list);for(const b of btns)list.appendChild(b);
+  // intro: cinema's 3D intro when present, otherwise the narrated 2D intro
+  let ib=$('#mIntro');if(!ib){ib=document.createElement('button');ib.className='mbtn';ib.id='mIntro';ib.textContent='Watch intro';list.appendChild(ib)}ib.onclick=e=>{e.preventDefault();uiIntro()};
+  const sb=document.createElement('button');sb.className='mbtn';sb.id='uiMSettings';sb.textContent='Settings';list.appendChild(sb);
+  const sm=document.createElement('div');sm.className='uiSub';sm.id='uiMSub';sm.innerHTML='<button class="mbtn" id="uiMGfx">Graphics</button><button class="mbtn" id="uiMVoice">Voice</button><button class="mbtn" id="uiMSound">Sound: on</button>';list.appendChild(sm);
+  sb.onclick=()=>{sm.classList.toggle('open');uiMenuSnd()};
+  $('#uiMGfx').onclick=()=>uiOpenGfx();$('#uiMVoice').onclick=()=>uiOpenVoice();
+  $('#uiMSound').onclick=()=>{try{muted=!muted}catch(e){}uiMenuSnd();const p=$('#pSound');if(p)p.textContent='Sound: '+(muted?'off':'on')};
+  if(note){const txt=note.innerHTML;note.innerHTML=`<div class="uiNk">FIELD REPORT · DAY 77</div><div class="uiNt">The quarantine holds</div><div>${txt}</div>`;menu.appendChild(note)}
+  const ft=document.createElement('div');ft.className='uiFootL';ft.innerHTML='<span>Outbreak · build 12 · unofficial fan-made</span><span><kbd>↑</kbd><kbd>↓</kbd> select <kbd>Enter</kbd> confirm</span>';menu.appendChild(ft)}
+function uiMenuSnd(){const b=$('#uiMSound');try{if(b)b.textContent='Sound: '+(muted?'off':'on')}catch(e){}}
+function uiMenuNav(e){const menu=$('#menu');if(!menu||menu.classList.contains('hidden'))return;if(S&&typeof inGame==='function'&&inGame())return;
+  if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
+  if([...document.querySelectorAll('.ov')].some(o=>!o.classList.contains('hidden')))return;
+  const k=e.key;if(k!=='ArrowDown'&&k!=='ArrowUp'&&k!=='Enter')return;
+  const bs=[...menu.querySelectorAll('.mbtn')].filter(b=>b.offsetParent!==null&&!(b.closest('.uiSub')&&!b.closest('.uiSub').classList.contains('open')));if(!bs.length)return;
+  let i=bs.findIndex(b=>b.classList.contains('uiSel'));
+  if(k==='Enter'){if(i>=0&&document.activeElement!==bs[i]){e.preventDefault();bs[i].click()}return}
+  e.preventDefault();i=i<0?0:(i+(k==='ArrowDown'?1:-1)+bs.length)%bs.length;bs.forEach(b=>b.classList.remove('uiSel'));bs[i].classList.add('uiSel');try{bs[i].focus({preventScroll:true})}catch(er){}}
+addEventListener('keydown',uiMenuNav);
+document.addEventListener('mouseover',e=>{const b=e.target&&e.target.closest&&e.target.closest('#menu .mbtn');if(!b)return;document.querySelectorAll('#menu .mbtn.uiSel').forEach(x=>{if(x!==b)x.classList.remove('uiSel')});b.classList.add('uiSel')});
+setTimeout(()=>{try{uiMenuBuild()}catch(e){console.warn('ui: menu',e)}},40);
 
 /* ================= VOICE CHAT: PEERJS MEDIA CALLS, PUSH-TO-TALK AND PROXIMITY ================= */
 // Full-mesh voice: every pair of players in an online game gets one direct PeerJS media call.
