@@ -16435,6 +16435,270 @@ function hook(){try{const m=document.getElementById('mGuide');if(m&&!document.ge
 setTimeout(hook,0);
 return{play,finish,O}})();
 
+/* ================= VOICE CHAT: PEERJS MEDIA CALLS, PUSH-TO-TALK AND PROXIMITY ================= */
+// Full-mesh voice: every pair of players in an online game gets one direct PeerJS media call.
+// · The host keeps the voice roster: clients send {k:'vc_st',on,mu}; the host broadcasts {k:'vc_peers',list:[[id,on,mu],…]}
+//   whenever it changes (joins, leaves, toggles) and every 8 s. Ping connections ({ping:1} metadata) never enter NET.conns,
+//   so they never appear in the roster and never get calls.
+// · Of each pair, the peer with the lexically lower id places the call (metadata {vc:1}); the other answers.
+//   Failed or silent calls retry with backoff; after repeated failures the peer is shown as "blocked by network".
+// · Outgoing audio = mic -> input gain -> gate -> MediaStreamDestination. Mute, push-to-talk and voice activation only move
+//   the gate, so calls never renegotiate. Without a mic (denied / missing) the stream is silent: listen-only still works.
+// · Incoming audio: muted <audio> (Chrome needs it for remote WebRTC audio in WebAudio) + source -> analyser (speaking
+//   indicator) -> per-player gain -> [panner in proximity mode] -> output gain -> destination.
+// · Mic permission is only requested when the player enables voice (prompt on first online game, the Voice panel, or Y).
+// API: VOICE.open(), VOICE.close(), VOICE.state() -> {on,muted,talking,peers:[{id,name,connected,speaking,muted,vol,status}]},
+//      VOICE.enable(bool), VOICE.toggleMute(), VOICE.setMode('open'|'ptt'). Key: Y (open mic: toggle mute · PTT: hold to talk).
+const VC={
+  cfg:{on:false,mode:'open',dev:'',inVol:1,outVol:1,thr:.32,prox:false,pl:{}},
+  ctx:null,master:null,dest:null,outStream:null,gate:null,inGain:null,micAn:null,micSrc:null,mic:null,micErr:'',micState:'off',
+  buf:null,level:0,hang:0,talking:false,muted:false,ptt:false,active:false,testing:false,
+  boundPeer:null,roster:{},list:[],calls:{},retry:{},fails:{},lastSt:'',lastStT:0,hostSig:'',hostT:0,
+  ui:{},peerSig:'',iv:0,asked:false,promptT:0,devs:[],toneOsc:null};
+const VCK='ob_voice',VCASK='ob_voice_asked';
+function vcLoad(){try{const s=localStorage.getItem(VCK);if(s){const o=JSON.parse(s);if(o&&typeof o==='object')Object.assign(VC.cfg,o);if(!VC.cfg.pl||typeof VC.cfg.pl!=='object')VC.cfg.pl={}}}catch(e){}
+  try{VC.asked=localStorage.getItem(VCASK)==='1'}catch(e){}}
+function vcSave(){try{localStorage.setItem(VCK,JSON.stringify(VC.cfg))}catch(e){}}
+vcLoad();
+const vcEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const vcNow=()=>(typeof performance!=='undefined'&&performance.now)?performance.now():Date.now();
+function vcName(id){return (NET.names&&NET.names[id])||'Player'}
+function vcPl(id){const n=vcName(id);return VC.cfg.pl[n]||{vol:1,mute:false}}
+function vcSetPl(id,o){const n=vcName(id);VC.cfg.pl[n]=Object.assign({vol:1,mute:false},VC.cfg.pl[n],o);vcSave();vcApplyGains()}
+function vcHasMedia(){return !!(typeof navigator!=='undefined'&&navigator&&navigator.mediaDevices&&typeof navigator.mediaDevices.getUserMedia==='function')}
+function vcOnline(){return !!(NET.role&&NET.peer&&!NET.peer.destroyed&&S&&typeof NET.peer.call==='function')}
+function vcStatus(){if(!VC.cfg.on)return'Voice chat is off';
+  let s=VC.micState==='ok'?'Microphone ready':VC.micState==='req'?'Waiting for microphone permission…':VC.micState==='denied'?'Microphone blocked: listen-only. Allow the mic in the browser\'s address bar, then re-enable.':VC.micState==='none'?'No microphone found: listen-only':VC.micState==='unsup'?'This browser/page can\'t use a microphone (needs https or localhost): listen-only':VC.micState==='err'?'Microphone error: '+VC.micErr+' (listen-only)':'Microphone off';
+  if(!vcOnline())s+=' · not in an online game';else{const ids=Object.keys(VC.calls).filter(id=>VC.calls[id].ok);s+=' · connected to '+ids.length+' player'+(ids.length===1?'':'s')}
+  return s}
+
+/* ---- audio context and outgoing graph ---- */
+function vcCtx(){if(VC.ctx)return VC.ctx;const AC_=(typeof window!=='undefined')&&(window.AudioContext||window.webkitAudioContext);if(!AC_)return null;
+  try{const c=new AC_();VC.ctx=c;VC.master=c.createGain();VC.master.gain.value=VC.cfg.outVol;VC.master.connect(c.destination);
+    VC.inGain=c.createGain();VC.inGain.gain.value=VC.cfg.inVol;VC.gate=c.createGain();VC.gate.gain.value=0;VC.micAn=c.createAnalyser();VC.micAn.fftSize=1024;
+    VC.inGain.connect(VC.micAn);VC.inGain.connect(VC.gate);
+    if(c.createMediaStreamDestination){VC.dest=c.createMediaStreamDestination();VC.gate.connect(VC.dest);VC.outStream=VC.dest.stream}
+    VC.buf=new Float32Array(1024)}catch(e){console.warn('voice: no audio context',e);VC.ctx=null}
+  return VC.ctx}
+function vcResume(){try{if(VC.ctx&&VC.ctx.state==='suspended')VC.ctx.resume()}catch(e){}}
+function vcSetMicSource(stream){const c=VC.ctx;if(!c)return;try{if(VC.micSrc)VC.micSrc.disconnect()}catch(e){}VC.micSrc=null;
+  if(stream){try{VC.micSrc=c.createMediaStreamSource(stream);VC.micSrc.connect(VC.inGain)}catch(e){console.warn('voice: mic source',e)}}}
+function vcStopMic(){if(VC.mic){try{VC.mic.getTracks().forEach(t=>t.stop())}catch(e){}}VC.mic=null;vcSetMicSource(null);vcTone(false);if(VC.micState==='ok'||VC.micState==='req')VC.micState='off';VC.level=0}
+let vcMicReq=0;
+function vcStartMic(){if(VC.mic||VC.micState==='req'||VC.toneOsc)return;if(!vcCtx()){VC.micState='err';VC.micErr='no Web Audio';return}vcResume();
+  if(!vcHasMedia()){VC.micState='unsup';return}
+  const my=++vcMicReq;VC.micState='req';
+  const base={echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  const ask=dev=>navigator.mediaDevices.getUserMedia({audio:dev?Object.assign({deviceId:{exact:dev}},base):base,video:false});
+  let p;try{p=ask(VC.cfg.dev).catch(e=>{if(VC.cfg.dev&&e&&(e.name==='OverconstrainedError'||e.name==='NotFoundError'))return ask('');throw e})}catch(e){p=Promise.reject(e)}
+  p.then(st=>{if(my!==vcMicReq||!vcWantMic()){try{st.getTracks().forEach(t=>t.stop())}catch(e){}if(my===vcMicReq)VC.micState='off';return}
+      VC.mic=st;VC.micState='ok';vcSetMicSource(st);vcListDevices();
+      try{const tr=st.getAudioTracks()[0];if(tr)tr.addEventListener('ended',()=>{if(VC.mic===st){VC.mic=null;VC.micState='err';VC.micErr='the microphone was disconnected';vcSetMicSource(null)}})}catch(e){}})
+   .catch(e=>{if(my!==vcMicReq)return;const n=e&&e.name;VC.micState=(n==='NotAllowedError'||n==='SecurityError'||n==='PermissionDeniedError')?'denied':(n==='NotFoundError'||n==='DevicesNotFoundError')?'none':'err';VC.micErr=(e&&(e.message||e.name))||'unknown';
+      vcToast(VC.micState==='denied'?'Microphone permission denied: you can still hear others.':VC.micState==='none'?'No microphone found: listen-only voice.':'Microphone error: '+VC.micErr)})}
+function vcListDevices(){try{if(!vcHasMedia()||!navigator.mediaDevices.enumerateDevices)return;navigator.mediaDevices.enumerateDevices().then(l=>{VC.devs=(l||[]).filter(d=>d.kind==='audioinput');vcRenderDevs()}).catch(()=>{})}catch(e){}}
+// debug/test stand-in mic: a pulsing oscillator routed like a real mic (used for automated tests without a microphone)
+function vcTone(on){const c=VC.ctx;if(VC.toneOsc){try{VC.toneOsc.o.stop();VC.toneOsc.o.disconnect();VC.toneOsc.g.disconnect()}catch(e){}VC.toneOsc=null}
+  if(!on||!c)return;try{const o=c.createOscillator(),g=c.createGain(),l=c.createOscillator(),lg=c.createGain();o.frequency.value=330;g.gain.value=.25;l.frequency.value=.5;lg.gain.value=.25;
+    l.connect(lg);lg.connect(g.gain);o.connect(g);g.connect(VC.inGain);o.start();l.start();VC.toneOsc={o,g,l};VC.micState='ok'}catch(e){console.warn('voice: tone',e)}}
+function vcWantMic(){return VC.testing||(VC.cfg.on&&vcOnline())}
+
+/* ---- levels ---- */
+function vcRms(an){if(!an||!VC.buf)return 0;try{if(an.getFloatTimeDomainData)an.getFloatTimeDomainData(VC.buf);else return 0}catch(e){return 0}
+  let s=0;const b=VC.buf;for(let i=0;i<b.length;i++)s+=b[i]*b[i];const r=Math.sqrt(s/b.length);const db=20*Math.log10(r+1e-9);return Math.max(0,Math.min(1,(db+60)/60))}
+
+/* ---- calls ---- */
+function vcBindPeer(){const p=NET.peer;if(!p||p===VC.boundPeer||typeof p.on!=='function')return;VC.boundPeer=p;
+  try{p.on('call',call=>vcIncoming(call))}catch(e){console.warn('voice: bind',e)}}
+function vcIncoming(call){try{const id=call.peer;const md=call.metadata||{};
+    const out=VC.outStream||VC.mic;if(!md.vc||!VC.active||!out){try{call.close()}catch(e){}return}
+    vcDropCall(id,true);const c=vcNewCall(id,call);try{call.answer(out)}catch(e){vcCallFail(id,c,'answer failed')}}catch(e){console.warn('voice: incoming',e)}}
+function vcNewCall(id,call){const c={id,call,ok:false,t0:vcNow(),stream:null,el:null,src:null,an:null,g:null,pan:null,lvl:0,hang:0,speaking:false,closed:false,routed:null};VC.calls[id]=c;
+  call.on('stream',st=>{if(c.closed||c.stream===st)return;c.stream=st;c.ok=true;VC.fails[id]=0;vcRoute(c)});
+  call.on('close',()=>{if(c.closed)return;vcCleanCall(c);if(VC.calls[id]===c)delete VC.calls[id];VC.retry[id]=vcNow()+2500});
+  call.on('error',e=>vcCallFail(id,c,(e&&e.type)||'error'));
+  try{const pc=call.peerConnection;if(pc&&pc.addEventListener)pc.addEventListener('iceconnectionstatechange',()=>{const s=pc.iceConnectionState;if(s==='failed')vcCallFail(id,c,'ice failed')})}catch(e){}
+  return c}
+function vcCallFail(id,c,why){if(c.closed)return;VC.fails[id]=(VC.fails[id]||0)+1;const n=VC.fails[id];VC.retry[id]=vcNow()+Math.min(30000,3000*Math.pow(2,n-1));c.why=why;vcCleanCall(c);if(VC.calls[id]===c)delete VC.calls[id]}
+function vcRoute(c){const ctx=VC.ctx;try{const el=new Audio();el.autoplay=true;el.srcObject=c.stream;c.el=el;
+    if(ctx&&ctx.createMediaStreamSource){el.muted=true;c.src=ctx.createMediaStreamSource(c.stream);c.an=ctx.createAnalyser();c.an.fftSize=1024;c.g=ctx.createGain();c.pan=ctx.createPanner();
+      c.pan.panningModel='HRTF';c.pan.distanceModel='linear';c.pan.refDistance=4;c.pan.maxDistance=70;c.pan.rolloffFactor=1;c.src.connect(c.an);c.src.connect(c.g);vcWire(c)}
+    else el.muted=false;
+    const pr=el.play();if(pr&&pr.catch)pr.catch(()=>{});vcApplyGains()}catch(e){console.warn('voice: route',e)}}
+function vcWire(c){if(!c.g||!VC.master)return;const want=VC.cfg.prox?'p':'r';if(c.routed===want)return;try{c.g.disconnect();c.pan.disconnect()}catch(e){}
+  if(want==='p'){c.g.connect(c.pan);c.pan.connect(VC.master)}else c.g.connect(VC.master);c.routed=want}
+function vcCleanCall(c){c.closed=true;try{c.call.close()}catch(e){}try{if(c.src)c.src.disconnect();if(c.g)c.g.disconnect();if(c.pan)c.pan.disconnect()}catch(e){}
+  if(c.el){try{c.el.pause();c.el.srcObject=null}catch(e){}}c.el=c.src=c.g=c.pan=c.an=null;c.speaking=false}
+function vcDropCall(id,quiet){const c=VC.calls[id];if(!c)return;vcCleanCall(c);delete VC.calls[id]}
+function vcDropAll(){for(const id of Object.keys(VC.calls))vcDropCall(id);VC.retry={};}
+function vcApplyGains(){if(VC.master)try{VC.master.gain.value=VC.cfg.outVol}catch(e){}if(VC.inGain)try{VC.inGain.gain.value=VC.cfg.inVol}catch(e){}
+  for(const c of Object.values(VC.calls)){const pl=vcPl(c.id);const v=pl.mute?0:pl.vol;if(c.g){try{c.g.gain.value=v}catch(e){}}else if(c.el){try{c.el.volume=Math.max(0,Math.min(1,v*VC.cfg.outVol))}catch(e){}}}}
+function vcConnect(){if(!VC.active)return;const me=NET.myId;if(!me)return;const now=vcNow();const present=new Set();
+  for(const [id,on] of VC.list){if(id===me)continue;present.add(id);const c=VC.calls[id];
+    if(!on){if(c)vcDropCall(id);continue}
+    if(c){if(!c.ok&&now-c.t0>15000)vcCallFail(id,c,'timeout');continue}
+    const out=VC.outStream||VC.mic;if(me<id&&now>=(VC.retry[id]||0)&&out){try{const call=NET.peer.call(id,out,{metadata:{vc:1}});if(call){vcNewCall(id,call)}else VC.retry[id]=now+5000}catch(e){VC.retry[id]=now+5000}}}
+  for(const id of Object.keys(VC.calls))if(!present.has(id))vcDropCall(id)}
+// host roster
+function vcHostRoster(){const L=[[NET.myId,VC.active?1:0,VC.muted?1:0]];for(const [id,c] of Object.entries(NET.conns||{})){if(!c||!c.open||!NET.names[id])continue;const r=VC.roster[id]||{};L.push([id,r.on?1:0,r.mu?1:0])}return L}
+function vcNetTick(){const now=vcNow();
+  if(NET.role==='host'){const L=vcHostRoster();const sig=JSON.stringify(L);VC.list=L;for(const [id,on,mu] of L)if(id!==NET.myId)VC.roster[id]=Object.assign(VC.roster[id]||{},{on:!!on,mu:!!mu});
+    if(sig!==VC.hostSig||now-VC.hostT>8000){VC.hostSig=sig;VC.hostT=now;try{netSend({k:'vc_peers',list:L})}catch(e){}}}
+  else if(NET.role==='client'){const st=(VC.active?1:0)+':'+(VC.muted?1:0);if(st!==VC.lastSt||now-VC.lastStT>8000){VC.lastSt=st;VC.lastStT=now;try{netSend({k:'vc_st',on:VC.active?1:0,mu:VC.muted?1:0})}catch(e){}}}
+  vcConnect()}
+onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='vc_')return;
+  if(m.k==='vc_st'&&NET.role==='host'&&conn){VC.roster[conn.peer]={on:!!m.on,mu:!!m.mu}}
+  else if(m.k==='vc_peers'&&NET.role==='client'&&Array.isArray(m.list)){VC.list=m.list.filter(r=>Array.isArray(r)&&typeof r[0]==='string').map(r=>[r[0],r[1]?1:0,r[2]?1:0]);
+    for(const [id,on,mu] of VC.list)VC.roster[id]={on:!!on,mu:!!mu};if(VC.active)vcConnect()}});
+
+/* ---- activation / teardown ---- */
+function vcActivate(){if(VC.active)return;if(!vcCtx()){VC.micState='err';VC.micErr='no Web Audio';}VC.active=true;vcResume();vcBindPeer();vcStartMic();VC.lastSt='';VC.hostSig=''}
+function vcDeactivate(){if(!VC.active&&!Object.keys(VC.calls).length)return;VC.active=false;vcDropAll();if(!VC.testing)vcStopMic();VC.talking=false;VC.ptt=false;if(VC.gate)try{VC.gate.gain.value=0}catch(e){}
+  VC.lastSt='';VC.hostSig='';if(NET.role==='client')try{netSend({k:'vc_st',on:0,mu:0})}catch(e){}}
+function vcEnable(on){VC.cfg.on=!!on;vcSave();if(!VC.asked){VC.asked=true;try{localStorage.setItem(VCASK,'1')}catch(e){}}vcHidePrompt();if(on){vcResetMicErr();vcCtx();vcResume();if(vcOnline())vcActivate();else if(VC.testing)vcStartMic()}else vcDeactivate();vcRenderPanel()}
+function vcToggleMute(){VC.muted=!VC.muted;vcToast(VC.muted?'Microphone muted (Y)':'Microphone live (Y)')}
+function vcToast(t){try{if(typeof hudToast==='function')hudToast(t,'info');else if(typeof killfeed==='function')killfeed(vcEsc(t))}catch(e){}}
+
+/* ---- main loop (30 ms; not per render frame so background tabs keep calls alive) ---- */
+let vcLastOnline=false,vcPeerRef=null;
+function vcTick(){try{
+  const on=vcOnline();
+  if(NET.peer!==vcPeerRef){if(vcPeerRef&&VC.active)vcDeactivate();vcPeerRef=NET.peer;VC.boundPeer=null;VC.roster={};VC.list=[];VC.fails={}}
+  if(on&&!vcLastOnline&&!VC.cfg.on&&!VC.asked)vcShowPrompt();
+  if(!on&&vcLastOnline){vcDeactivate();vcHidePrompt();VC.roster={};VC.list=[]}
+  vcLastOnline=on;
+  if(on&&VC.cfg.on&&!VC.active)vcActivate();
+  if(VC.active&&on){vcBindPeer();if(VC.micState==='off'&&!VC.mic)vcStartMic()}
+  if(VC.testing&&!VC.mic&&VC.micState==='off'&&!VC.toneOsc)vcStartMic();
+  if(!vcWantMic()&&(VC.mic||VC.micState==='req')){vcMicReq++;vcStopMic()}
+  // outgoing gate
+  const now=vcNow();VC.level=(VC.mic||VC.toneOsc)?vcRms(VC.micAn):0;let tx=false;const live=!!(VC.mic||VC.toneOsc)&&VC.active&&!VC.muted;
+  if(VC.cfg.mode==='ptt')tx=live&&VC.ptt;else{if(VC.level>=VC.cfg.thr)VC.hang=now+450;tx=live&&now<VC.hang}
+  if(tx!==VC.talking){VC.talking=tx;if(VC.gate&&VC.ctx)try{VC.gate.gain.setTargetAtTime(tx?1:0,VC.ctx.currentTime,tx?.008:.04)}catch(e){VC.gate.gain.value=tx?1:0}}
+  // incoming levels + proximity
+  const ctx=VC.ctx;if(ctx&&VC.cfg.prox&&ctx.listener&&typeof P!=='undefined'){const L=ctx.listener,y=P.yaw||0,fx=-Math.sin(y),fz=-Math.cos(y),ly=(P.y||0)+1.6;
+    try{if(L.positionX){L.positionX.value=P.x;L.positionY.value=ly;L.positionZ.value=P.z;L.forwardX.value=fx;L.forwardY.value=0;L.forwardZ.value=fz;L.upX.value=0;L.upY.value=1;L.upZ.value=0}else{L.setPosition(P.x,ly,P.z);L.setOrientation(fx,0,fz,0,1,0)}}catch(e){}}
+  for(const c of Object.values(VC.calls)){if(!c.ok)continue;const l=c.an?vcRms(c.an):0;c.lvl=l;if(l>.22)c.hang=now+350;c.speaking=now<c.hang;
+    if(c.g)vcWire(c);
+    if(c.pan&&VC.cfg.prox){const a=(typeof avatars!=='undefined')&&avatars[c.id];if(a&&a.init){try{if(c.pan.positionX){c.pan.positionX.value=a.x;c.pan.positionY.value=(a.y||0)+1.6;c.pan.positionZ.value=a.z}else c.pan.setPosition(a.x,(a.y||0)+1.6,a.z)}catch(e){}}}}
+  if(on&&(VC.active||NET.role==='host'))vcNetTick();
+  vcUiTick()}catch(e){console.warn('voice tick',e)}}
+
+/* ---- input: Y ---- */
+function vcTyping(e){const t=e.target;if(!t)return false;const n=(t.tagName||'').toUpperCase();return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||!!t.isContentEditable}
+addEventListener('keydown',e=>{if(!e||typeof e.key!=='string')return;if(e.key==='Escape'&&VC.ui.panel&&VC.ui.open){vcClosePanel();e.stopImmediatePropagation();return}
+  if(e.key.toLowerCase()!=='y'||vcTyping(e)||!inGame())return;if(e.repeat)return;
+  if(!VC.cfg.on){if(VC.ui.prompt&&VC.ui.promptOn)vcEnable(true);else if(NET.role)vcShowPrompt(true);else vcToast('Voice chat works in online games (Pause → Voice).');return}
+  if(VC.cfg.mode==='ptt'){VC.ptt=true}else vcToggleMute()},true);
+addEventListener('keyup',e=>{if(e&&typeof e.key==='string'&&e.key.toLowerCase()==='y')VC.ptt=false},true);
+addEventListener('blur',()=>{VC.ptt=false});
+
+/* ---- UI ---- */
+(function vcCss(){try{const st=document.createElement('style');st.textContent=`
+#vcHud{position:absolute;left:50%;top:78px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;font:700 11px/1 "Roboto Condensed",Arial,sans-serif;color:#e9e1d1;text-shadow:0 1px 2px #000;letter-spacing:.06em;pointer-events:none}
+#vcHud.off{display:none}#vcHud .me{display:flex;align-items:center;gap:5px;background:rgba(14,15,16,.62);border:1px solid rgba(255,255,255,.08);border-radius:3px;padding:3px 7px}
+#vcHud svg{width:13px;height:13px;fill:#bdb5a5}#vcHud .me.tx svg{fill:#9fe08a}#vcHud .me.mu svg{fill:#e06a5a}
+#vcHud .lv{width:42px;height:5px;background:rgba(255,255,255,.12);border-radius:2px;overflow:hidden}#vcHud .lv i{display:block;height:100%;width:0;background:#9fe08a}
+#vcHud .sp{background:rgba(14,15,16,.62);border-radius:3px;padding:3px 7px;color:#9fe08a}#vcHud .sp:empty{display:none}
+#vcPrompt{position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:40;background:rgba(36,34,30,.97);border:1px solid rgba(255,255,255,.12);border-top:3px solid #f2b84b;border-radius:4px;padding:12px 16px;color:#e9e1d1;font:14px "Roboto Condensed",Arial,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.5);text-align:center;max-width:420px}
+#vcPrompt.hidden,#vcPanel.hidden{display:none}#vcPrompt b{font-size:16px}#vcPrompt .r{display:flex;gap:8px;justify-content:center;margin-top:9px}
+#vcPanel{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(8,8,7,.55)}
+#vcPanel .w{background:rgba(44,42,37,.98);color:#e9e1d1;width:min(520px,94vw);max-height:90vh;overflow:auto;padding:16px 20px;border-top:3px solid #f2b84b;border-radius:4px;font:14px "Roboto Condensed",Arial,sans-serif;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+#vcPanel h2{margin:0;font-size:22px;letter-spacing:.08em}#vcPanel .hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+#vcPanel .st{color:#bdb5a5;font-size:13px;margin-bottom:10px;min-height:17px}#vcPanel .row{display:flex;align-items:center;gap:10px;margin:8px 0}#vcPanel .row>label:first-child{width:130px;color:#f2b84b;font-weight:700;flex:none}
+#vcPanel select,#vcPanel input[type=range]{flex:1;min-width:0}#vcPanel select{background:#1d1c19;color:#e9e1d1;border:1px solid #575247;padding:4px}
+#vcPanel .meter{position:relative;flex:1;height:10px;background:#1d1c19;border-radius:3px;overflow:hidden}#vcPanel .meter i{position:absolute;left:0;top:0;bottom:0;width:0;background:#9fe08a}#vcPanel .meter b{position:absolute;top:0;bottom:0;width:2px;background:#f2b84b}
+#vcPanel .pl{margin-top:6px;border-top:1px solid rgba(255,255,255,.08);padding-top:6px}#vcPanel .pr{display:flex;align-items:center;gap:8px;margin:5px 0}#vcPanel .pr .n{width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#vcPanel .pr .s{width:96px;font-size:12px;color:#bdb5a5}#vcPanel .pr.spk .n{color:#9fe08a}
+#vcPanel kbd{background:#e9e1d1;color:#15120c;padding:0 5px;border-radius:2px;font-weight:700}#vcPanel .dim{color:#9a927f;font-size:12px}`;document.head.appendChild(st)}catch(e){}})();
+const VC_MIC='<svg viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11z"/></svg>';
+(function vcBuildUi(){try{
+  const hud=document.getElementById('hud');const h=document.createElement('div');h.id='vcHud';h.className='off';h.innerHTML='<div class="me">'+VC_MIC+'<span class="lb">VOICE</span><div class="lv"><i></i></div></div><div class="sp"></div>';
+  (hud||document.body).appendChild(h);VC.ui.hud=h;VC.ui.hudMe=h.querySelector('.me');VC.ui.hudLb=h.querySelector('.lb');VC.ui.hudLv=h.querySelector('.lv i');VC.ui.hudSp=h.querySelector('.sp');
+  const p=document.createElement('div');p.id='vcPrompt';p.className='hidden';p.innerHTML='<b>Enable voice chat?</b><div style="margin-top:4px;color:#bdb5a5">Talk to the other players with your microphone. Your browser will ask for permission. You can change this any time in Pause → Voice.</div><div class="r"><button class="btn" id="vcPY">Enable voice [Y]</button><button class="btn gray" id="vcPN">Not now</button></div>';
+  document.body.appendChild(p);VC.ui.prompt=p;
+  const by=p.querySelector('#vcPY'),bn=p.querySelector('#vcPN');if(by)by.onclick=e=>{e.stopPropagation();vcEnable(true)};if(bn)bn.onclick=e=>{e.stopPropagation();VC.asked=true;try{localStorage.setItem(VCASK,'1')}catch(_){}vcHidePrompt()};
+  p.addEventListener('mousedown',e=>e.stopPropagation());
+  const w=document.createElement('div');w.id='vcPanel';w.className='hidden';document.body.appendChild(w);VC.ui.panel=w;
+  w.addEventListener('mousedown',e=>{if(e.target===w)vcClosePanel()});w.addEventListener('click',e=>e.stopPropagation());w.addEventListener('keydown',e=>{if(e.key==='Escape')vcClosePanel();e.stopPropagation()});
+  // pause-screen button (skip if the ui module already added one)
+  const addBtn=()=>{const act=document.querySelector('#pause .card .actions');if(!act||!act.querySelectorAll)return;
+    const ex=[...act.querySelectorAll('button')].some(b=>b.id==='pVoice'||b.dataset&&b.dataset.voice||/^\s*voice\b/i.test(b.textContent||''));if(ex||document.getElementById('pVoice'))return;
+    const b=document.createElement('button');b.className='btn gray';b.id='pVoice';b.textContent='Voice';b.title='Voice chat settings';b.onclick=e=>{e.stopPropagation();vcOpenPanel()};act.appendChild(b)};
+  addBtn();setTimeout(addBtn,1500)}catch(e){console.warn('voice ui',e)}})();
+function vcShowPrompt(force){const p=VC.ui.prompt;if(!p||(VC.asked&&!force)||VC.cfg.on)return;p.classList.remove('hidden');VC.ui.promptOn=true;VC.promptT=vcNow()}
+function vcHidePrompt(){const p=VC.ui.prompt;if(p)p.classList.add('hidden');VC.ui.promptOn=false}
+function vcOpenPanel(){const w=VC.ui.panel;if(!w)return;try{if(S&&S.active&&typeof pause==='function')pause()}catch(e){}VC.ui.open=true;VC.peerSig='';vcRenderPanel();w.classList.remove('hidden');vcListDevices()}
+function vcClosePanel(){const w=VC.ui.panel;if(w)w.classList.add('hidden');VC.ui.open=false;if(VC.testing){VC.testing=false;vcTone(false)}}
+function vcRenderPanel(){const w=VC.ui.panel;if(!w||!VC.ui.open)return;const c=VC.cfg;
+  w.innerHTML=`<div class="w"><div class="hd"><h2>VOICE CHAT</h2><button class="btn gray" id="vcX">Close</button></div><div class="st" id="vcSt"></div>
+  <div class="row"><label>Voice chat</label><label><input type="checkbox" id="vcOn" ${c.on?'checked':''}> Enabled</label><span class="dim">${vcHasMedia()?'':'(no microphone API here)'}</span></div>
+  <div class="row"><label>Microphone</label><select id="vcDev"></select></div>
+  <div class="row"><label>Mode</label><select id="vcMode"><option value="open" ${c.mode==='open'?'selected':''}>Open mic (voice activation)</option><option value="ptt" ${c.mode==='ptt'?'selected':''}>Push-to-talk</option></select></div>
+  <div class="row"><label>Key</label><span><kbd>Y</kbd> <span class="dim" id="vcKeyTxt">${c.mode==='ptt'?'hold to talk':'mute / unmute'}</span></span></div>
+  <div class="row" id="vcThrRow" style="${c.mode==='ptt'?'opacity:.45':''}"><label>Activation level</label><input type="range" id="vcThr" min="0.05" max="0.9" step="0.01" value="${c.thr}"></div>
+  <div class="row"><label>Mic test</label><div class="meter"><i id="vcMeter"></i><b id="vcThrMark"></b></div><button class="btn gray" id="vcTest">${VC.testing?'Stop':'Test'}</button></div>
+  <div class="row"><label>Input volume</label><input type="range" id="vcIn" min="0" max="2" step="0.05" value="${c.inVol}"></div>
+  <div class="row"><label>Output volume</label><input type="range" id="vcOut" min="0" max="2" step="0.05" value="${c.outVol}"></div>
+  <div class="row"><label>Proximity voice</label><label><input type="checkbox" id="vcProx" ${c.prox?'checked':''}> Quieter with distance, from the speaker's position</label></div>
+  <div class="dim" style="margin-left:140px">Off = team radio: everyone at full volume, wherever they are.</div>
+  <div class="pl"><div style="color:#f2b84b;font-weight:700">Players</div><div id="vcPl"></div></div></div>`;
+  const q=s=>w.querySelector(s);
+  q('#vcX').onclick=vcClosePanel;q('#vcOn').onchange=e=>vcEnable(e.target.checked);
+  q('#vcMode').onchange=e=>{c.mode=e.target.value==='ptt'?'ptt':'open';VC.ptt=false;vcSave();vcRenderPanel()};
+  q('#vcThr').oninput=e=>{c.thr=+e.target.value;vcSave()};q('#vcIn').oninput=e=>{c.inVol=+e.target.value;vcSave();vcApplyGains()};q('#vcOut').oninput=e=>{c.outVol=+e.target.value;vcSave();vcApplyGains()};
+  q('#vcProx').onchange=e=>{c.prox=!!e.target.checked;vcSave()};
+  q('#vcTest').onclick=()=>{VC.testing=!VC.testing;if(VC.testing){vcResetMicErr();vcCtx();vcResume();vcStartMic()}else{vcTone(false)}vcRenderPanel()};
+  q('#vcDev').onchange=e=>{c.dev=e.target.value;vcSave();if(VC.mic){vcMicReq++;vcStopMic();vcStartMic()}};
+  vcRenderDevs();VC.peerSig='';vcRenderPeers();vcUiTick()}
+function vcRenderDevs(){const s=VC.ui.panel&&VC.ui.open&&VC.ui.panel.querySelector('#vcDev');if(!s)return;
+  s.innerHTML='<option value="">Default microphone</option>'+VC.devs.filter(d=>d.deviceId&&d.deviceId!=='default').map((d,i)=>`<option value="${vcEsc(d.deviceId)}" ${d.deviceId===VC.cfg.dev?'selected':''}>${vcEsc(d.label||('Microphone '+(i+1)))}</option>`).join('')}
+function vcPeerRows(){return VC.list.filter(r=>r[0]!==NET.myId)}
+function vcRenderPeers(){const box=VC.ui.panel&&VC.ui.panel.querySelector('#vcPl');if(!box)return;const rows=vcPeerRows();
+  if(!rows.length){box.innerHTML='<div class="dim">'+(vcOnline()?(VC.active?'No other players with voice yet.':'Enable voice chat to see who is talking.'):'Join or host an online game to talk to other players.')+'</div>';return}
+  box.innerHTML=rows.map(([id])=>{const pl=vcPl(id);return `<div class="pr" data-id="${vcEsc(id)}"><span class="n">${vcEsc(vcName(id))}</span><span class="s"></span><input type="range" min="0" max="2" step="0.05" value="${pl.vol}" title="Volume"><label><input type="checkbox" ${pl.mute?'checked':''}> Mute</label></div>`}).join('');
+  box.querySelectorAll('.pr').forEach(r=>{const id=r.dataset.id;const rg=r.querySelector('input[type=range]'),cb=r.querySelector('input[type=checkbox]');rg.oninput=()=>vcSetPl(id,{vol:+rg.value});cb.onchange=()=>vcSetPl(id,{mute:!!cb.checked})})}
+function vcPeerStatus(id){const r=VC.roster[id]||{};const c=VC.calls[id];if(!VC.active)return'';if(!r.on)return'voice off';if(c&&c.ok)return c.speaking?'speaking':(r.mu?'muted':'connected');
+  if((VC.fails[id]||0)>=2)return'blocked by network';return'connecting…'}
+let vcUiT=0;
+function vcUiTick(){const now=vcNow();if(now-vcUiT<60)return;vcUiT=now;const ui=VC.ui;
+  if(ui.promptOn&&now-VC.promptT>30000){vcHidePrompt()}
+  // HUD
+  if(ui.hud){const show=VC.cfg.on&&vcOnline();ui.hud.className=show?'':'off';
+    if(show){const has=!!(VC.mic||VC.toneOsc);const cls='me'+(VC.muted||!has?' mu':VC.talking?' tx':'');if(ui.hudMe.className!==cls)ui.hudMe.className=cls;
+      const lb=!has?(VC.micState==='req'?'MIC…':'LISTEN ONLY'):VC.muted?'MUTED [Y]':VC.cfg.mode==='ptt'?(VC.talking?'TALKING':'HOLD Y'):(VC.talking?'LIVE':'OPEN MIC');if(ui.hudLb.textContent!==lb)ui.hudLb.textContent=lb;
+      ui.hudLv.style.width=Math.round((has&&!VC.muted?VC.level:0)*100)+'%';
+      const sp=Object.values(VC.calls).filter(c=>c.speaking).map(c=>vcName(c.id));const t=sp.length?'Speaking: '+sp.join(', '):'';if(ui.hudSp.textContent!==t)ui.hudSp.textContent=t}}
+  vcTagTick();
+  // panel
+  if(ui.open&&ui.panel){const q=s=>ui.panel.querySelector(s);const st=q('#vcSt');if(st){const t=vcStatus();if(st.textContent!==t)st.textContent=t}
+    const m=q('#vcMeter');if(m){m.style.width=Math.round(VC.level*100)+'%';m.style.background=VC.level>=VC.cfg.thr?'#9fe08a':'#7d8a6a'}const tm=q('#vcThrMark');if(tm)tm.style.left=Math.round(VC.cfg.thr*100)+'%';
+    const sig=vcPeerRows().map(r=>r[0]).join(',');if(sig!==VC.peerSig){VC.peerSig=sig;vcRenderPeers()}
+    ui.panel.querySelectorAll('.pr').forEach(r=>{const id=r.dataset.id;const s=r.querySelector('.s');const t=vcPeerStatus(id);if(s&&s.textContent!==t)s.textContent=t;const c=VC.calls[id];r.classList.toggle('spk',!!(c&&c.speaking))})}}
+// speaking icon above each speaker's name tag (one sprite per avatar, shared material, created once)
+let vcTagMat=null;
+function vcTagTick(){if(typeof avatars==='undefined'||typeof THREE==='undefined')return;
+  for(const [id,a] of Object.entries(avatars)){const c=VC.calls[id];const spk=!!(c&&c.speaking);
+    if(!a.vcIcon){if(!spk)continue;try{if(!vcTagMat){const tex=canvasTex(64,(g,s)=>{g.clearRect(0,0,s,s);g.fillStyle='rgba(20,22,20,.75)';g.beginPath();g.arc(32,32,30,0,7);g.fill();g.fillStyle='#9fe08a';
+          g.fillRect(25,10,14,26);g.beginPath();g.arc(32,36,7,0,Math.PI);g.fill();g.strokeStyle='#9fe08a';g.lineWidth=4;g.beginPath();g.arc(32,32,13,.15,Math.PI-.15);g.stroke();g.fillRect(30,45,4,9)});
+          vcTagMat=new THREE.SpriteMaterial({map:tex,transparent:true,depthWrite:false})}
+        const sp=new THREE.Sprite(vcTagMat);sp.scale.set(.42,.42,1);sp.position.y=2.95;a.obj.add(sp);a.vcIcon=sp}catch(e){continue}}
+    if(a.vcIcon.visible!==spk)a.vcIcon.visible=spk}}
+onHook('hud',()=>vcUiTick());
+function vcResetMicErr(){if(VC.micState!=='ok'&&VC.micState!=='req')VC.micState='off'}
+addEventListener('mousedown',()=>vcResume(),true);addEventListener('keydown',()=>vcResume(),true);
+
+/* ---- cleanup on leave / network reset ---- */
+if(typeof savNetReset==='function'){const _snr=savNetReset;savNetReset=function(){try{vcDeactivate();VC.roster={};VC.list=[]}catch(e){}return _snr.apply(this,arguments)}}
+addEventListener('beforeunload',()=>{try{vcDropAll();vcStopMic()}catch(e){}});
+
+/* ---- API ---- */
+const VOICE={open:vcOpenPanel,close:vcClosePanel,enable:vcEnable,toggleMute:vcToggleMute,setMode(m){VC.cfg.mode=m==='ptt'?'ptt':'open';vcSave();vcRenderPanel()},
+  state(){const peers=vcPeerRows().map(([id])=>{const c=VC.calls[id],pl=vcPl(id);return{id,name:vcName(id),connected:!!(c&&c.ok),speaking:!!(c&&c.speaking),muted:!!(VC.roster[id]&&VC.roster[id].mu),vol:pl.vol,localMute:!!pl.mute,status:vcPeerStatus(id)}});
+    return{on:!!VC.cfg.on,active:VC.active,muted:VC.muted,talking:VC.talking,mode:VC.cfg.mode,proximity:!!VC.cfg.prox,mic:VC.micState,peers}},
+  _dbg:{VC,tone:on=>{vcCtx();vcResume();if(on){vcStopMic();vcTone(true)}else{vcTone(false);VC.micState='off'}},tick:vcTick}};
+try{window.VOICE=VOICE}catch(e){}
+try{VC.iv=setInterval(vcTick,30)}catch(e){}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
