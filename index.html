@@ -23472,6 +23472,241 @@ const API={list:()=>vehicles.filter(isAS),get sites(){return{heli:AS.heliSites,b
 try{window.AIRSEA=API}catch(e){}
 return API})();
 
+/* ================= BOTTLES: STACKABLE WATER BOTTLES, REFILLING AND BOILING ================= */
+// bottles module (wave 5b). Wraps and hooks only, no patches.
+// · Items: Empty Bottle, Water Bottle (+100 hydration, you keep the bottle), Salty Water Bottle (-20 hydration, sickness and
+//   nausea) and a Canteen (2 L, never breaks, fresh water only, drinks 1 L at a time). Bottles are plain counts in P.inv, so
+//   they stack without limit (the inventory has no max-stack logic; ITEMS[id].stack=10 is a display hint only).
+// · Drinking: left click (or inventory Use / any eat() call) drinks a whole bottle with the eat animation, which anim2 turns
+//   into its drink pose for bottle ids. Hydration is clamped to the core max (250).
+// · Refilling: hold a bottle or canteen, look at fresh water (the lake, the Haven Camp water tank, or the farm module's Rain
+//   Barrel) and press E or left click. A one-second progress ring fills ALL empty bottles plus the canteen. The sea gives
+//   Salty Water Bottles. A barrel loses 1 L per bottle (fills what it has). The barrel panel gets a "Fill bottles" button.
+//   Done through INTERACT_EXT (unshifted so it runs before the camp tank / farm barrel handlers) and own interact kinds,
+//   so the farm module's PROMPTS.water getter is never touched.
+// · Boiling: Campfire and Camp Kitchen panels get a Water section: 1 wood per salty bottle → clean Water Bottle.
+// · Sources: starting kit +2 Water Bottles (added to the craft module's CR_KIT, so they behave like the other kit items;
+//   fallback newGame grant without craft), rollLoot() wrapper (cabinets, town and city containers, trunks, crates,
+//   barrels, supply drops), recipes under Survival. Pre-bottles characters get the 2 kit bottles once on Continue.
+// · Saves: counts live in P.inv. ch.ext.bottles {can, nau} stores the canteen level and nausea time.
+// · HUD: a water-bottle count joins hud2's / hud_f's heal row; nausea shows in the status line plus a faint screen sway.
+// Public API: WBTL.fillAt(src) · WBTL.drink(id) · WBTL.plan(src,barrel) · WBTL.state
+const WBT={fill:null,look:null,errs:{},hudT:0,tipT:0,ring:undefined,ringFg:null,nauEl:undefined,nauOn:false,g:null,mat:null,v:null};
+const WBT_HMAX=250,WBT_HYD=100,WBT_CAN=2,WBT_FILL_T=1.0;
+const WBT_IDS={empty_bottle:1,water_bottle:1,salt_bottle:1,canteen:1};
+const WBT_DRINK={water_bottle:1,salt_bottle:1,canteen:1};
+function wbtErr(k,e){if(WBT.errs[k])return;WBT.errs[k]=1;try{console.warn('bottles: '+k,e)}catch(_){}}
+
+/* ---------- items, recipes, kit, loot ---------- */
+Object.assign(ITEMS,{
+ empty_bottle:{n:'Empty Bottle',c:'#bcd8e6',cat:'Tool',hot:1,ico:'bottle',stack:10,d:'A clear one-litre plastic bottle with a screw cap. Empty bottles stack.',
+  f:'Left over after you drink a Water Bottle · town and city cabinets, desks, lockers, car trunks, road barrels · craft: 10 metal fragments, 2 scrap (Survival).',
+  u:'Hold it, look at the lake, the Haven Camp water tank or a Rain Barrel and press E (or left click) to fill every empty bottle you carry. Sea water fills them with salt water.'},
+ water_bottle:{n:'Water Bottle',c:'#4a9ad8',cat:'Food',hot:1,ico:'bottle',stack:10,food:{cal:0,hyd:WBT_HYD},d:'A litre of clean water.',
+  f:'Fill Empty Bottles at fresh water · the starting kit has 2 · cabinets, town and city loot, supply drops.',
+  u:'Left click to drink the whole bottle: +100 hydration. You keep the Empty Bottle to refill.'},
+ salt_bottle:{n:'Salty Water Bottle',c:'#7aa49a',cat:'Food',hot:1,ico:'bottle',stack:10,food:{cal:0,hyd:-20},d:'A litre of sea water. Drinking it makes your thirst worse and turns your stomach.',
+  f:'Fill Empty Bottles at the sea.',u:'Boil it at a Campfire or Camp Kitchen (1 wood per bottle) to get a clean Water Bottle. Right click pours it out.'},
+ canteen:{n:'Canteen',c:'#6a7a48',cat:'Tool',hot:1,ico:'bottle',food:{cal:0,hyd:WBT_HYD},d:'A cloth-covered steel canteen. Holds 2 litres and never wears out.',
+  f:'Craft: 75 metal fragments, 15 cloth (Survival).',u:'Fill it at fresh water or a Rain Barrel (E or left click). Left click drinks 1 L: +100 hydration. Fresh water only.'}});
+{const add=[{id:'empty_bottle',cost:{metal_frag:10,scrap:2},time:5,cat:'Survival'},{id:'canteen',cost:{metal_frag:75,cloth:15},time:15,cat:'Survival'}];
+ for(const rec of add){if(RECIPES.some(r=>r.id===rec.id))continue;const i=RECIPES.findIndex(r=>r.wb);if(i<0)RECIPES.push(rec);else RECIPES.splice(i,0,rec)}}
+// starting kit: the craft module's kit is topped up on newGame and after each death, and kit items stay out of the death backpack
+const WBT_CRKIT=(()=>{try{if(typeof CR_KIT!=='undefined'&&CR_KIT&&typeof CR_KIT==='object'){if(!(CR_KIT.water_bottle>0))CR_KIT.water_bottle=2;return true}}catch(e){}return false})();
+// loot: [chance, share of full bottles]
+const WBT_LOOT={cabinet:[.32,.65],town:[.22,.55],desk:[.2,.6],locker:[.2,.6],trunk:[.22,.6],crate:[.16,.5],toolbox:[.06,.2],barrel:[.12,.15],infected:[.05,.3],airdrop:[.5,1],safe:[0,0]};
+if(typeof rollLoot==='function'){try{const _rl=rollLoot;rollLoot=function(kind){const r=_rl.apply(this,arguments);
+  try{if(r&&typeof r==='object'){const L=WBT_LOOT[kind||'town']||[.15,.55];if(Math.random()<L[0]){const id=Math.random()<L[1]?'water_bottle':'empty_bottle';r[id]=(r[id]||0)+(kind==='airdrop'?RI(2,3):RI(1,2))}}}catch(e){wbtErr('loot',e)}return r}}catch(e){wbtErr('lootwrap',e)}}
+else if(typeof lootCrate==='function'){const _lc=lootCrate;lootCrate=function(){const r=_lc.apply(this,arguments);try{if(Math.random()<.16)gain(Math.random()<.5?'water_bottle':'empty_bottle',1)}catch(e){}return r}}
+
+/* ---------- INFO cards, prompts, Field Guide ---------- */
+for(const id of Object.keys(WBT_IDS))INFO[id]={k:ITEMS[id].cat==='Food'?'Drink':'Tool',t:ITEMS[id].n,d:ITEMS[id].d,rows:[['Found',ITEMS[id].f],['Use',ITEMS[id].u]],g:'bottles'};
+INFO.wbt_fresh={k:'Water',t:'Fresh Water',d:'Fills every empty bottle you carry, and your canteen. Takes a second.',rows:[['One bottle','+100 hydration when you drink it']],g:'bottles'};
+INFO.wbt_salt={k:'Danger',t:'Salt Water',d:'Bottles filled here hold sea water: drinking it costs 20 hydration and makes you sick.',rows:[['Make it safe','Boil salty bottles at a Campfire or Camp Kitchen']],g:'bottles'};
+INFO.wbt_barrel={k:'Water',t:'Rain Barrel',d:'Clean rain water. Each bottle takes 1 L from the barrel.',rows:[['Without a bottle in hand','E opens the barrel']],g:'bottles'};
+function wbtDesc(p){const o=[];if(p.b)o.push(p.b+' bottle'+(p.b>1?'s':''));if(p.c)o.push('canteen');return o.join(' + ')}
+{const DYN={wbt_fresh:()=>'Fill '+(wbtDesc(wbtPlan('fresh'))||'bottles')+' · fresh water',
+  wbt_salt:()=>'Fill '+(wbtDesc(wbtPlan('salt'))||'bottles')+' with <span style="color:#ffb070">salt water</span>',
+  wbt_barrel:()=>{const L=WBT.look,e=L&&L.e;return 'Fill '+(wbtDesc(wbtPlan('barrel',e))||'bottles')+' from the barrel · '+(e?(+e.wl||0).toFixed(1):'0')+' L'}};
+ for(const k in DYN)Object.defineProperty(PROMPTS,k,{get(){try{return DYN[k]()}catch(e){return 'Fill bottles'}},enumerable:true,configurable:true})}
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='bottles'))GUIDE.push({id:'bottles',t:'Water Bottles',h:`<h2>Water Bottles</h2><p class="lead">Carry water with you instead of running back to the lake.</p>
+<h3>Drinking</h3><p>A <b>Water Bottle</b> gives <b>+100 hydration</b> (up to the 250 maximum). Left click with it in your hand, or press <b>Use</b> on it in the inventory. You keep the <b>Empty Bottle</b>. Bottles stack, so carry as many as you like.</p>
+<h3>Refilling</h3><p>Hold any bottle (or a canteen), look at <b>fresh water</b> and press <b>E</b> or left click. In about a second <b>every</b> empty bottle you carry is full. Fresh water: the inland <b>lake</b>, the water tank at <b>Haven Camp</b> and <b>Rain Barrels</b> (1 L per bottle).</p>
+<h3>Salt water</h3><p>Bottles filled at the <b>sea</b> become <b>Salty Water Bottles</b>: drinking one costs 20 hydration and makes you sick and nauseous. Boil them at a <b>Campfire</b> or <b>Camp Kitchen</b> (open it with E, 1 wood per bottle) and the condensed steam gives you clean water. Right click pours a salty bottle out.</p>
+<h3>Getting bottles</h3><ul><li>Every new life starts with <b>2 Water Bottles</b> in the inventory.</li><li>Cabinets, desks, lockers, car trunks, crates and supply drops in towns and cities.</li><li>Craft an Empty Bottle (10 metal fragments, 2 scrap) or a <b>Canteen</b> (75 metal fragments, 15 cloth; holds 2 L and never wears out) under <b>Survival</b>.</li></ul>`});
+
+/* ---------- sources, plans ---------- */
+function wbtCanCap(){return WBT_CAN*Math.min(P&&P.inv?(P.inv.canteen|0):0,5)}
+function wbtCanSpace(){return Math.max(0,Math.floor(wbtCanCap()-(+P.wbtCan||0)+1e-6))}
+function wbtSrcOf(a){if(!a||!a.kind)return null;
+  if(a.kind==='water'||a.kind==='df_water'){let f=null;try{if(typeof fmFresh==='function')f=fmFresh(a)}catch(e){f=null}
+    if(f!=='fresh'&&f!=='salt'){if(a.kind==='df_water')f='fresh';else if(a.point&&isFinite(a.point.x))f=inLake(a.point.x,a.point.z,30)?'fresh':'salt';else f=null}return f}
+  if(a.kind==='dep'&&a.e&&a.e.type==='fm_barrel')return 'barrel';return null}
+// {b: bottles to fill, c: canteen litres to add}
+function wbtPlan(src,e){if(!P||!P.inv)return{b:0,c:0,src};const em=P.inv.empty_bottle|0,cs=wbtCanSpace();
+  if(src==='salt')return{b:em,c:0,src};
+  if(src==='barrel'){let L=Math.floor((+(e&&e.wl)||0)+1e-6);const b=Math.min(em,L);L-=b;return{b,c:Math.min(cs,Math.max(0,L)),src}}
+  return{b:em,c:cs,src}}
+function wbtHeld(){const h=P&&P.hot?P.hot[P.sel]:null;return h&&WBT_IDS[h]?h:null}
+INTERACT_EXT.unshift(a=>{try{if(!P||!P.alive||WBT.fill||!wbtHeld())return null;const src=wbtSrcOf(a);if(!src)return null;const p=wbtPlan(src,a.e);if(p.b+p.c<=0)return null;
+  WBT.look={src,e:a.e||null};return{kind:'wbt_'+src,e:a.e||null,pt:a.point||null}}catch(e){wbtErr('ext',e);return null}});
+for(const s of['fresh','salt','barrel'])INTERACT_DO['wbt_'+s]=t=>wbtStart(t);
+function wbtTarget(){let t=null;try{t=interactTarget()}catch(e){t=null}return t&&typeof t.kind==='string'&&t.kind.indexOf('wbt_')===0?t:null}
+
+/* ---------- filling ---------- */
+function wbtStart(t){if(!P||!P.alive||WBT.fill||!t)return;const src=String(t.kind).slice(4);const p=wbtPlan(src,t.e);if(p.b+p.c<=0){feedMsg('Nothing to fill');return}
+  const pt=t.pt&&isFinite(t.pt.x)?{x:+t.pt.x,y:+t.pt.y,z:+t.pt.z}:null;
+  WBT.fill={t:0,dur:WBT_FILL_T,src,e:t.e||null,x:P.x,z:P.z,pt};P.cd=Math.max(P.cd||0,WBT_FILL_T+.1);mouseL=false;
+  startAnim('use',WBT_FILL_T);sfx('wbt_fill',.55);wbtRing(0)}
+function wbtCancel(msg){WBT.fill=null;wbtRing(-1);if(msg)feedMsg(msg)}
+function wbtFillTick(dt){const f=WBT.fill;if(!f)return;
+  if(!P.alive||P.vehicle||dist2(P.x,P.z,f.x,f.z)>2.2){wbtCancel(P.alive?'Filling interrupted':null);return}
+  f.t+=dt;wbtRing(f.t/f.dur);
+  if(f.pt&&Math.random()<dt*16){const v=WBT.v||(WBT.v=new V3());v.set(f.pt.x,f.pt.y+.03,f.pt.z);burst(v,['#cfe8ff','#a8d0f0','#ffffff'],2,.7,.9,9.8,.4)}
+  if(f.t>=f.dur){WBT.fill=null;wbtRing(-1);wbtFinish(f)}}
+// keep the hotbar slot that held `from` when its last copy is used up
+function wbtSwap(from,n,to,m){const slot=P.hot.indexOf(from);take(from,n);if(slot>=0&&P.hot[slot]===null&&!P.hot.includes(to))P.hot[slot]=to;gain(to,m,true)}
+function wbtFinish(f){if(!P||!P.alive)return false;const src=f.src,e=f.e;
+  if(src==='barrel'&&(!e||(typeof deps!=='undefined'&&!deps.includes(e)))){feedMsg('The barrel is gone');return false}
+  const p=wbtPlan(src,e);if(p.b+p.c<=0){feedMsg(src==='barrel'?'The barrel is empty':'Nothing to fill');return false}
+  const out=src==='salt'?'salt_bottle':'water_bottle';
+  if(p.b>0)wbtSwap('empty_bottle',p.b,out,p.b);
+  if(p.c>0)P.wbtCan=Math.min(wbtCanCap(),(+P.wbtCan||0)+p.c);
+  if(src==='barrel'&&e)e.wl=Math.max(0,(+e.wl||0)-p.b-p.c);
+  sfx('splash',.45);if(f.pt){const v=WBT.v||(WBT.v=new V3());v.set(f.pt.x,f.pt.y+.05,f.pt.z);burst(v,['#cfe8ff','#a8d0f0','#ffffff'],10,1.2,1.4,9.8,.5)}
+  const what=wbtDesc(p);
+  if(src==='salt'){feedMsg(`Filled ${what} with salt water`);tip('wbt_salt','Salty water','Sea water makes thirst <b>worse</b>. Boil salty bottles at a <b>Campfire</b> or <b>Camp Kitchen</b> (press E on it, 1 wood each) to get clean water, or right click to pour one out.')}
+  else{feedMsg(`Filled ${what}${src==='barrel'?' from the barrel':''} · ${P.inv.water_bottle|0} Water Bottle${(P.inv.water_bottle|0)===1?'':'s'}`);
+    tip('wbt_fill','Bottles filled','Each <b>Water Bottle</b> gives <b>+100 hydration</b>. Left click to drink; the empty bottle stays with you for the next refill.')}
+  updateHotbar();return true}
+
+/* ---------- drinking ---------- */
+function wbtHydrate(n){const h0=+P.hyd||0;P.hyd=Math.min(WBT_HMAX,h0+n);S.drank=true;return Math.round(P.hyd-h0)}
+function wbtDrink(id){if(!P||!P.alive)return false;
+  if(id==='canteen'){if(!has('canteen'))return false;if(!((+P.wbtCan||0)>=1)){feedMsg('Your canteen is empty. Fill it at fresh water.');return false}
+    P.wbtCan=Math.max(0,P.wbtCan-1);const g=wbtHydrate(WBT_HYD);feedMsg(`+${g} hydration · canteen ${+P.wbtCan.toFixed(1)} / ${wbtCanCap()} L`);sfx('wbt_gulp',.6);updateHotbar();return true}
+  if(!WBT_DRINK[id]||!has(id))return false;wbtSwap(id,1,'empty_bottle',1);
+  if(id==='water_bottle'){const g=wbtHydrate(WBT_HYD);feedMsg(`+${g} hydration · Empty Bottle kept`)}
+  else{P.hyd=Math.max(0,(+P.hyd||0)-20);P.poison=(+P.poison||0)+6;P.wbtNau=Math.max(+P.wbtNau||0,45);feedMsg('Salt water! −20 hydration · you feel sick');
+    tip('wbt_saltdrink','Don\'t drink sea water','Salt water dries you out and makes you nauseous. <b>Boil</b> salty bottles at a Campfire or Camp Kitchen first.',true)}
+  sfx('wbt_gulp',.6);updateHotbar();return true}
+function wbtUseDrink(id){if(!P||!P.alive||P.cd>0||WBT.fill)return;mouseL=false;
+  if(id==='canteen'&&!((+P.wbtCan||0)>=1)){P.cd=.35;const t=wbtTarget();if(t){wbtStart(t);return}feedMsg('Your canteen is empty. Fill it at the lake or a Rain Barrel.');return}
+  if(!has(id))return;P.cd=1.15;startAnim('eat',1.1);P.pending={fn:()=>{try{wbtDrink(id)}catch(e){wbtErr('drink',e)}},at:.55,done:false}}
+function wbtUseEmpty(){if(!P||!P.alive||P.cd>0||WBT.fill)return;mouseL=false;P.cd=.35;const t=wbtTarget();if(t){wbtStart(t);return}
+  feedMsg('Look at fresh water (the lake), the Haven Camp water tank or a Rain Barrel to fill your bottles')}
+function wbtPourSalt(){if(!P||!P.alive||P.cd>0||WBT.fill||!has('salt_bottle'))return;P.cd=.6;wbtSwap('salt_bottle',1,'empty_bottle',1);sfx('wbt_pour',.5);feedMsg('Poured out the salt water');updateHotbar()}
+ITEMS.empty_bottle.onUse=wbtUseEmpty;ITEMS.water_bottle.onUse=wbtUseDrink;ITEMS.salt_bottle.onUse=wbtUseDrink;ITEMS.canteen.onUse=wbtUseDrink;
+ITEMS.salt_bottle.onSecondary=wbtPourSalt;
+// every other path that "eats" (inventory Use, other modules) drinks the bottle properly and hands back the empty
+{const _eat=eat;eat=function(id){if(WBT_DRINK[id]){try{wbtDrink(id)}catch(e){wbtErr('eat',e)}return}return _eat.apply(this,arguments)}}
+{const _h=hintFor;hintFor=function(id){try{
+  if(id==='empty_bottle')return `E / left click fresh water or a Rain Barrel: fill all ${P.inv.empty_bottle|0} empty bottle${(P.inv.empty_bottle|0)===1?'':'s'}`;
+  if(id==='water_bottle')return 'Left click: drink the bottle (+100 hydration) · E at water: refill your empty bottles';
+  if(id==='salt_bottle')return 'Boil at a campfire to make it safe · right click: pour out · left click: drink (bad idea)';
+  if(id==='canteen')return `Left click: drink 1 L (+100) · E / left click fresh water: fill · ${+(+P.wbtCan||0).toFixed(1)} / ${wbtCanCap()} L`}catch(e){}return _h.apply(this,arguments)}}
+
+/* ---------- campfire / kitchen boiling, barrel button ---------- */
+function wbtPanelExtra(){const d=typeof curDep!=='undefined'?curDep:null;if(!d||!P||!P.inv)return;const pb=$('#panelBody');if(!pb||!pb.insertAdjacentHTML)return;
+  if(d.type==='campfire'||d.type==='fm_kitchen'){const n=P.inv.salt_bottle|0;if(!n&&!has('empty_bottle')&&!has('water_bottle'))return;const w=P.inv.wood|0,k=Math.min(n,w);
+    pb.insertAdjacentHTML('beforeend',`<div class="sec" style="margin-top:12px">Water</div><div class="kv"><span>Salty bottles</span><div>${n}</div><span>Wood</span><div>${w}</div></div><div class="actions"><button class="btn" ${k>0?'':'disabled'} onclick="wbtBoil()">Boil salty water (${k})</button></div><p style="color:var(--dim);font-size:12px">1 wood per bottle. The steam condenses back into clean water.</p>`)}
+  else if(d.type==='fm_barrel'&&(has('empty_bottle')||has('canteen'))){const p=wbtPlan('barrel',d);
+    pb.insertAdjacentHTML('beforeend',`<div class="actions" style="margin-top:6px"><button class="btn" ${p.b+p.c>0?'':'disabled'} onclick="wbtBarrelFill()">Fill ${wbtDesc(p)||'bottles'} (1 L each)</button></div>`)}}
+function wbtBoil(){const d=typeof curDep!=='undefined'?curDep:null;if(!P||!P.alive)return;const k=Math.min(P.inv.salt_bottle|0,P.inv.wood|0);if(k<=0)return;
+  take('wood',k);wbtSwap('salt_bottle',k,'water_bottle',k);sfx('ixsizzle',.5);feedMsg(k>1?`Boiled ${k} bottles of salt water into clean Water Bottles`:'Boiled a bottle of salt water into a clean Water Bottle');updateHotbar();if(d&&curDep===d)renderDepPanel()}
+function wbtBarrelFill(){const d=typeof curDep!=='undefined'?curDep:null;if(!d||d.type!=='fm_barrel'||!P||!P.alive)return;wbtFinish({src:'barrel',e:d,pt:null});renderDepPanel()}
+{const _rdp=renderDepPanel;renderDepPanel=function(){const r=_rdp.apply(this,arguments);try{wbtPanelExtra()}catch(e){wbtErr('panel',e)}return r}}
+
+/* ---------- meshes: viewmodel and world drops ---------- */
+function wbtMats(){if(WBT.mat)return WBT.mat;const m={shell:M('#d6ecf4',{roughness:.1,metalness:0,transparent:true,opacity:.3,depthWrite:false,side:THREE.DoubleSide}),
+  fresh:M('#3d8fd0',{roughness:.15,side:THREE.DoubleSide}),salt:M('#7f9f8a',{roughness:.25,side:THREE.DoubleSide})};
+  for(const k in m){try{m[k].userData.g2a=.45}catch(e){}}WBT.mat=m;return m}
+function wbtGeos(){if(WBT.g)return WBT.g;const V2=THREE.Vector2;
+  const sh=[[0,0],[.029,0],[.033,.006],[.033,.142],[.031,.156],[.021,.176],[.0135,.19],[.0135,.2]].map(p=>new V2(p[0],p[1]));
+  const wa=[[0,.005],[.0305,.005],[.0305,.128],[0,.128]].map(p=>new V2(p[0],p[1]));
+  const cy=new THREE.CylinderGeometry(1,1,1,14),bx=new THREE.BoxGeometry(1,1,1);
+  const bot=(cap,stripe)=>buildGeo([{g:cy,c:cap,p:[0,.21,0],s:[.0152,.022,.0152],j:.05},{g:cy,c:cap,p:[0,.198,0],s:[.0175,.004,.0175],j:.05},
+    {g:cy,c:'#ece8dc',p:[0,.075,0],s:[.0338,.048,.0338],j:.04},{g:cy,c:stripe,p:[0,.075,0],s:[.0343,.012,.0343],j:.04},{g:cy,c:'#bcd8e6',p:[0,.022,0],s:[.0334,.004,.0334],j:.03}]);
+  const X=Math.PI/2;
+  const can=buildGeo([{g:cy,c:'#a3abb0',p:[0,.07,0],r:[X,0,0],s:[.07,.044,.07],j:.05},{g:cy,c:'#5d6b3c',p:[0,.07,0],r:[X,0,0],s:[.0725,.032,.0725],j:.12},
+    {g:cy,c:'#4a5630',p:[0,.07,0],r:[X,0,0],s:[.0735,.004,.0735],j:.06},{g:cy,c:'#a3abb0',p:[0,.148,0],s:[.013,.024,.013],j:.04},{g:cy,c:'#3b3b3d',p:[0,.165,0],s:[.0175,.016,.0175],j:.04},
+    {g:bx,c:'#4a3a26',p:[.071,.11,0],s:[.012,.04,.026],j:.1},{g:bx,c:'#4a3a26',p:[-.071,.11,0],s:[.012,.04,.026],j:.1}]);
+  WBT.g={shell:new THREE.LatheGeometry(sh,16),water:new THREE.LatheGeometry(wa,16),bot:bot('#2a64c0','#3a8ad8'),botS:bot('#2a64c0','#d89a3a'),can};return WBT.g}
+function wbtObj(id){const G=wbtGeos(),Mt=wbtMats();const g=new THREE.Group();
+  if(id==='canteen'){g.add(new THREE.Mesh(G.can,MAT.vc));return g}
+  g.add(new THREE.Mesh(id==='salt_bottle'?G.botS:G.bot,MAT.vc));
+  if(id!=='empty_bottle')g.add(new THREE.Mesh(G.water,id==='salt_bottle'?Mt.salt:Mt.fresh));
+  const s=new THREE.Mesh(G.shell,Mt.shell);s.renderOrder=2;s.castShadow=false;g.add(s);return g}
+// first person: let the chain build the arm (hands module pose, gfx tweaks), then swap the generic box for the bottle
+if(typeof poseFor==='function'){try{const _pf=poseFor;poseFor=function(id){return WBT_IDS[id]?'wide':_pf.apply(this,arguments)}}catch(e){wbtErr('pose',e)}}
+{const _vf=vmFor;vmFor=function(id){const r=_vf.apply(this,arguments);try{if(WBT_IDS[id]&&r&&r.userData&&!r.userData.wbt){r.userData.wbt=1;const g=r.children&&r.children[0];
+    const it=g&&g.children&&(g.children[1]||g.children[g.children.length-1]);
+    if(it&&it.children){for(const c of it.children.slice())it.remove(c);const o=wbtObj(id);
+      if(id==='canteen'){o.position.set(0,-.03,-.08);o.rotation.set(-.12,.55,.06)}else{o.position.set(0,-.035,-.07);o.rotation.set(-.18,0,.12)}
+      shadowAll(o,false,false);it.add(o)}}}catch(e){wbtErr('vm',e)}return r}}
+// dropped bottles (a backpack holding only bottles) lie on the ground as bottles
+function wbtBagLook(b){if(!b||!b.obj||!b.inv||!b.obj.children)return;const ks=Object.keys(b.inv).filter(k=>b.inv[k]>0);if(!ks.length||!ks.every(k=>WBT_IDS[k]))return;
+  const L=[];for(const k of ks)for(let j=0;j<Math.min(b.inv[k],5)&&L.length<5;j++)L.push(k);
+  for(const c of b.obj.children)c.visible=false;const grp=new THREE.Group();grp.scale.setScalar(1.15);
+  L.forEach((k,i)=>{const w=new THREE.Group();const a=i*2.39+.4,rr=i?.12:0;w.position.set(Math.cos(a)*rr,0,Math.sin(a)*rr);w.rotation.y=a;const o=wbtObj(k);
+    if(k==='canteen'){o.rotation.x=-Math.PI/2;o.position.set(0,.024,.07)}else{o.rotation.z=Math.PI/2;o.position.set(.1,.034,0)}w.add(o);grp.add(w)});
+  shadowAll(grp,true,false);b.obj.add(grp)}
+if(typeof makeBag==='function'){const _mb=makeBag;makeBag=function(){const b=_mb.apply(this,arguments);try{wbtBagLook(b)}catch(e){wbtErr('bag',e)}return b}}
+
+/* ---------- sounds (synthesised) ---------- */
+const WBT_SFX={
+ wbt_gulp:(t,d)=>{for(let i=0;i<3;i++){const s=t+i*.24;tn(s,'sine',R(170,215),R(85,110),.32,.01,.12,d);nz(s,.12,'lowpass',650,1,.22,.005,.1,d)}},
+ wbt_fill:(t,d)=>{nz(t,1,'bandpass',900,1.3,.24,.08,.9,d,1700);for(let i=0;i<8;i++)tn(t+.06+i*.12+R(0,.05),'sine',R(450,850),R(1000,1600),.07,.004,.05,d)},
+ wbt_pour:(t,d)=>{nz(t,.6,'bandpass',1300,1,.3,.05,.5,d,650)}};
+{const _sfx=sfx;sfx=function(type,vol,pos){const f=WBT_SFX[type];if(!f)return _sfx.apply(this,arguments);
+  try{if(typeof muted!=='undefined'&&muted)return;if(!ac())return;if(AC.state==='suspended')AC.resume();f(AC.currentTime+.005,bus(pos,vol===undefined?1:vol,.05))}catch(e){}}}
+
+/* ---------- HUD: fill ring, nausea, bottle count ---------- */
+{try{const st=document.createElement('style');st.textContent=`#wbtRing{position:absolute;left:50%;top:50%;width:54px;height:54px;transform:translate(-50%,-50%);pointer-events:none;opacity:0;transition:opacity .12s;z-index:4}
+#wbtRing.on{opacity:1}#wbtRing svg{width:100%;height:100%;transform:rotate(-90deg)}#wbtRing circle{fill:none;stroke-width:3.2}#wbtRing .bg{stroke:rgba(0,0,0,.45)}
+#wbtRing .fg{stroke:#7fd0ff;stroke-linecap:round;stroke-dasharray:100.53;stroke-dashoffset:100.53;filter:drop-shadow(0 0 2px rgba(80,170,255,.8))}
+#wbtRing span{position:absolute;left:50%;top:100%;transform:translateX(-50%);margin-top:3px;font:700 10px/1 sans-serif;letter-spacing:.16em;color:#bfe6ff;text-shadow:0 1px 2px #000;white-space:nowrap}
+#wbtNau{position:fixed;inset:0;pointer-events:none;z-index:3;opacity:0;transition:opacity 1.2s;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(110,150,40,.28) 100%)}
+#wbtNau.on{opacity:1;animation:wbtNau 3.2s ease-in-out infinite}@keyframes wbtNau{0%,100%{filter:blur(0)}50%{filter:blur(1.5px);opacity:.65}}`;document.head.appendChild(st)}catch(e){wbtErr('css',e)}}
+function wbtRing(f){let el=WBT.ring;if(el===undefined){el=null;try{el=document.createElement('div');el.id='wbtRing';
+    el.innerHTML='<svg viewBox="0 0 40 40"><circle class="bg" cx="20" cy="20" r="16"/><circle class="fg" cx="20" cy="20" r="16"/></svg><span>FILLING</span>';
+    (document.getElementById('hud')||document.body).appendChild(el);WBT.ringFg=el.querySelector('.fg')}catch(e){el=null;wbtErr('ring',e)}WBT.ring=el}
+  if(!el||!el.classList)return;if(f<0){el.classList.remove('on');return}el.classList.add('on');if(WBT.ringFg&&WBT.ringFg.style)WBT.ringFg.style.strokeDashoffset=String(100.53*(1-clamp(f,0,1)))}
+function wbtNauSet(on){if(on===WBT.nauOn)return;WBT.nauOn=on;let el=WBT.nauEl;if(el===undefined){el=null;try{el=document.createElement('div');el.id='wbtNau';document.body.appendChild(el)}catch(e){el=null}WBT.nauEl=el}
+  if(el&&el.classList)el.classList.toggle('on',on)}
+function wbtIcon(){try{if(typeof h2Ic==='function')return h2Ic('drop')}catch(e){}try{if(typeof hxSvg==='function'){const s=hxSvg('drop');if(s)return s}}catch(e){}return '<svg class="hxi" viewBox="0 0 24 24"><path d="M12 3c3 4 6 7.5 6 11a6 6 0 0 1-12 0c0-3.5 3-7 6-11z" fill="currentColor"/></svg>'}
+function wbtHudTick(){const n=P.inv.water_bottle|0,txt=String(n);const hosts=[];
+  try{if(typeof H2!=='undefined'&&H2&&H2.el&&H2.el.meds)hosts.push(H2.el.meds)}catch(e){}
+  try{if(typeof HX!=='undefined'&&HX&&HX.el&&HX.el.meds&&!hosts.includes(HX.el.meds))hosts.push(HX.el.meds)}catch(e){}
+  for(const h of hosts){if(!h||!h.querySelector)continue;let s=h.querySelector('.wbt');
+    if(!s&&h.insertAdjacentHTML){h.insertAdjacentHTML('beforeend',`<span class="m wbt" title="Water bottles (left click to drink, E at water to refill)" style="color:#7fc8ff">${wbtIcon()}<b>0</b></span>`);s=h.querySelector('.wbt')}
+    if(!s)continue;const b=s.querySelector&&s.querySelector('b');if(b&&b.textContent!==txt)b.textContent=txt;if(s.classList)s.classList.toggle('z',!n)}}
+onHook('status',o=>{try{if(P&&P.alive&&P.wbtNau>0)o.push(`<span style="color:#b8e05a">NAUSEA ${Math.ceil(P.wbtNau)}s</span>`)}catch(e){}});
+onHook('render',dt=>{try{if(!P||!P.alive||!(P.wbtNau>0)||!S||!S.active)return;const k=Math.min(1,P.wbtNau/10),t=S.time;
+  camera.rotation.z+=Math.sin(t*1.3)*.018*k;camera.rotation.x+=Math.sin(t*.9+1)*.008*k;camera.updateMatrixWorld()}catch(e){}});
+
+/* ---------- ticks, lifecycle, saves ---------- */
+onHook('playerTick',dt=>{try{if(!P||!S)return;wbtFillTick(dt);
+  if(P.wbtNau>0)P.wbtNau=Math.max(0,P.wbtNau-dt);wbtNauSet(!!(P.alive&&P.wbtNau>0));
+  WBT.hudT-=dt;if(WBT.hudT<=0){WBT.hudT=.5;const cap=wbtCanCap();if(!cap)P.wbtCan=0;else if((+P.wbtCan||0)>cap)P.wbtCan=cap;wbtHudTick();
+    if(P.alive&&S.active&&(+P.hyd||0)<90&&has('water_bottle'))tip('wbt_thirst','Thirsty?','Drink a <b>Water Bottle</b>: <b>+100 hydration</b>. Use it from the inventory or put it on your hotbar and left click. Refill empties at the lake with <b>E</b>.')}}catch(e){wbtErr('tick',e)}});
+onHook('newGame',()=>{try{WBT.fill=null;WBT.look=null;wbtRing(-1);if(P){P.wbtCan=0;P.wbtNau=0}if(!WBT_CRKIT&&P&&S)gain('water_bottle',2,true)}catch(e){wbtErr('newGame',e)}});
+onHook('death',()=>{try{WBT.fill=null;wbtRing(-1);if(P)P.wbtNau=0;wbtNauSet(false)}catch(e){}});
+onHook('saveChar',ch=>{try{if(!ch||!P)return;ch.ext=ch.ext||{};ch.ext.bottles={v:1,can:+(+P.wbtCan||0).toFixed(2),nau:Math.max(0,Math.round(+P.wbtNau||0))}}catch(e){wbtErr('save',e)}});
+onHook('loadChar',ch=>{try{if(!P)return;const x=ch&&ch.ext&&ch.ext.bottles;
+  if(x&&typeof x==='object'){P.wbtCan=clamp(+x.can||0,0,wbtCanCap());P.wbtNau=clamp(+x.nau||0,0,120)}
+  else{P.wbtCan=0;P.wbtNau=0;// saved before bottles existed: hand out the 2 starting bottles once
+    if(P.inv&&!Object.keys(WBT_IDS).some(k=>(P.inv[k]|0)>0))gain('water_bottle',2,true)}}catch(e){wbtErr('load',e)}});
+
+/* ---------- public API ---------- */
+const WBTL={state:WBT,plan:(src,e)=>wbtPlan(src,e),drink:id=>wbtDrink(id),fillAt:(src,e)=>wbtFinish({src,e:e||null,pt:null})};
+try{window.WBTL=WBTL}catch(e){}
+// Longer reach for filling at lakes/sea: the core interact range is 3 m, but from a bank the water surface is often 3-5 m away.
+{const _wbtIT=interactTarget;interactTarget=function(){const r=_wbtIT.apply(this,arguments);
+  try{if(r||!P||!P.alive||WBT.fill||!wbtHeld()||(typeof HRSR!=='undefined'&&HRSR)||(typeof isDriving==='function'&&isDriving()))return r;
+    const a=aim(5.5);if(!a||a.kind!=='water')return r;const src=wbtSrcOf(a);if(!src)return r;const p=wbtPlan(src,null);if(p.b+p.c<=0)return r;
+    WBT.look={src,e:null};return{kind:'wbt_'+src,e:null,pt:a.point||null}}catch(e){return r}}}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
