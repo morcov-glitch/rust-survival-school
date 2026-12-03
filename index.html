@@ -20847,6 +20847,702 @@ onHook('loadChar',ch=>{try{const x=ch&&ch.ext&&ch.ext.farm;if(!x)return;P.fmSeed
 const FARM={plants:()=>FM.plants.map(p=>Object.assign({},p)),lightAt:(x,z,y)=>farmLightAt(x,z,y),yield:p=>fmYield(p),species:FM_SP,genes:FM_GN,state:FM};
 try{window.FARM=FARM;window.farmLightAt=farmLightAt}catch(e){}
 
+/* ================= POWER: ELECTRICITY, WIRES, GENERATORS, BATTERIES AND LOGIC ================= */
+// Wave-5 "power" module. Wraps and hooks only (no patches).
+// · Components (deployables, recipes in the BPX blueprint system, category "Electrical"):
+//   generators  pw_solar (sun angle, day/night, rain), pw_wind (height + EV wind/storm + gusts), pw_fuelgen (burns Low Grade
+//               Fuel, loud: noise() every 1.5 s draws the infected);
+//   storage     pw_bat_s / pw_bat_l (capacity in rW·s, shown as rWm, max charge / discharge rates, pass-through first);
+//   logic       pw_switch, pw_split (3 outs), pw_blocker (Block input), pw_timer (Start input or panel), pw_pad (pressure pad),
+//               pw_laser (Tripwire Beam), pw_counter (Thermal Counter: counts bodies in 10 m, passes power at a threshold);
+//   outputs     pw_light_c / pw_light_w (pass-through chain), pw_door (sliding), pw_garage (roll-up), pw_siren (sound + HUD toast),
+//               pw_uvflood (adds a UV source to uvSources(): stuns / repels Night Stalkers), the defense module's auto_turret
+//               (wired = needs 10 rW, unwired = old internal battery) and shock_fence (after a Mains Coupler upgrade: fast recharge,
+//               harder zaps).
+// · Wire Tool (pw_wiretool): LMB a port then another port (output -> input, either order); LMB on a surface while a wire is
+//   pending adds a bend point; RMB / R undoes the last bend or cancels, or cuts the wire under the crosshair; hold E on a wire
+//   cuts it. Ports show as dots while the tool is held (orange out, cyan in, green control). Hover = "In x / Out y rW".
+//   Each port takes one wire; loops are refused. Cables are merged sagging tube meshes rebuilt only when wiring changes.
+// · Simulation (host or solo, 4 Hz fixed step, deterministic): per owner, nodes in topological order; reverse pass = demand,
+//   forward pass = supply offers (splitter shares by demand), reverse pass = actual use, battery charge / drain, fuel burn.
+//   Logic gates read their control inputs from the previous step. Clients never simulate: they mirror rows from the snapshot
+//   (m.pw / m.pwo / m.pwf) and send 'pw_op' messages (toggle, fuel, timer start, settings) to the host.
+// · Multiplayer: power deps carry a pid; myBuildData adds deps[i].p=[pid,on,dur,mode,thr,up,ch0,fuel0] and pww (wires with
+//   bend points), so the host simulates every connected player's base and everyone renders remote cables and lit lamps.
+// · Lights: a fixed pool of 4 PointLights (added at load, never later) follows the nearest lit lamps; every lamp also has an
+//   emissive bulb + additive glow sprite, so far lamps still read as lit.
+// · Saves: dep fields pwId/pwOn/pwDur/pwMode/pwThr/pwUp/pwCh/pwFuel ride along with savBaseState; wires in ch.ext.power.
+// Public: PW (state), pwPowerOf(dep) -> {f,i,o,c} · pwWireCount() · network kinds 'pw_op' (owner -> host).
+const PW_KEY_TOOL='pw_wiretool',PW_KEY_COUPLER='pw_coupler';
+const PW_T={
+ pw_solar:{n:'Solar Panel',cls:'gen',max:20,c:'#2c4a78',sz:[1.5,1.15,1.2],solid:1,i:[],o:[[.69,.36,.46,'Power out']]},
+ pw_wind:{n:'Wind Turbine',cls:'gen',max:50,c:'#c8ccd0',sz:[1.2,7.4,1.2],solid:1,i:[],o:[[.5,.45,-.1,'Power out']]},
+ pw_fuelgen:{n:'Small Fuel Generator',cls:'gen',max:40,c:'#b0402a',sz:[1.1,1.06,.7],solid:1,i:[],o:[[.52,.52,-.37,'Power out']]},
+ pw_bat_s:{n:'Small Battery Bank',cls:'bat',cap:3600,maxIn:15,maxOut:15,c:'#3a4048',sz:[.7,.6,.45],i:[[-.26,.42,-.24,'Charge in']],o:[[.26,.42,-.24,'Power out']]},
+ pw_bat_l:{n:'Large Battery Bank',cls:'bat',cap:30000,maxIn:50,maxOut:60,c:'#2f3a44',sz:[1.3,1.25,.8],solid:1,i:[[-.5,1.0,-.45,'Charge in']],o:[[.5,1.0,-.45,'Power out']]},
+ pw_switch:{n:'Power Switch',cls:'gate',draw:1,c:'#d9b23a',sz:[.36,1.0,.3],i:[[-.18,.8,0,'Power in']],o:[[.18,.8,0,'Power out']]},
+ pw_split:{n:'Splitter',cls:'split',draw:1,c:'#8a9aa8',sz:[.5,.75,.3],i:[[0,.6,.12,'Power in']],o:[[-.15,.6,-.12,'Out A'],[0,.6,-.12,'Out B'],[.15,.6,-.12,'Out C']]},
+ pw_blocker:{n:'Blocker',cls:'gate',draw:1,c:'#c0503a',sz:[.4,.8,.3],i:[[-.2,.63,0,'Power in'],[0,.56,-.12,'Block',1]],o:[[.2,.63,0,'Power out']]},
+ pw_timer:{n:'Timer',cls:'gate',draw:1,c:'#5a9ad0',sz:[.4,.8,.3],i:[[-.2,.63,0,'Power in'],[0,.56,-.12,'Start',1]],o:[[.2,.63,0,'Power out']]},
+ pw_pad:{n:'Pressure Pad',cls:'gate',draw:1,c:'#7a7a6a',sz:[1,.1,1],i:[[-.53,.05,0,'Power in']],o:[[.53,.05,0,'Power out']]},
+ pw_laser:{n:'Tripwire Beam',cls:'gate',draw:2,c:'#d04040',sz:[.26,1.0,.26],i:[[-.08,.45,0,'Power in']],o:[[.08,.45,0,'Power out']]},
+ pw_counter:{n:'Thermal Counter',cls:'gate',draw:2,c:'#e07a3a',sz:[.4,1.05,.3],i:[[-.2,.8,0,'Power in']],o:[[.2,.8,0,'Power out']]},
+ pw_light_c:{n:'Ceiling Light',cls:'load',draw:2,pass:1,lt:1,c:'#f0e0a0',sz:[.42,.32,.42],mount:'ceil',bulb:[0,.07,0],i:[[-.17,.27,0,'Power in']],o:[[.17,.27,0,'Pass-through']]},
+ pw_light_w:{n:'Wall Lamp',cls:'load',draw:2,pass:1,lt:1,c:'#e8d090',sz:[.3,.36,.18],mount:'wall',bulb:[0,.2,-.05],i:[[-.11,.05,.06,'Power in']],o:[[.11,.05,.06,'Pass-through']]},
+ pw_door:{n:'Electric Door',cls:'load',draw:3,door:1,c:'#7a8a96',sz:[1.24,2.25,.14],i:[[.52,2.16,-.1,'Power in']],o:[]},
+ pw_garage:{n:'Roll-up Garage Door',cls:'load',draw:5,door:2,c:'#6a7680',sz:[3,3,.24],i:[[1.36,2.62,-.16,'Power in']],o:[]},
+ pw_siren:{n:'Alarm Siren',cls:'load',draw:3,c:'#d03a2a',sz:[.4,1.65,.4],i:[[.1,.42,0,'Power in']],o:[]},
+ pw_uvflood:{n:'UV Floodlight',cls:'load',draw:8,uv:1,c:'#8a6ad8',sz:[.7,1.45,.7],i:[[0,.84,.12,'Power in']],o:[]},
+ auto_turret:{n:'Auto Turret',cls:'load',draw:10,ext:1,i:[[.34,.26,.22,'Power in']],o:[]},
+ shock_fence:{n:'Shock Fence',cls:'load',draw:8,ext:1,up:1,i:[[1.4,.24,.22,'Mains in']],o:[]}};
+const PW_OWN=Object.keys(PW_T).filter(k=>!PW_T[k].ext);
+const PW_DT=.25;
+const PW={wires:[],next:1,ver:1,ns:{},rs:{},pend:{},mir:{},tur:{},fen:{},rv:{},acc:0,snapN:0,lastRow:{},connN:0,env:{sun:0,sx:0,sz:0,wind:.5},
+ tool:{pend:null,hov:null,hovW:null,holdE:0,last:0},vis:[],visT:0,visVer:-1,poolT:0,hudN:0,aim:null,panel:null,panT:0,noiseT:{},errs:{},
+ localMesh:null,localSig:'',portT:0,portVer:-1,sndT:{},alarmT:{},nearB:[],nearT:-9,nearX:0,nearZ:0,uvL:[],uvT:-1};
+const PW_V0={f:0,i:0,o:0,c:0};
+function pwErr(k,e){if(PW.errs[k])return;PW.errs[k]=1;try{console.warn('power: '+k,e)}catch(_){}}
+const pwMe=()=>NET.myId||'me';
+const pwR2=v=>Math.round(v*100)/100;
+const pwEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const pwTool=()=>!!(P&&P.alive&&S&&P.hot[P.sel]===PW_KEY_TOOL);
+function pwPorts(type,dir,up){const T=PW_T[type];if(!T)return[];if(T.up&&!up)return[];return dir==='o'?T.o:T.i}
+
+/* ---------------- items, deployables, look-at cards, prompts ---------------- */
+const PW_ITEM_TXT={
+ pw_solar:['Photovoltaic panel on a tilted frame. Makes up to 20 rW in full sun.','Output follows the sun: zero at night, best at midday, weaker in rain. Facing the panel toward the sun\'s path helps (it faces the way you looked when placing it).'],
+ pw_wind:['A 7 m lattice mast with a three-blade rotor. Up to 50 rW.','Output rises with altitude and wind: hilltops and storms give the most. Gusts make it flicker.'],
+ pw_fuelgen:['A small petrol generator. Steady 40 rW while it has Low Grade Fuel.','Burns 1 Low Grade Fuel every 20 s while switched on. It is loud: the infected nearby come to investigate.'],
+ pw_bat_s:['Stores 60 rWm. Charges at up to 15 rW, delivers up to 15 rW.','Power coming in is passed straight through first; only the surplus charges it.'],
+ pw_bat_l:['A cabinet of cells. Stores 500 rWm, charges at 50 rW, delivers 60 rW.','Big enough to run a turret and a lit base through the night.'],
+ pw_switch:['Flip it with E to let power through.','Draws 1 rW while it has power.'],
+ pw_split:['One input, three outputs. Shares the power by what each branch needs.','Draws 1 rW.'],
+ pw_blocker:['Passes power unless its Block input is powered.','Combine with a sensor to cut a circuit when something happens.'],
+ pw_timer:['Passes power for a set time after its Start input gets power (or when you press Start).','5 to 120 seconds. Draws 1 rW.'],
+ pw_pad:['A floor plate. Passes power while someone or something stands on it.','Players, the infected, hostile survivors and animals all trigger it.'],
+ pw_laser:['Shines a beam up to 12 m ahead. Passes power while the beam is broken.','Point it across a doorway or path when you place it.'],
+ pw_counter:['A heat sensor with a counter. Passes power when enough bodies are within 10 m.','Modes: hostiles, players or everyone; threshold 1 to 5.'],
+ pw_light_c:['A hanging lamp. Needs 2 rW and passes the rest on to the next lamp.','Place it while looking up at a ceiling or roof.'],
+ pw_light_w:['A caged wall lamp. Needs 2 rW and passes the rest on.','Place it while looking at a wall.'],
+ pw_door:['A motorised sliding door. Opens while it has 3 rW.','Look at an empty doorway to fit it. Unwired, E opens it by hand.'],
+ pw_garage:['A 3 m roll-up shutter. Opens while it has 5 rW.','Look at an open foundation edge to fit it. Unwired, E opens it by hand.'],
+ pw_siren:['A rotating red beacon with a wailing horn. Needs 3 rW.','Wire it behind a sensor: when it sounds you get an alarm message wherever you are.'],
+ pw_uvflood:['A violet floodlight. Needs 8 rW.','Its ultraviolet cone stuns Night Stalkers and drives them off. It points the way you looked when placing it.']};
+Object.assign(ITEMS,{
+ [PW_KEY_TOOL]:{n:'Wire Tool',c:'#d9b23a',cat:'Tool',hot:1,ico:'spool',d:'Cutters, a crimper and a spool of insulated cable.',f:'Craft it (Blueprints · Electrical).',u:'Hold it to see the ports of your electrical items. LMB an output then an input to connect; LMB a surface to bend the cable; RMB / R undo or cut; hold E on a cable to cut it.'},
+ [PW_KEY_COUPLER]:{n:'Mains Coupler',c:'#e0c04a',cat:'Tool',hot:1,ico:'plug',d:'A step-down transformer and clamp kit for a Shock Fence.',f:'Craft it (Blueprints · Electrical).',u:'Look at one of your Shock Fences and press LMB: the fence gets a Mains input. Powered (8 rW) it recharges almost instantly and its zaps hit 60% harder.'}});
+for(const k of PW_OWN){const T=PW_T[k],tx=PW_ITEM_TXT[k]||['',''];ITEMS[k]={n:T.n,c:T.c,cat:'Electrical',hot:1,dep:k,ico:{pw_solar:'sun',pw_wind:'fan',pw_fuelgen:'bolt',pw_bat_s:'batt',pw_bat_l:'batt',pw_switch:'toggle',pw_split:'split',pw_blocker:'block',pw_timer:'timer',pw_pad:'pad',pw_laser:'eye',pw_counter:'eye',pw_light_c:'bulb',pw_light_w:'bulb',pw_door:'door',pw_garage:'door',pw_siren:'siren',pw_uvflood:'bulb'}[k],d:tx[0],f:'Craft it (Blueprints · Electrical).',u:tx[1]};
+ DEPS[k]={size:T.sz,solid:T.door?0:(T.solid||0)}}
+Object.assign(INFO,(()=>{const o={};for(const k of PW_OWN){const T=PW_T[k],tx=PW_ITEM_TXT[k]||['',''];const rows=[];
+  if(T.cls==='gen')rows.push(['Output','up to '+T.max+' rW']);else if(T.cls==='bat')rows.push(['Stores',Math.round(T.cap/60)+' rWm · in '+T.maxIn+' / out '+T.maxOut+' rW']);else rows.push(['Draws',(T.draw||0)+' rW']);
+  rows.push(['Wire Tool','Ports: '+T.i.length+' in · '+T.o.length+' out']);o[k]={k:'Electricity',t:T.n,d:tx[0],rows,g:'power'}}return o})());
+{const DYN=d=>{const v=pwPowerOf(d),T=PW_T[d.type];if(!T)return'Use';if(pwTool())return'Settings · '+T.n;
+  if(d.type==='pw_switch')return'Flip switch · '+(d.pwOn?'ON':'OFF');
+  if(T.door&&!pwWired(d))return(pwDoorOpen(d)?'Close ':'Open ')+(T.door===2?'garage door':'door');
+  return T.n+' · '+(v.f&1?'powered':'no power')};
+ for(const k of PW_OWN)Object.defineProperty(PROMPTS,k,{get(){let d=null;try{d=PW.aim&&PW.aim.type===k?PW.aim:null;return d?DYN(d):PW_T[k].n}catch(e){return PW_T[k].n}},enumerable:true,configurable:true})}
+
+/* ---------------- recipes (BPX blueprint system) ---------------- */
+function pwParts(o){const r={};for(const k in o){if(ITEMS[k])r[k]=(r[k]||0)+o[k];else r.metal_frag=(r.metal_frag||0)+o[k]*10}return r}
+const PW_BP=[
+ ['pw_wiretool',PW_KEY_TOOL,{wire:2,metal_frag:15},5,0,1],['pw_solar','pw_solar',{metal_frag:80,electronics:1,wire:2},12,0,1],
+ ['pw_bat_s','pw_bat_s',{battery:2,metal_frag:40,wire:2},10,0,1],['pw_switch','pw_switch',{metal_frag:20,wire:1},5,0,1],
+ ['pw_split','pw_split',{metal_frag:20,wire:2},5,0,1],['pw_light_c','pw_light_c',{metal_frag:15,wire:1},5,0,1],['pw_light_w','pw_light_w',{metal_frag:15,wire:1},5,0,1],
+ ['pw_pad','pw_pad',{metal_frag:50,spring:1,wire:1},8,1],['pw_door','pw_door',{sheet_metal:2,gears:1,wire:2,electronics:1},14,1],
+ ['pw_blocker','pw_blocker',{metal_frag:25,wire:1,fuse:1},6,1],['pw_timer','pw_timer',{metal_frag:25,spring:1,electronics:1},6,1],
+ ['pw_siren','pw_siren',{metal_frag:40,electronics:1,wire:2},8,1],['pw_fuelgen','pw_fuelgen',{metal_frag:150,gears:2,metal_pipe:1,wire:2},20,1],
+ ['pw_bat_l','pw_bat_l',{battery:6,metal_frag:150,electronics:2,wire:4},24,2,0,1],['pw_wind','pw_wind',{metal_frag:200,metal_pipe:3,gears:2,wire:3},28,2,0,1],
+ ['pw_laser','pw_laser',{electronics:2,wire:2,metal_frag:30,fuse:1},10,2],['pw_garage','pw_garage',{sheet_metal:4,gears:2,metal_frag:100,wire:2},24,2,0,1],
+ ['pw_coupler',PW_KEY_COUPLER,{wire:4,fuse:2,electronics:1},10,2],['pw_counter','pw_counter',{electronics:3,wire:2,metal_frag:40,chemicals:1},12,3],
+ ['pw_uvflood','pw_uvflood',{electronics:2,chemicals:2,metal_pipe:1,wire:2},16,3,0,1]];
+try{if(typeof BPX_DEFS!=='undefined'&&Array.isArray(BPX_DEFS)){if(typeof BPX_CATS!=='undefined'&&Array.isArray(BPX_CATS)&&!BPX_CATS.includes('Electrical'))BPX_CATS.push('Electrical');
+  for(const [k,out,parts,time,tier,known,wb] of PW_BP){const id='bp_'+k;if(BPX_DEFS.some(d=>d.id===id))continue;const d={id,out,cat:'Electrical',parts:pwParts(parts),time};if(known)d.known=1;else d.tier=tier;if(wb)d.wb=1;
+    BPX_DEFS.push(d);if(typeof BPX_BY!=='undefined')BPX_BY[id]=d}}
+ else if(typeof RECIPES!=='undefined'){for(const [k,out,parts,time] of PW_BP)RECIPES.push({id:out,cost:pwParts(parts),time,cat:'Electrical'})}}catch(e){pwErr('recipes',e)}
+try{if(typeof CR_ICO!=='undefined'&&CR_ICO)Object.assign(CR_ICO,{spool:'M6 5h12M6 19h12M8 5v14M16 5v14M8 9c3 1.5 5 1.5 8 0M8 13c3 1.5 5 1.5 8 0M16 17l4 3',plug:'M8 3v5M16 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
+  sun:'M12 8a4 4 0 1 0 .01 0zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5',fan:'M12 12V3M12 12l8 5M12 12l-8 5M12 12v9M10 21h4',
+  bolt:'M13 2L4 14h7l-1 8 9-12h-7z',batt:'M3 7h16v10H3zM19 10h2v4h-2zM6 10v4M9 10v4M12 10v4',toggle:'M4 9h16v6H4zM15 12a2 2 0 1 0 .01 0z',split:'M3 12h7M10 12l9-6M10 12h9M10 12l9 6',
+  block:'M12 4a8 8 0 1 0 .01 0zM6.5 6.5l11 11',timer:'M12 7a7 7 0 1 0 .01 0zM12 10v4l2.5 1.5M10 2h4',pad:'M3 15h18v4H3zM7 15l1-3h8l1 3',eye:'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 .01 0z',
+  bulb:'M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z',door:'M6 3h12v18H6zM14 12h1',siren:'M6 18a6 6 0 0 1 12 0zM4 21h16M12 3v3M5 6l2 2M19 6l-2 2'})}catch(e){pwErr('icons',e)}
+
+/* ---------------- Field Guide ---------------- */
+const PW_GUIDE_SVG=`<svg viewBox="0 0 640 200" style="width:100%;max-width:640px;display:block;margin:10px 0" role="img" aria-label="Example circuit: solar panel to battery to switch to four lights">
+<defs><marker id="pwArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d9b23a"/></marker></defs>
+<g font-family="Roboto Condensed,Arial" font-size="13" fill="#e8e2d4" text-anchor="middle">
+<rect x="10" y="60" width="104" height="58" rx="6" fill="#1b2a44" stroke="#5a7ab0"/><text x="62" y="84">Solar Panel</text><text x="62" y="104" fill="#9fc6e8" font-size="12">0-20 rW</text>
+<rect x="160" y="60" width="104" height="58" rx="6" fill="#2a2f35" stroke="#d9b23a"/><text x="212" y="84">Small Battery</text><text x="212" y="104" fill="#e8d08a" font-size="12">60 rWm</text>
+<rect x="310" y="60" width="90" height="58" rx="6" fill="#3a3320" stroke="#d9b23a"/><text x="355" y="84">Switch</text><text x="355" y="104" fill="#e8d08a" font-size="12">1 rW</text>
+<g fill="#3a3a2a" stroke="#f0e0a0">${[0,1,2,3].map(i=>`<circle cx="${450+i*52}" cy="89" r="20"/>`).join('')}</g>
+${[0,1,2,3].map(i=>`<text x="${450+i*52}" y="94" fill="#fff2c8">L${i+1}</text>`).join('')}
+<text x="528" y="138" fill="#c9c1b2" font-size="12">4 lights × 2 rW (pass-through chain)</text>
+<g stroke="#d9b23a" stroke-width="2.5" fill="none" marker-end="url(#pwArr)"><path d="M114 89H158"/><path d="M264 89H308"/><path d="M400 89H428"/><path d="M470 89H480"/><path d="M522 89H532"/><path d="M574 89H584"/></g>
+<text x="136" y="78" font-size="11" fill="#d9b23a">out→in</text><text x="286" y="78" font-size="11" fill="#d9b23a">out→in</text>
+<text x="320" y="178" fill="#c9c1b2" font-size="12">Day: the panel powers the lights through the battery and the surplus charges it. Night: the battery takes over.</text></g></svg>`;
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='power'))GUIDE.push({id:'power',t:'Electricity',h:`<h2>Electricity</h2><p class="lead">Generators, batteries, logic and lights: power your base like a pro.</p>
+<h3>The basics</h3><p>Power is measured in <b>rW</b>. Every electrical item has <b>ports</b>: power flows from an <b>output</b> port, along a cable, into an <b>input</b> port. Each port takes one cable. Generators make power, batteries store it, logic decides where it goes, and outputs use it. An output only works if it gets <b>at least</b> the power it needs.</p>
+<table><tr><th>Group</th><th>Items</th><th>Numbers</th></tr>
+<tr><td><b>Generators</b></td><td>Solar Panel · Wind Turbine · Small Fuel Generator</td><td>Solar up to 20 rW (sun only) · Wind up to 50 rW (height and wind, more in storms) · Fuel 40 rW, 1 Low Grade Fuel / 20 s, <b>loud</b></td></tr>
+<tr><td><b>Storage</b></td><td>Small / Large Battery Bank</td><td>60 rWm (15 rW in / out) · 500 rWm (50 in / 60 out). Incoming power passes straight through first, the surplus charges.</td></tr>
+<tr><td><b>Logic</b></td><td>Switch · Splitter · Blocker · Timer · Pressure Pad · Tripwire Beam · Thermal Counter</td><td>1-2 rW each. Splitter shares between 3 outputs. Blocker cuts power while its Block input is live. Timer runs 5-120 s after its Start input gets power.</td></tr>
+<tr><td><b>Outputs</b></td><td>Ceiling Light · Wall Lamp · Electric Door · Garage Door · Alarm Siren · UV Floodlight · Auto Turret · Shock Fence</td><td>2 · 2 · 3 · 5 · 3 · 8 · 10 · 8 rW. Lamps pass the rest on, so you can chain them.</td></tr></table>
+<h3>The Wire Tool</h3><ul><li>Hold it: the ports of your items show as dots, <b style="color:#ffb347">orange = output</b>, <b style="color:#4ad8ff">cyan = input</b>, <b style="color:#9fe06a">green = control input</b>.</li>
+<li><b>LMB</b> a port, then a matching port on another item to connect. LMB on a wall or the floor in between to bend the cable along it.</li>
+<li><b>RMB</b> or <b>R</b> undoes the last bend or cancels; aimed at a cable it cuts it. <b>Hold E</b> on a cable also cuts it.</li>
+<li>Look at any item to read its power: <b>In 12 / Out 8 rW</b>. Press <b>E</b> on it for its settings (with the Wire Tool in hand, E always opens settings).</li></ul>
+<h3>Example: a lit base</h3>${PW_GUIDE_SVG}
+<p>Solar Panel → Small Battery Bank → Switch → Ceiling Light → Ceiling Light → Ceiling Light → Ceiling Light. The switch draws 1 rW and the four lights 8 rW, so the battery sees 9 rW of demand. One panel easily covers that by day and fills the battery for the night.</p>
+<h3>Useful circuits</h3><ul><li><b>Auto door:</b> Battery → Pressure Pad → Electric Door. Step on the pad and the door slides open.</li>
+<li><b>Intruder alarm:</b> Battery → Tripwire Beam → Alarm Siren. Anything crossing the beam sets it off and you get an alarm message.</li>
+<li><b>Night watch:</b> Battery → Thermal Counter (hostiles, 1) → Splitter → UV Floodlight + Alarm Siren + Auto Turret.</li>
+<li><b>Mains turret:</b> a wired Auto Turret needs 10 rW to run; unwired it keeps its internal battery.</li>
+<li><b>Mains fence:</b> fit a Mains Coupler to a Shock Fence, then feed it 8 rW: it recharges almost instantly and zaps 60% harder.</li></ul>
+<div class="box">Fuel generators are loud: the infected within about 40 m come to investigate. Solar is silent but gives nothing at night, and wind turbines like height.</div>
+<div class="box r">Real Rust: the same ideas (rW, ports, batteries, splitters, blockers, timers, pressure pads, laser and heat sensors). The numbers here are tuned for short island days.</div>`});
+
+/* ---------------- materials, textures, geometry ---------------- */
+const PWG={};const pwG=(k,f)=>PWG[k]||(PWG[k]=f());
+const PW_UPV=new V3(0,1,0);
+const pwGlowTex=canvasTex(64,(g,s)=>{const gr=g.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);gr.addColorStop(0,'rgba(255,255,255,1)');gr.addColorStop(.25,'rgba(255,255,255,.55)');gr.addColorStop(1,'rgba(255,255,255,0)');g.fillStyle=gr;g.fillRect(0,0,s,s)},1,true);
+const PWM={bulbOn:new THREE.MeshBasicMaterial({color:0xfff1c4}),bulbOff:M('#6a665e',{roughness:.35}),
+ ledG:new THREE.MeshBasicMaterial({color:0x4dff88}),ledR:new THREE.MeshBasicMaterial({color:0xff3a2a}),ledA:new THREE.MeshBasicMaterial({color:0xffb030}),ledOff:new THREE.MeshBasicMaterial({color:0x1c1f22}),
+ uvOn:new THREE.MeshBasicMaterial({color:0xc49cff}),uvOff:M('#2e2640',{roughness:.3}),beaconOn:new THREE.MeshBasicMaterial({color:0xff3020}),beaconOff:M('#5a1a16',{roughness:.4}),
+ beam:new THREE.MeshBasicMaterial({color:0xff2a2a,transparent:true,opacity:.6,blending:THREE.AdditiveBlending,depthWrite:false}),
+ uvBeam:new THREE.MeshBasicMaterial({color:0x8a5aff,transparent:true,opacity:.09,blending:THREE.AdditiveBlending,depthWrite:false,side:THREE.DoubleSide}),
+ glowW:new THREE.SpriteMaterial({map:pwGlowTex,color:0xffd890,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,opacity:.6}),
+ glowUV:new THREE.SpriteMaterial({map:pwGlowTex,color:0xa070ff,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,opacity:.9}),
+ glowR:new THREE.SpriteMaterial({map:pwGlowTex,color:0xff3020,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,opacity:.9}),
+ wire:new THREE.MeshStandardMaterial({color:0x1b1c1e,roughness:.55,metalness:.15,side:THREE.DoubleSide}),
+ portI:new THREE.MeshBasicMaterial({color:0x4ad8ff,depthTest:false,transparent:true,opacity:.95,toneMapped:false}),portO:new THREE.MeshBasicMaterial({color:0xffb347,depthTest:false,transparent:true,opacity:.95,toneMapped:false}),
+ portC:new THREE.MeshBasicMaterial({color:0x9fe06a,depthTest:false,transparent:true,opacity:.95,toneMapped:false}),portH:new THREE.MeshBasicMaterial({color:0xffffff,depthTest:false,transparent:true,opacity:.9,toneMapped:false}),
+ prev:new THREE.LineBasicMaterial({color:0xffc020,depthTest:false,transparent:true,opacity:.95,toneMapped:false}),
+ slab:M('#8a96a0',{metalness:.45,roughness:.5}),lever:M('#c03a2a',{roughness:.5})};
+// merged vertex-coloured part list (one draw call per static body)
+function pwP(){const a=[];const o={a,
+ box(w,h,d,c,x,y,z,rx,ry,rz,j){a.push({g:pwG('b',()=>new THREE.BoxGeometry(1,1,1)),c,p:[x,y,z],r:[rx||0,ry||0,rz||0],s:[w,h,d],j:j===undefined?.06:j});return o},
+ cyl(r,h,c,x,y,z,rx,ry,rz,seg,tp){const s=seg||8,t=tp===undefined?1:tp;a.push({g:pwG('c'+s+'_'+t,()=>new THREE.CylinderGeometry(t,1,1,s)),c,p:[x,y,z],r:[rx||0,ry||0,rz||0],s:[r,h,r],j:.05});return o},
+ cone(r,h,c,x,y,z,rx,ry,rz,seg){const s=seg||10;a.push({g:pwG('k'+s,()=>new THREE.ConeGeometry(1,1,s,1,true)),c,p:[x,y,z],r:[rx||0,ry||0,rz||0],s:[r,h,r],j:.04});return o},
+ sph(r,c,x,y,z){a.push({g:pwG('s',()=>new THREE.SphereGeometry(1,10,7)),c,p:[x,y,z],r:[0,0,0],s:[r,r,r],j:.03});return o},
+ stick(ax,ay,az,bx,by,bz,r,c,seg){const dx=bx-ax,dy=by-ay,dz=bz-az,L=Math.hypot(dx,dy,dz)||1e-3;const q=new THREE.Quaternion().setFromUnitVectors(PW_UPV,new V3(dx/L,dy/L,dz/L));const e=new THREE.Euler().setFromQuaternion(q);
+   const s=seg||6;a.push({g:pwG('c'+s+'_1',()=>new THREE.CylinderGeometry(1,1,1,s)),c,p:[(ax+bx)/2,(ay+by)/2,(az+bz)/2],r:[e.x,e.y,e.z],s:[r,L,r],j:.05});return o},
+ geo(){return buildGeo(a)}};return o}
+function pwPost(p,h,bw,bh,col){p.box(.3,.05,.3,'#4a4e52',0,.025,0).box(.07,h,.07,'#5d646b',0,h/2,0).box(bw,bh,.18,col,0,h+bh/2-.05,0);return p}
+const PW_GEO={
+ solar(){const p=pwP(),LG='#5d646b',FR='#9aa2aa';
+  for(const x of[-.62,.62]){p.stick(x,0,-.38,x,.42,-.3,.03,LG,6).stick(x,0,.42,x,.92,.32,.03,LG,6).box(.06,.04,.9,LG,x,.02,.02)}
+  p.box(1.3,.04,.04,LG,0,.42,-.3).box(1.3,.04,.04,LG,0,.9,.32);
+  const a=-.61,cy=.68,cz=.01,ny=Math.cos(a),nz=Math.sin(a),sy=-Math.sin(a),sz=Math.cos(a);p.box(1.46,.05,1.0,FR,0,cy,cz,a,0,0);
+  for(let i=0;i<4;i++)for(let j=0;j<3;j++){const u=-.54+i*.36,v=-.31+j*.31;p.box(.33,.012,.28,(i+j)%2?'#1a2c4a':'#24406a',u,cy+v*sy+ny*.03,cz+v*sz+nz*.03,a,0,0,.04)}
+  p.box(.22,.16,.1,'#2a2e33',.55,.36,.46).stick(.55,.44,.46,.45,.7,.3,.012,'#111',4);return p.geo()},
+ windMast(){const p=pwP(),MT='#aab0b6',DK='#6a7076',H=6.6,C=[[-1,-1],[1,-1],[1,1],[-1,1]];
+  for(const [a,b] of C)p.stick(a*.5,0,b*.5,a*.14,H,b*.14,.035,MT,5);
+  for(let k=0;k<5;k++){const y0=k*H/5,y1=(k+1)*H/5,w0=.5-.36*(y0/H),w1=.5-.36*(y1/H);for(let s=0;s<4;s++){const [a,b]=C[s],[c,d]=C[(s+1)%4];p.stick(a*w0,y0,b*w0,c*w1,y1,d*w1,.014,DK,4)}}
+  p.box(1.1,.12,1.1,'#5a6066',0,.06,0).box(.36,.34,1.0,'#d8dcdf',0,H+.2,.05).cyl(.16,.2,'#bfc4c8',0,H+.2,-.5,Math.PI/2,0,0,10).box(.04,.5,.5,'#c8ccd0',0,H+.32,.72);
+  p.box(.22,.3,.16,'#2a2e33',.38,.45,-.1);return p.geo()},
+ rotor(){const p=pwP();p.cyl(.12,.16,'#9aa0a6',0,0,0,Math.PI/2,0,0,10);for(let i=0;i<3;i++){const a=i*2.094;p.box(.15,1.7,.03,'#eef0f2',Math.sin(a)*.9,Math.cos(a)*.9,0,0,0,-a)}return p.geo()},
+ gen(){const p=pwP(),FR='#3a3d40';
+  for(const x of[-.5,.5])for(const z of[-.3,.3])p.box(.05,.8,.05,FR,x,.4,z);
+  for(const z of[-.3,.3])p.box(1.05,.05,.05,FR,0,.8,z).box(1.05,.05,.05,FR,0,.04,z);
+  for(const x of[-.5,.5])p.box(.05,.05,.65,FR,x,.8,0).box(.05,.05,.65,FR,x,.04,0);
+  p.box(.55,.4,.45,'#5a5e62',-.15,.3,0).cyl(.12,.2,'#6a6e72',-.15,.58,0,0,0,0,8).box(.3,.25,.4,'#4a4e52',.28,.22,0);
+  p.box(.8,.22,.5,'#b0402a',0,.94,0).box(.82,.03,.52,'#d9b23a',0,.83,0).cyl(.05,.05,'#1a1a1a',.25,1.07,.1,0,0,0,8);
+  p.cyl(.045,.4,'#7a7e82',.4,.35,.25,0,0,Math.PI/2,6).cyl(.07,.18,'#2a2a2a',.62,.35,.25,0,0,Math.PI/2,8).box(.24,.18,.04,'#20262a',.38,.52,-.33);return p.geo()},
+ batS(){const p=pwP();p.box(.66,.5,.42,'#353b42',0,.25,0).box(.67,.06,.43,'#d9b23a',0,.4,0).box(.6,.04,.36,'#2a2f35',0,.52,0)
+  .cyl(.035,.06,'#c03a2a',-.18,.57,0,0,0,0,8).cyl(.035,.06,'#1a1a1a',.18,.57,0,0,0,0,8).box(.34,.1,.02,'#14181b',0,.22,-.215);return p.geo()},
+ batL(){const p=pwP();p.box(1.25,1.15,.75,'#2f3a44',0,.575,0).box(1.27,.06,.77,'#d9b23a',0,1.05,0).box(1.3,.08,.8,'#20262c',0,1.19,0);
+  for(let i=0;i<6;i++)p.box(.9,.03,.02,'#1c2228',0,.22+i*.06,-.38);p.box(.56,.12,.02,'#14181b',0,.78,-.38);for(const x of[-.5,.5])p.box(.14,.1,.06,'#1a1a1a',x,1.0,-.4);return p.geo()},
+ sw(){return pwPost(pwP(),.65,.3,.3,'#c9a232').box(.12,.16,.02,'#2a2a2a',0,.8,-.095).geo()},
+ split(){return pwPost(pwP(),.5,.44,.2,'#7a8a98').box(.4,.03,.19,'#d9b23a',0,.67,0).geo()},
+ blocker(){return pwPost(pwP(),.48,.36,.3,'#9a3a2a').box(.3,.03,.19,'#1a1a1a',0,.72,0).geo()},
+ timer(){return pwPost(pwP(),.48,.36,.3,'#3a6a98').cyl(.07,.02,'#e8e4da',0,.68,-.1,Math.PI/2,0,0,14).box(.01,.05,.01,'#1a1a1a',0,.7,-.112).geo()},
+ counter(){return pwPost(pwP(),.65,.36,.3,'#b0602a').cyl(.1,.08,'#2a2e33',0,.98,0,0,0,0,10).sph(.09,'#7a3a2a',0,1.02,0).box(.3,.06,.02,'#14181b',0,.74,-.095).geo()},
+ laser(){const p=pwP();p.box(.26,.05,.26,'#4a4e52',0,.025,0).box(.06,.85,.06,'#5d646b',0,.425,0).box(.14,.12,.18,'#3a3a3e',0,.9,0).cyl(.035,.04,'#8a1a1a',0,.9,-.1,Math.PI/2,0,0,10);return p.geo()},
+ pad(){const p=pwP();p.box(1,.03,1,'#2e3236',0,.015,0);for(const s of[-1,1]){p.box(1,.035,.05,'#d9b23a',0,.03,s*.48).box(.05,.035,.9,'#d9b23a',s*.48,.03,0)}p.box(.12,.05,.1,'#1a1a1a',-.5,.025,0).box(.12,.05,.1,'#1a1a1a',.5,.025,0);return p.geo()},
+ padTop(){const p=pwP();p.box(.9,.035,.9,'#6a6c62',0,0,0);for(let i=0;i<5;i++)p.box(.84,.008,.03,'#4a4c44',0,.02,-.36+i*.18);return p.geo()},
+ lightC(){const p=pwP();p.box(.36,.04,.36,'#4a4e52',0,.3,0).cyl(.015,.14,'#2a2a2a',0,.22,0,0,0,0,6).cone(.18,.12,'#3a3d40',0,.12,0,0,0,0,12);return p.geo()},
+ lightW(){const p=pwP();p.box(.26,.3,.03,'#3a3d40',0,.17,.075).stick(0,.12,.06,0,.2,-.02,.012,'#2a2a2a',5);
+  for(let i=0;i<4;i++){const a=i*Math.PI/2;p.stick(Math.cos(a)*.06,.14,-.05+Math.sin(a)*.06,Math.cos(a)*.06,.27,-.05+Math.sin(a)*.06,.006,'#2a2a2a',4)}p.cyl(.07,.02,'#2a2a2a',0,.28,-.05,0,0,0,10);return p.geo()},
+ door(){const p=pwP(),F='#4a5056';p.box(.06,2.25,.14,F,-.6,1.125,0).box(.06,2.25,.14,F,.6,1.125,0).box(1.26,.08,.14,F,0,2.21,0).box(.32,.12,.16,'#2a2e33',.32,2.15,0).box(.06,.06,.17,'#d9b23a',.12,2.15,0);return p.geo()},
+ slab(){const p=pwP();p.box(1.1,2.1,.05,'#8a96a0',0,0,0,0,0,0,.03);for(let i=0;i<3;i++)p.box(1.0,.03,.012,'#5a646c',0,-.7+i*.7,-.03);p.box(.06,.3,.03,'#2a2e33',-.45,0,-.035);return p.geo()},
+ garage(){const p=pwP(),F='#4a5056';p.box(.12,3,.24,F,-1.44,1.5,0).box(.12,3,.24,F,1.44,1.5,0).cyl(.2,2.9,'#5a6066',0,2.8,0,0,0,Math.PI/2,12).box(.3,.22,.2,'#2a2e33',1.2,2.55,-.02);return p.geo()},
+ curtain(){const p=pwP();for(let i=0;i<14;i++)p.box(2.84,.18,.04,i%2?'#7a8690':'#6e7a84',0,-.09-i*.19,0,0,0,0,.03);return p.geo()},
+ siren(){const p=pwP();p.box(.36,.05,.36,'#4a4e52',0,.025,0).box(.07,1.3,.07,'#5d646b',0,.65,0).cone(.16,.32,'#c8c0a8',0,1.3,-.2,-Math.PI/2,0,0,12).box(.16,.16,.16,'#3a3d40',0,1.3,.02).cyl(.12,.04,'#3a3d40',0,1.41,0,0,0,0,12);return p.geo()},
+ uvBase(){const p=pwP();for(let i=0;i<3;i++){const a=i*2.094;p.stick(0,.9,0,Math.sin(a)*.32,0,Math.cos(a)*.32,.022,'#4a4e52',5)}p.cyl(.05,.12,'#3a3d40',0,.92,0,0,0,0,8).box(.1,.22,.1,'#2a2e33',0,1.06,0);return p.geo()},
+ uvHead(){const p=pwP();p.box(.4,.28,.22,'#2a2840',0,0,0).box(.44,.32,.04,'#3a3850',0,0,-.11);for(let i=0;i<4;i++)p.box(.36,.015,.08,'#1a1a24',0,-.09+i*.06,.13);return p.geo()},
+ tool(){const p=pwP();p.cyl(.05,.05,'#d9b23a',0,0,0,0,0,Math.PI/2,12).cyl(.032,.052,'#202020',0,0,0,0,0,Math.PI/2,12).box(.018,.11,.012,'#c03a2a',.07,-.05,0,0,0,.25).box(.018,.11,.012,'#c03a2a',.09,-.05,0,0,0,-.1).box(.012,.04,.01,'#8a9096',.08,.02,0);return p.geo()}};
+const pwGeo=k=>pwG('m_'+k,PW_GEO[k]);
+const pwBoxGeo=()=>pwG('ub',()=>new THREE.BoxGeometry(1,1,1));
+function pwMk(geo,mat,x,y,z){const m=new THREE.Mesh(geo,mat);m.position.set(x||0,y||0,z||0);return m}
+function pwSprite(mat,s,x,y,z){const sp=new THREE.Sprite(mat);sp.scale.set(s,s,1);sp.position.set(x,y,z);sp.visible=false;return sp}
+function pwMesh(type){const g=new THREE.Group(),u=g.userData;u.pwType=type;const vc=MAT.vc;
+ const leds=(n,x0,dx,y,z,w,h)=>{const L=[];for(let i=0;i<n;i++){const m=pwMk(pwBoxGeo(),PWM.ledOff,x0+i*dx,y,z);m.scale.set(w,h,.015);g.add(m);L.push(m)}return L};
+ switch(type){
+  case 'pw_solar':g.add(new THREE.Mesh(pwGeo('solar'),vc));break;
+  case 'pw_wind':{g.add(new THREE.Mesh(pwGeo('windMast'),vc));const r=pwMk(pwGeo('rotor'),vc,0,6.8,-.62);g.add(r);u.rotor=r;break}
+  case 'pw_fuelgen':{g.add(new THREE.Mesh(pwGeo('gen'),vc));const l=pwMk(pwBoxGeo(),PWM.ledOff,.3,.56,-.355);l.scale.set(.04,.04,.015);g.add(l);u.led=l;break}
+  case 'pw_bat_s':g.add(new THREE.Mesh(pwGeo('batS'),vc));u.gauge=leds(4,-.12,.08,.22,-.228,.06,.07);break;
+  case 'pw_bat_l':g.add(new THREE.Mesh(pwGeo('batL'),vc));u.gauge=leds(6,-.2,.08,.78,-.393,.06,.08);break;
+  case 'pw_switch':{g.add(new THREE.Mesh(pwGeo('sw'),vc));const lv=new THREE.Group();lv.position.set(0,.8,-.11);const h=pwMk(pwBoxGeo(),PWM.lever,0,.07,0);h.scale.set(.035,.14,.035);lv.add(h);g.add(lv);u.lever=lv;
+   const l=pwMk(pwBoxGeo(),PWM.ledOff,.1,.92,-.095);l.scale.set(.035,.035,.015);g.add(l);u.led=l;break}
+  case 'pw_split':{g.add(new THREE.Mesh(pwGeo('split'),vc));const l=pwMk(pwBoxGeo(),PWM.ledOff,.16,.66,-.1);l.scale.set(.03,.03,.015);g.add(l);u.led=l;break}
+  case 'pw_blocker':case 'pw_timer':{g.add(new THREE.Mesh(pwGeo(type==='pw_blocker'?'blocker':'timer'),vc));const l=pwMk(pwBoxGeo(),PWM.ledOff,.12,.73,-.095);l.scale.set(.04,.04,.015);g.add(l);u.led=l;break}
+  case 'pw_counter':g.add(new THREE.Mesh(pwGeo('counter'),vc));u.gauge=leds(5,-.12,.06,.74,-.105,.045,.04);break;
+  case 'pw_laser':{g.add(new THREE.Mesh(pwGeo('laser'),vc));const b=pwMk(pwBoxGeo(),PWM.beam,0,.9,-6);b.scale.set(.012,.012,12);b.visible=false;g.add(b);u.beam=b;break}
+  case 'pw_pad':{g.add(new THREE.Mesh(pwGeo('pad'),vc));const t=pwMk(pwGeo('padTop'),vc,0,.07,0);g.add(t);u.top=t;break}
+  case 'pw_light_c':{g.add(new THREE.Mesh(pwGeo('lightC'),vc));const b=pwMk(pwG('bulb',()=>new THREE.SphereGeometry(.06,10,8)),PWM.bulbOff,0,.07,0);g.add(b);u.bulb=b;const s=pwSprite(PWM.glowW,.55,0,.05,0);g.add(s);u.glow=s;break}
+  case 'pw_light_w':{g.add(new THREE.Mesh(pwGeo('lightW'),vc));const b=pwMk(pwG('bulb',()=>new THREE.SphereGeometry(.06,10,8)),PWM.bulbOff,0,.2,-.05);g.add(b);u.bulb=b;const s=pwSprite(PWM.glowW,.45,0,.2,-.08);g.add(s);u.glow=s;break}
+  case 'pw_door':{g.add(new THREE.Mesh(pwGeo('door'),vc));const sl=pwMk(pwGeo('slab'),PWM.slab,0,1.07,0);g.add(sl);u.slab=sl;u.open=0;break}
+  case 'pw_garage':{g.add(new THREE.Mesh(pwGeo('garage'),vc));const cg=new THREE.Group();cg.position.set(0,2.68,0);const c=new THREE.Mesh(pwGeo('curtain'),PWM.slab);cg.add(c);g.add(cg);u.curt=cg;u.open=0;break}
+  case 'pw_siren':{g.add(new THREE.Mesh(pwGeo('siren'),vc));const b=pwMk(pwG('beacon',()=>new THREE.CylinderGeometry(.08,.1,.14,12)),PWM.beaconOff,0,1.5,0);g.add(b);u.beacon=b;const s=pwSprite(PWM.glowR,.9,0,1.5,0);g.add(s);u.glow=s;break}
+  case 'pw_uvflood':{g.add(new THREE.Mesh(pwGeo('uvBase'),vc));const hd=new THREE.Group();hd.position.set(0,1.25,0);hd.rotation.x=-.28;g.add(hd);hd.add(new THREE.Mesh(pwGeo('uvHead'),vc));
+   const ln=pwMk(pwBoxGeo(),PWM.uvOff,0,0,-.135);ln.scale.set(.34,.22,.01);hd.add(ln);u.lens=ln;
+   const bm=new THREE.Mesh(pwG('uvcone',()=>new THREE.ConeGeometry(2.2,9,16,1,true)),PWM.uvBeam);bm.rotation.x=Math.PI/2;bm.position.set(0,0,-4.65);bm.visible=false;hd.add(bm);u.uvBeam=bm;
+   const s=pwSprite(PWM.glowUV,.9,0,0,-.2);hd.add(s);u.glow=s;break}}
+ return shadowAll(g)}
+{const _pwDepMesh=depMesh;depMesh=function(type){if(PW_T[type]&&!PW_T[type].ext){try{const m=pwMesh(type);if(m)return m}catch(e){pwErr('mesh',e)}}return _pwDepMesh.apply(this,arguments)}}
+// first-person: a miniature of the item, the Wire Tool as a cable spool with cutters
+if(typeof vmFor==='function'&&typeof vmCache!=='undefined'){const _pwVm=vmFor;vmFor=function(id){const it=ITEMS[id];if(!it||vmCache[id]||!(id===PW_KEY_TOOL||id===PW_KEY_COUPLER||(it.dep&&PW_T[it.dep]&&!PW_T[it.dep].ext)))return _pwVm.apply(this,arguments);
+  try{const root=new THREE.Group(),g=new THREE.Group();g.position.z=-.25;root.add(g);if(typeof armMesh==='function')g.add(armMesh());const itg=new THREE.Group();itg.position.set(0,0,-.06);g.add(itg);
+   if(id===PW_KEY_TOOL||id===PW_KEY_COUPLER){const t=new THREE.Mesh(pwGeo('tool'),MAT.vc);t.position.set(0,.04,-.06);t.rotation.set(.3,.5,0);if(id===PW_KEY_COUPLER)t.scale.set(1,1.3,1.3);itg.add(t)}
+   else{const sz=PW_T[it.dep].sz,mini=pwMesh(it.dep);mini.scale.setScalar(.2/Math.max(sz[0],sz[1],sz[2]));mini.position.set(0,-.03,-.1);mini.rotation.set(.35,.6,0);itg.add(mini)}
+   shadowAll(root,false,false);vmCache[id]=root;return root}catch(e){pwErr('vm',e);return _pwVm.apply(this,arguments)}}}
+
+/* ---------------- placement ---------------- */
+function pwNearBoxes(){const t=S?S.time:0;if(t-PW.nearT>.4||dist2(P.x,P.z,PW.nearX,PW.nearZ)>2){PW.nearT=t;PW.nearX=P.x;PW.nearZ=P.z;PW.nearB=nearBoxes(P.x,P.z,8)}return PW.nearB}
+const PWO=new V3(),PWD=new V3();
+function pwRayHit(maxT){const r=aimRay();PWO.copy(r.o);PWD.copy(r.d);let best=null,bt=maxT;
+ for(const b of pwNearBoxes()){if(!(b.maxy>b.miny)||b.miny<-1000)continue;const t=rayBox(PWO,PWD,b,bt);if(t!==null&&t>.05&&t<bt){bt=t;best=b}}
+ if(!best)return null;const x=PWO.x+PWD.x*bt,y=PWO.y+PWD.y*bt,z=PWO.z+PWD.z*bt,e=.025;let n;
+ if(Math.abs(y-best.miny)<e)n=[0,-1,0];else if(Math.abs(y-best.maxy)<e)n=[0,1,0];else if(Math.abs(x-best.minx)<e)n=[-1,0,0];else if(Math.abs(x-best.maxx)<e)n=[1,0,0];else if(Math.abs(z-best.minz)<e)n=[0,0,-1];else n=[0,0,1];
+ return{t:bt,x,y,z,n,b:best}}
+function pwSafeBlock(x,z){try{if(typeof safeZone==='function'&&safeZone(x,z))return true;if(typeof dfNoBuild==='function'&&dfNoBuild(x,z))return true}catch(e){}return false}
+function pwFloorY(f){try{if(typeof bsPieceY==='function'){const y=bsPieceY(f);if(isFinite(y))return y}}catch(e){}return S.baseY}
+function pwPlanMount(type){const T=PW_T[type],sz=T.sz;const h=pwRayHit(5);
+ if(T.mount==='ceil'){if(!h||h.n[1]!==-1)return{ok:false,reason:'Look up at a ceiling or roof to hang it'};const p=new V3(h.x,h.y-sz[1]-.005,h.z);
+   if(pwSafeBlock(p.x,p.z))return{ok:false,point:p,reason:'Building blocked (safe zone)'};return{ok:true,point:p,onF:true,yaw:P.yaw}}
+ if(!h||h.n[1]!==0)return{ok:false,reason:'Look at a wall to mount it'};const nx=h.n[0],nz=h.n[2];const p=new V3(h.x+nx*(sz[2]/2+.005),h.y-sz[1]/2,h.z+nz*(sz[2]/2+.005));
+ if(pwSafeBlock(p.x,p.z))return{ok:false,point:p,reason:'Building blocked (safe zone)'};return{ok:true,point:p,onF:true,yaw:Math.atan2(-nx,-nz)}}
+function pwPlanDoor(type,base){let a=null;try{a=aim(5)}catch(e){a=null}
+ if(type==='pw_door'&&a&&a.kind==='piece'&&a.e&&a.e.kind==='doorway'&&a.e.gap&&a.e.key){const g=a.e.gap,p=new V3((g.minx+g.maxx)/2,g.miny,(g.minz+g.maxz)/2);
+   if(a.e.door)return{ok:false,point:p,reason:'Take the old door out first'};if(deps.some(d=>d.type==='pw_door'&&dist2(d.x,d.z,p.x,p.z)<.4))return{ok:false,point:p,reason:'Already has an electric door'};
+   return{ok:true,point:p,onF:true,yaw:a.e.key[0]==='x'?Math.PI/2:0,snap:1}}
+ if(type==='pw_garage'&&a&&a.kind==='piece'&&a.e&&a.e.kind==='foundation'&&a.point){const f=a.e,gx=f.gx,gz=f.gz,fx=a.point.x/3-gx,fz=a.point.z/3-gz;
+   const opts=[[fx,'x:'+gx+':'+gz],[1-fx,'x:'+(gx+1)+':'+gz],[fz,'z:'+gx+':'+gz],[1-fz,'z:'+gx+':'+(gz+1)]].sort((u,v)=>u[0]-v[0]);const [dd,key]=opts[0];
+   if(dd<.3){const [ax,kx,kz]=key.split(':');const y=pwFloorY(f);const p=ax==='x'?new V3(+kx*3,y,+kz*3+1.5):new V3(+kx*3+1.5,y,+kz*3);
+     if(edges.has(key))return{ok:false,point:p,reason:'There is a wall on that edge'};if(deps.some(d=>d.type==='pw_garage'&&dist2(d.x,d.z,p.x,p.z)<.5))return{ok:false,point:p,reason:'Already has a garage door'};
+     return{ok:true,point:p,onF:true,yaw:ax==='x'?Math.PI/2:0,snap:1}}}
+ return base}
+{const _pwPlan=planDep;planDep=function(id){const it=ITEMS[id],T=it&&PW_T[it.dep];if(!T||T.ext)return _pwPlan.apply(this,arguments);
+  try{if(T.mount)return pwPlanMount(it.dep);const base=_pwPlan.apply(this,arguments);if(T.door){const r=pwPlanDoor(it.dep,base);if(r)return r}
+    if(base&&base.ok&&base.yaw===undefined)base.yaw=P.yaw;return base}catch(e){pwErr('plan',e);return{ok:false,reason:'Can\'t place that here'}}}}
+function pwOrientBox(d){const T=PW_T[d.type];if(!T||!T.sz)return;const sz=T.sz,r=d.obj?d.obj.rotation.y:0,c=Math.abs(Math.cos(r)),s=Math.abs(Math.sin(r)),hw=sz[0]/2,hd=sz[2]/2;
+ const ex=hw*c+hd*s,ez=hw*s+hd*c;d.box={minx:d.x-ex,maxx:d.x+ex,minz:d.z-ez,maxz:d.z+ez,miny:d.y,maxy:d.y+sz[1]};
+ if(T.door){const k=T.door===2?.12:.08;const ex2=hw*c+k*s,ez2=hw*s+k*c;d.pwCol={minx:d.x-ex2,maxx:d.x+ex2,minz:d.z-ez2,maxz:d.z+ez2,miny:d.y,maxy:d.y+sz[1],y0:d.y,y1:d.y+sz[1],pwc:1}}}
+function pwInitDep(d){if(!d.pwId)d.pwId=PW.next++;if(d.pwOn===undefined)d.pwOn=d.type==='pw_switch'||d.type==='pw_fuelgen'?false:false;if(d.pwDur===undefined)d.pwDur=10;if(d.pwMode===undefined)d.pwMode=0;if(d.pwThr===undefined)d.pwThr=1;
+ if(d.pwCh===undefined)d.pwCh=0;if(d.pwFuel===undefined)d.pwFuel=0}
+{const _pwPlace=placeDep;placeDep=function(id){const it=ITEMS[id],T=it&&PW_T[it.dep];if(!T||T.ext)return _pwPlace.apply(this,arguments);
+  let pl=null;try{pl=planDep(id)}catch(e){pl=null}const n=deps.length,yaw=P.yaw;if(pl&&pl.ok&&isFinite(pl.yaw))P.yaw=pl.yaw;let r;try{r=_pwPlace.apply(this,arguments)}finally{P.yaw=yaw}
+  if(deps.length>n){const d=deps[deps.length-1];if(d&&d.type===it.dep){try{pwInitDep(d);pwOrientBox(d);rebuildBoxes();PW.ver++;pwPlacedTip(d)}catch(e){pwErr('placed',e)}}}return r}}
+function pwPlacedTip(d){if(typeof SAV!=='undefined'&&SAV&&SAV.restoring)return;const T=PW_T[d.type];
+ tip('pw_first','Electricity','Electrical items connect with the <b>Wire Tool</b>: hold it, click an <b style="color:#ffb347">output</b> port, then an <b style="color:#4ad8ff">input</b> port. A Solar Panel into a Battery into a Switch into Lights is a good start. Field Guide (G): <b>Electricity</b>.');
+ if(T.cls==='gen'&&d.type==='pw_fuelgen')tip('pw_gen','Fuel generator','Press <b>E</b> to add Low Grade Fuel and switch it on. It is <b>loud</b>: the infected nearby will come to see what the noise is.');
+ if(T.door)tip('pw_door','Powered door','It opens while it has power. Feed it through a <b>Pressure Pad</b>, a <b>Switch</b> or a <b>Timer</b>. Unwired, press E to open it by hand.')}
+// door collision boxes (thin, toggled open by collapsing their height: no box rebuild needed)
+{const _pwRB=rebuildBoxes;rebuildBoxes=function(){const r=_pwRB.apply(this,arguments);try{for(const d of deps)if(d.pwCol&&boxes.indexOf(d.pwCol)<0)boxes.push(d.pwCol)}catch(e){pwErr('rb',e)}return r}}
+function pwColSet(c,open){if(!c)return;if(open){c.miny=-1e4;c.maxy=-1e4+.01}else{c.miny=c.y0;c.maxy=c.y1}}
+
+/* ---------------- networks (per owner): nodes, wires, topology ---------------- */
+function pwNodeOf(ns,pid){return ns.by.get(pid)||null}
+function pwPortWorld(n,dir,k,out){const L=(dir==='o'?n.T.o:n.T.i)[k];if(!L)return null;const c=Math.cos(n.r),s=Math.sin(n.r);out=out||[0,0,0];out[0]=n.x+L[0]*c+L[2]*s;out[1]=n.y+L[1];out[2]=n.z-L[0]*s+L[2]*c;return out}
+function pwMkNode(owner,pid,type,x,y,z,r){return{key:owner+'|'+pid,owner,pid,type,T:PW_T[type],x,y,z,r,dep:null,cfg:{on:false,dur:10,mode:0,thr:1,up:0},s:null,inW:[],outW:[],
+ D:0,X:0,cx:[0,0,0],give:[0,0,0],cons:0,used:0,pw:false,open:false,gen:0,v:{f:0,i:0,o:0,c:0},topo:false}}
+function pwNewState(n,ch,fuel){return{ch:clamp(+ch||0,0,n.T.cap||0),fuel:Math.max(0,+fuel||0),burn:0,timer:0,trigL:false,start:false,hold:0,cnt:0,ctl:[false,false,false],len:12,lenT:-9,noise:0,wasPw:false}}
+function pwWireList(owner){if(owner===pwMe()||owner==='me')return PW.wires;const ns=PW.ns[owner];return ns?ns.wl:[]}
+function pwLinkWires(ns,wl){for(const n of ns.nodes){n.inW.length=0;n.outW.length=0}
+ for(const w of wl){const a=ns.by.get(w.a),b=ns.by.get(w.b);if(!a||!b||a===b)continue;const ao=pwPorts(a.type,'o',a.cfg.up),bi=pwPorts(b.type,'i',b.cfg.up);
+   if(!ao[w.ap]||!bi[w.bp]||a.outW[w.ap]||b.inW[w.bp])continue;const ctl=!!bi[w.bp][4];a.outW[w.ap]={n:b,p:w.bp,ctl,w};b.inW[w.bp]={n:a,p:w.ap,ctl,w}}
+ // Kahn topological order (nodes inside a loop are left out and stay unpowered)
+ const indeg=new Map(),Q=[];for(const n of ns.nodes){let k=0;for(const x of n.inW)if(x)k++;indeg.set(n,k);if(!k)Q.push(n)}
+ ns.topo.length=0;for(let qi=0;qi<Q.length;qi++){const n=Q[qi];ns.topo.push(n);n.topo=true;for(const x of n.outW){if(!x)continue;const k=indeg.get(x.n)-1;indeg.set(x.n,k);if(k===0)Q.push(x.n)}}
+ for(const n of ns.nodes)if(!ns.topo.includes(n))n.topo=false}
+function pwOwnNS(){const me=pwMe();let ns=PW.ns[me];if(PW.nsMe&&PW.nsMe!==me&&PW.ns[PW.nsMe]){PW.tur={};PW.fen={};ns=PW.ns[me]=PW.ns[PW.nsMe];delete PW.ns[PW.nsMe];for(const n of ns.nodes){n.owner=me;n.key=me+'|'+n.pid}ns.owner=me}PW.nsMe=me;
+ if(ns&&ns.ver===PW.ver&&ns.dl===deps.length&&ns.da===deps)return ns;
+ if(!ns)ns=PW.ns[me]={owner:me,nodes:[],by:new Map(),topo:[],ver:-1,wl:PW.wires,own:true};
+ ns.ver=PW.ver;ns.dl=deps.length;ns.da=deps;ns.wl=PW.wires;const old=ns.by;ns.by=new Map();ns.nodes=[];let mx=0;const seen=new Set();
+ for(const d of deps){if(!d||!PW_T[d.type])continue;if(!d.pwId||seen.has(d.pwId))d.pwId=0;else{seen.add(d.pwId);if(d.pwId>mx)mx=d.pwId}}
+ PW.next=Math.max(PW.next,mx+1);
+ for(const d of deps){if(!d||!PW_T[d.type])continue;if(!d.pwId){d.pwId=PW.next++;seen.add(d.pwId)}if(PW_T[d.type].ext)pwInitDep(d);
+   let n=d.pwn;if(!n||n.pid!==d.pwId){n=pwMkNode(me,d.pwId,d.type,d.x,d.y,d.z,d.obj?d.obj.rotation.y:0);d.pwn=n}n.key=me+'|'+d.pwId;n.owner=me;n.dep=d;n.x=d.x;n.y=d.y;n.z=d.z;n.r=d.obj?d.obj.rotation.y:0;
+   if(!n.s)n.s=pwNewState(n,d.pwCh,d.pwFuel);pwCfgDep(n);ns.by.set(n.pid,n);ns.nodes.push(n)}
+ ns.nodes.sort((a,b)=>a.pid-b.pid);
+ // drop wires whose ends are gone (not while a save is being restored)
+ const restoring=typeof SAV!=='undefined'&&SAV&&SAV.restoring;if(!restoring){const n0=PW.wires.length;PW.wires=PW.wires.filter(w=>ns.by.has(w.a)&&ns.by.has(w.b));if(PW.wires.length!==n0){ns.wl=PW.wires;PW.ver++;ns.ver=PW.ver}}
+ pwLinkWires(ns,ns.wl);return ns}
+function pwCfgDep(n){const d=n.dep;if(!d)return;const c=n.cfg;c.on=!!d.pwOn;c.dur=clamp(+d.pwDur||10,1,600);c.mode=d.pwMode|0;c.thr=clamp(d.pwThr|0||1,1,9);c.up=d.pwUp?1:0}
+// host: networks of connected players from their build data
+function pwRemoteNS(owner,b){let ns=PW.ns[owner];if(ns&&ns.src===b)return ns;if(!ns)ns=PW.ns[owner]={owner,nodes:[],by:new Map(),topo:[],src:null,wl:[]};ns.src=b;ns.by=new Map();ns.nodes=[];
+ for(const dp of Array.isArray(b.deps)?b.deps:[]){if(!dp||!PW_T[dp.type]||!Array.isArray(dp.p))continue;const pid=dp.p[0]|0;if(!pid||ns.by.has(pid))continue;const key=owner+'|'+pid;
+   let n=PW.rn&&PW.rn[key];if(!n||n.type!==dp.type){n=pwMkNode(owner,pid,dp.type,+dp.x,+dp.y,+dp.z,+dp.r||0);(PW.rn||(PW.rn={}))[key]=n}
+   n.x=+dp.x;n.y=+dp.y;n.z=+dp.z;n.r=+dp.r||0;const p=dp.p,c=n.cfg;c.on=!!p[1];c.dur=clamp(+p[2]||10,1,600);c.mode=p[3]|0;c.thr=clamp(p[4]|0||1,1,9);c.up=p[5]?1:0;
+   if(!n.s){n.s=PW.rs[key]||pwNewState(n,p[6],p[7]);const pl=PW.pend[key];if(pl){for(const m of pl)pwApplyOp(n,m);delete PW.pend[key]}}PW.rs[key]=n.s;ns.by.set(pid,n);ns.nodes.push(n)}
+ ns.nodes.sort((a,b)=>a.pid-b.pid);ns.wl=pwParseWires(b.pww);pwLinkWires(ns,ns.wl);return ns}
+function pwParseWires(a){const L=[];if(!Array.isArray(a))return L;for(const r of a){if(!Array.isArray(r)||r.length<4)continue;const w={a:r[0]|0,ap:r[1]|0,b:r[2]|0,bp:r[3]|0,pts:[]};
+  for(let i=4;i+2<r.length&&w.pts.length<16;i+=3){const x=+r[i],y=+r[i+1],z=+r[i+2];if(isFinite(x)&&isFinite(y)&&isFinite(z))w.pts.push([x,y,z])}L.push(w)}return L}
+function pwReaches(from,to){const seen=new Set(),st=[from];while(st.length){const n=st.pop();if(n===to)return true;if(seen.has(n))continue;seen.add(n);for(const x of n.outW)if(x)st.push(x.n)}return false}
+function pwWired(d){const n=d&&d.pwn;if(!n)return false;for(const x of n.inW)if(x)return true;for(const x of n.outW)if(x)return true;return false}
+function pwWireCount(){return PW.wires.length}
+
+/* ---------------- simulation (host / solo) ---------------- */
+const PWB=[];let PWBn=0;
+function pwBody(x,y,z,k){let b=PWB[PWBn];if(!b)b=PWB[PWBn]={x:0,y:0,z:0,k:0};b.x=x;b.y=y;b.z=z;b.k=k;PWBn++}
+function pwBodies(){PWBn=0;if(P&&P.alive)pwBody(P.x,P.y,P.z,1);
+ for(const id in remotes){const r=remotes[id];if(r&&!r.dead&&isFinite(r.x))pwBody(r.x,+r.y||0,r.z,1)}
+ if(typeof zombies!=='undefined'&&Array.isArray(zombies))for(const z of zombies)if(z&&!z.dead&&!z.rm&&!z.mirror&&isFinite(z.x))pwBody(z.x,+z.y||0,z.z,2);
+ for(const n of npcs)if(n&&!n.dead&&isFinite(n.x))pwBody(n.x,+n.y||0,n.z,n.friendly?3:2);
+ for(const a of animals)if(a&&!a.dead&&isFinite(a.x))pwBody(a.x,+a.y||0,a.z,(a.t==='wolf'||a.t==='boar')?2:4)}
+function pwEnv(){const E=PW.env;const p=dayP();let sun=0,sx=0,sz=1;if(p<.66){const t=p/.66,el=Math.sin(t*Math.PI);sun=clamp(el*1.3,0,1)*smooth(0,.06,t)*smooth(0,.06,1-t);const az=t*Math.PI;sx=Math.cos(az)*.8;sz=.45+Math.sin(az)*.2;const l=Math.hypot(sx,sz)||1;sx/=l;sz/=l}
+ E.sun=sun*(1-.6*(S.rain||0));E.sx=sx;E.sz=sz;let w=.5;try{if(typeof EV!=='undefined'&&EV&&isFinite(EV.windX))w=Math.hypot(EV.windX,EV.windZ)}catch(e){}E.wind=w}
+function pwGenOut(n){const T=n.T,E=PW.env;
+ if(n.type==='pw_solar'){if(E.sun<=0)return 0;const fx=-Math.sin(n.r),fz=-Math.cos(n.r);const face=.55+.45*Math.max(0,fx*E.sx+fz*E.sz);return Math.round(T.max*E.sun*face)}
+ if(n.type==='pw_wind'){const alt=n.y+7;const hK=clamp((alt-2)/40,.15,1.2),wK=clamp(.35+E.wind*.65,0,1.45),g=.82+.18*Math.sin(S.time*.31+n.pid*1.7)*Math.sin(S.time*.07+n.pid);return Math.min(T.max,Math.round(35*hK*wK*g))}
+ if(n.type==='pw_fuelgen')return n.cfg.on&&n.s.fuel>0?T.max:0;return 0}
+function pwSense(n,dt){const s=n.s,t=n.type;
+ if(t==='pw_pad'){let on=false;for(let i=0;i<PWBn;i++){const b=PWB[i];if(Math.abs(b.x-n.x)<.56&&Math.abs(b.z-n.z)<.56&&b.y>n.y-.4&&b.y<n.y+1.2){on=true;break}}s.hold=on?.5:Math.max(0,s.hold-dt);return s.hold>0}
+ if(t==='pw_laser'){if(S.time-s.lenT>2){s.lenT=S.time;s.len=pwBeamLen(n)}const fx=-Math.sin(n.r),fz=-Math.cos(n.r),hx=n.x+fx*.12,hz=n.z+fz*.12,hy=n.y+.9;let on=false;
+   for(let i=0;i<PWBn;i++){const b=PWB[i];const dx=b.x-hx,dz=b.z-hz,tt=dx*fx+dz*fz;if(tt<.1||tt>s.len)continue;if(Math.abs(dx*fz-dz*fx)<.42&&b.y<hy+.3&&b.y+1.7>hy){on=true;break}}s.hold=on?.6:Math.max(0,s.hold-dt);return s.hold>0}
+ if(t==='pw_counter'){let c=0;const m=n.cfg.mode;for(let i=0;i<PWBn;i++){const b=PWB[i];if(m===0&&b.k!==2)continue;if(m===1&&b.k!==1)continue;const dx=b.x-n.x,dz=b.z-n.z;if(dx*dx+dz*dz<100&&Math.abs(b.y-n.y)<5)c++}s.cnt=c;return c>=n.cfg.thr}
+ return false}
+function pwBeamLen(n){try{const fx=-Math.sin(n.r),fz=-Math.cos(n.r);PWO.set(n.x+fx*.12,n.y+.9,n.z+fz*.12);PWD.set(fx,0,fz);let L=12;
+  for(const b of nearBoxes(n.x,n.z,13)){if(b.pwc||b.miny<-1000)continue;const t=rayBox(PWO,PWD,b,L);if(t!==null&&t>.05&&t<L)L=t}
+  for(let d=1;d<L;d+=.5)if(groundH(PWO.x+fx*d,PWO.z+fz*d)>PWO.y){L=d;break}return Math.max(.3,L)}catch(e){return 12}}
+function pwOutD(n,k){const x=n.outW[k];if(!x)return 0;return x.ctl?1:(x.n.topo?x.n.D:0)}
+function pwSimNS(ns,dt){const L=ns.topo;
+ // 1. generators, gates (control inputs from the previous step)
+ for(const n of L){const T=n.T,s=n.s;n.gen=0;
+   if(T.cls==='gen')n.gen=pwGenOut(n);
+   else if(T.cls==='gate'){const t=n.type;
+     if(t==='pw_switch')n.open=n.cfg.on;
+     else if(t==='pw_blocker')n.open=!s.ctl[1];
+     else if(t==='pw_timer'){const tr=!!s.ctl[1];if((tr&&!s.trigL)||s.start)s.timer=n.cfg.dur;s.trigL=tr;s.start=false;n.open=s.timer>0;s.timer=Math.max(0,s.timer-dt)}
+     else n.open=pwSense(n,dt)}
+   else n.open=true}
+ // 2. demand (reverse)
+ for(let i=L.length-1;i>=0;i--){const n=L[i],T=n.T;let D=0;
+   if(T.cls==='bat')D=(n.s.ch<T.cap-.01?T.maxIn:0)+Math.min(T.maxOut,pwOutD(n,0));
+   else if(T.cls==='split'){D=T.draw;for(let k=0;k<3;k++)D+=pwOutD(n,k)}
+   else if(T.cls==='gate')D=T.draw+(n.open?pwOutD(n,0):0);
+   else if(T.cls==='load')D=T.draw+(T.pass?pwOutD(n,0):0);
+   n.D=D;n.X=0;n.cx[0]=n.cx[1]=n.cx[2]=0;n.give[0]=n.give[1]=n.give[2]=0}
+ // 3. supply offers (forward)
+ const give=(n,k,g)=>{n.give[k]=g;const x=n.outW[k];if(!x||!(g>0))return;if(x.ctl)x.n.cx[x.p]+=g;else x.n.X+=g};
+ for(const n of L){const T=n.T,X=n.X;
+   if(T.cls==='gen'){n.pw=n.gen>0;give(n,0,Math.min(n.gen,pwOutD(n,0)))}
+   else if(T.cls==='bat'){const Dc=pwOutD(n,0);const off=Math.min(T.maxOut,Dc,X+n.s.ch/dt);n.pw=X>0||n.s.ch>.5;give(n,0,Math.max(0,off))}
+   else if(T.cls==='split'){n.pw=X>=T.draw-1e-6;const rem=n.pw?X-T.draw:0;let sd=0;for(let k=0;k<3;k++)sd+=pwOutD(n,k);for(let k=0;k<3;k++){const dk=pwOutD(n,k);give(n,k,sd>0?(rem>=sd?dk:rem*dk/sd):0)}}
+   else{n.pw=X>=T.draw-1e-6;const pass=T.cls==='gate'?n.open:!!T.pass;const rem=n.pw&&pass?X-T.draw:0;if(T.o.length)give(n,0,Math.min(rem,pwOutD(n,0)))}
+   for(let k=0;k<3;k++)n.s.ctl[k]=n.cx[k]>=.999}
+ // 4. actual use + storage (reverse)
+ for(let i=L.length-1;i>=0;i--){const n=L[i],T=n.T,s=n.s;let used=0;
+   for(let k=0;k<n.outW.length;k++){const x=n.outW[k];if(!x)continue;used+=x.ctl?(n.give[k]>=.999?1:0):Math.min(n.give[k],x.n.cons)}
+   n.used=used;
+   if(T.cls==='gen')n.cons=0;
+   else if(T.cls==='bat'){const pass=Math.min(n.X,used),drain=used-pass,chg=Math.max(0,Math.min(n.X-pass,T.maxIn,(T.cap-s.ch)/dt));s.ch=clamp(s.ch+(chg-drain)*dt,0,T.cap);n.cons=pass+chg;n.chg=chg;n.drn=drain}
+   else n.cons=n.pw?T.draw+used:0}
+ // 5. effects + view rows
+ for(const n of ns.nodes){const T=n.T,s=n.s,v=n.v;if(!n.topo){n.pw=false;n.X=0;n.used=0;n.open=false}
+   let f=n.pw?1:0,c=0;
+   if(T.cls==='gen'){if(n.gen>0)f|=2;c=n.type==='pw_fuelgen'?Math.round(s.fuel*10)/10:n.gen;
+     if(n.type==='pw_fuelgen'&&n.cfg.on&&s.fuel>0){s.burn+=dt;if(s.burn>=20){s.burn-=20;s.fuel=Math.max(0,s.fuel-1)}s.noise-=dt;if(s.noise<=0){s.noise=1.5;try{noise(n.x,n.z,40)}catch(e){}}}}
+   else if(T.cls==='bat'){if(n.chg>.05)f|=4;if(n.drn>.05)f|=2;c=Math.round(s.ch)}
+   else if(T.cls==='gate'){if(n.open)f|=2;c=n.type==='pw_timer'?Math.ceil(s.timer):n.type==='pw_counter'?s.cnt:0}
+   else if(T.cls==='split'){if(n.pw)f|=2}
+   else{if(T.door&&!n.inW[0])f=n.cfg.on?2:0;else if(n.pw)f|=2}
+   v.f=f;v.i=Math.round(n.X);v.o=Math.round(T.cls==='gen'?n.used:n.used);v.c=c;
+   if(T.ext){const key=typeof dfKey==='function'?dfKey(n.owner==='me'?pwMe():n.owner,n.type,n.x,n.z):null;if(key){const wired=!!n.inW[0];
+     if(n.type==='auto_turret'){if(wired)PW.tur[key]=n.pw?1:0;else delete PW.tur[key]}else{if(wired&&n.cfg.up)PW.fen[key]=n.pw?1:0;else delete PW.fen[key]}}}}}
+function pwSimStep(dt){pwEnv();let sens=false;const L=[];const own=pwOwnNS();for(const n of own.nodes)pwCfgDep(n);L.push(own);
+ if(NET.role==='host'){const seen={};for(const o in NET.builds){if(o===NET.myId||o.indexOf('off:')===0)continue;const b=NET.builds[o];if(!b)continue;seen[o]=1;L.push(pwRemoteNS(o,b))}
+  for(const o in PW.ns)if(o!==pwMe()&&!seen[o]){for(const n of PW.ns[o].nodes)delete PW.rs[n.key];delete PW.ns[o]}}
+ for(const ns of L)for(const n of ns.nodes)if(n.T.cls==='gate'&&n.type!=='pw_switch'&&n.type!=='pw_blocker'&&n.type!=='pw_timer'){sens=true;break}
+ if(sens)pwBodies();else PWBn=0;
+ for(const ns of L){try{pwSimNS(ns,dt)}catch(e){pwErr('sim',e)}}}
+onHook('worldTick',dt=>{if(!S||!P||NET.role==='client')return;PW.acc=Math.min(PW.acc+dt,1);let k=0;while(PW.acc>=PW_DT&&k<4){PW.acc-=PW_DT;k++;pwSimStep(PW_DT)}});
+// clients: keep the own topology fresh (ports, cycle checks, panels)
+onHook('clientTick',()=>{if(!S||!P)return;try{const ns=pwOwnNS();for(const n of ns.nodes)pwCfgDep(n)}catch(e){pwErr('ctick',e)}});
+function pwApplyOp(n,m){const s=n.s;if(!s)return;if(m.o==='fuel')s.fuel=clamp(s.fuel+(+m.n||0),0,500);else if(m.o==='start')s.start=true;else if(m.o==='on')n.cfg.on=!!m.v;else if(m.o==='ch')s.ch=clamp(+m.v||0,0,n.T.cap||0)}
+// view state of a node: host/solo read the sim, clients read the snapshot mirror
+function pwView(owner,pid){if(NET.role==='client')return PW.mir[owner+'|'+pid]||PW_V0;const ns=PW.ns[owner==='me'?pwMe():owner];const n=ns&&ns.by.get(pid);return n?n.v:PW_V0}
+function pwPowerOf(d){if(!d||!d.pwId)return PW_V0;return pwView(pwMe(),d.pwId)}
+function pwDoorOpen(d){const T=PW_T[d.type];if(!T||!T.door)return false;if(!pwWired(d))return !!d.pwOn;return !!(pwPowerOf(d).f&2)}
+
+/* ---------------- defense integration: powered turrets, mains fence ---------------- */
+if(typeof dfTurret==='function'){const _t=dfTurret;dfTurret=function(st,dt,H){const p=st&&st.key!=null?PW.tur[st.key]:undefined;if(p===0){st.tgt=null;st.pitch=lerp(st.pitch||0,-.38,Math.min(1,dt*3));return}return _t.apply(this,arguments)}}
+if(typeof dfShock==='function'){const _s=dfShock;dfShock=function(st,dt,H){const p=st&&st.key!=null?PW.fen[st.key]:undefined;if(p!==1)return _s.apply(this,arguments);
+  st.charge=Math.min(100,(st.charge||0)+25*dt);PW.boost=st;try{return _s.apply(this,arguments)}finally{PW.boost=null}}}
+{const _da=damageAny;damageAny=function(t,dmg,src,opts){if(PW.boost&&src&&PW.boost.src===src&&dmg>0)dmg*=1.6;return _da.call(this,t,dmg,src,opts)}}
+if(typeof dfStatusTxt==='function'){const _st=dfStatusTxt;dfStatusTxt=function(type,st){try{if(type==='auto_turret'&&st&&st.key!=null&&PW.tur[st.key]===0)return'<span class="warn">NO POWER · wired, needs 10 rW</span>'}catch(e){}return _st.apply(this,arguments)}}
+ITEMS[PW_KEY_COUPLER].onUse=function(){if(!P||!P.alive||P.cd>0)return;P.cd=.4;if(typeof mouseL!=='undefined')mouseL=false;let a=null;try{a=aim(4)}catch(e){}
+ if(!a||a.kind!=='dep'||!a.e||a.e.type!=='shock_fence'){feedMsg('Look at one of your Shock Fences');return}if(a.e.pwUp){feedMsg('That fence already has a Mains Coupler');return}
+ if(!has(PW_KEY_COUPLER))return;take(PW_KEY_COUPLER,1);a.e.pwUp=1;pwInitDep(a.e);PW.ver++;NET.buildT=0;sfx('pw_spark',.8,a.e);feedMsg('Mains Coupler fitted: wire 8 rW into the fence');
+ tip('pw_fence','Mains fence','The fence now has a green <b>Mains in</b> port. With 8 rW it recharges almost instantly and its zaps hit 60% harder. Unpowered it falls back to its own charger.')};
+
+/* ---------------- visuals: lamps, doors, beacons, rotors, light pool, sounds ---------------- */
+const PW_POOLN=4;const PW_POOL=[];
+for(let i=0;i<PW_POOLN;i++){const L=new THREE.PointLight(0xffd8a0,0,11,2);L.castShadow=false;L.position.set(0,-500,0);scene.add(L);PW_POOL.push({L,k:0,tk:0,x:0,y:-500,z:0,uv:false})}
+function pwVisList(){if(PW.visVer===PW.ver&&PW.visDL===deps.length&&PW.visDA===deps&&PW.visRV===PW.rvVer)return PW.vis;const V=[];
+ const me=pwMe();for(const d of deps)if(d&&d.obj&&PW_T[d.type]&&!PW_T[d.type].ext&&d.pwId)V.push({own:true,owner:me,pid:d.pwId,type:d.type,obj:d.obj,dep:d,x:d.x,y:d.y,z:d.z,r:d.obj.rotation.y,col:d.pwCol||null,lf:-1,lb:-1,open:0,spin:0,u:d.obj.userData});
+ for(const o in PW.rv)for(const e of PW.rv[o])V.push(e);PW.vis=V;PW.visVer=PW.ver;PW.visDL=deps.length;PW.visDA=deps;PW.visRV=PW.rvVer;return V}
+function pwVisView(e){if(e.own&&NET.role==='client')return PW.mir[pwMe()+'|'+e.pid]||PW_V0;return pwView(e.own?pwMe():e.owner,e.pid)}
+function pwApplyLook(e,v){const u=e.u,f=v.f,on=!!(f&1),act=!!(f&2);
+ if(u.bulb){u.bulb.material=on?PWM.bulbOn:PWM.bulbOff;if(u.glow)u.glow.visible=on}
+ if(u.lens){u.lens.material=on?PWM.uvOn:PWM.uvOff;if(u.uvBeam)u.uvBeam.visible=on;if(u.glow)u.glow.visible=on}
+ if(u.beacon){u.beacon.material=on?PWM.beaconOn:PWM.beaconOff;if(u.glow)u.glow.visible=on}
+ if(u.beam)u.beam.visible=on;
+ if(u.led){const t=e.type;u.led.material=t==='pw_fuelgen'?(act?PWM.ledG:(e.own&&e.dep&&e.dep.pwOn?PWM.ledR:PWM.ledOff)):!on?PWM.ledOff:t==='pw_blocker'?(act?PWM.ledG:PWM.ledR):t==='pw_timer'?(act?PWM.ledG:PWM.ledA):PWM.ledG}
+ if(u.lever)u.lever.rotation.x=(e.own&&e.dep?e.dep.pwOn:act)?-.55:.55;
+ if(u.top)u.top.position.y=act?.045:.07}
+function pwGauge(e,v){const u=e.u;if(!u.gauge)return;let lvl;if(e.type==='pw_counter'){lvl=(v.f&1)?Math.min(5,v.c|0):0}else{const T=PW_T[e.type];lvl=Math.ceil(clamp(v.c/(T.cap||1),0,1)*u.gauge.length-.001);if(v.c>1&&lvl<1)lvl=1}
+ if(lvl===e.lb)return;e.lb=lvl;for(let i=0;i<u.gauge.length;i++)u.gauge[i].material=i<lvl?(e.type==='pw_counter'?PWM.ledA:(lvl<=1?PWM.ledR:PWM.ledG)):PWM.ledOff}
+const PWT3=new V3();
+function pwBulbWorld(e,out){const T=PW_T[e.type],b=T.bulb||[0,1.25,-.3];const c=Math.cos(e.r),s=Math.sin(e.r);out.set(e.x+b[0]*c+b[2]*s,e.y+b[1],e.z-b[0]*s+b[2]*c);return out}
+function pwVisTick(dt){const V=pwVisList();if(!V.length&&!PW.poolOn)return;const cx=camera.position.x,cz=camera.position.z,cy=camera.position.y;
+ for(const e of V){const v=pwVisView(e),f=v.f;let lk=f;if(e.type==='pw_switch'&&e.own&&e.dep)lk=f|(e.dep.pwOn?16:0);if(e.type==='pw_fuelgen'&&e.own&&e.dep)lk=f|(e.dep.pwOn?16:0);
+   if(lk!==e.lf){const was=e.lf;e.lf=lk;try{pwApplyLook(e,v)}catch(err){pwErr('look',err)}if(e.type==='pw_siren'&&(f&1)&&!(was>0&&(was&1))&&was!==-1)pwAlarm(e);
+     if(PW_T[e.type].door&&was!==-1)sfx('pw_door',.7,e)}
+   if(e.u.gauge)pwGauge(e,v);
+   const dx=e.x-cx,dz=e.z-cz,d2=dx*dx+dz*dz;
+   // doors: own unwired doors follow the manual state immediately
+   const T=PW_T[e.type];if(T.door){let tgt;if(e.own&&e.dep){tgt=pwDoorOpen(e.dep)?1:0}else tgt=(f&2)?1:0;
+     if(e.open!==tgt){e.open=clamp(e.open+(tgt>e.open?1:-1)*dt*(T.door===2?.8:1.6),0,1);if(Math.abs(e.open-tgt)<.002)e.open=tgt;
+       if(T.door===1&&e.u.slab)e.u.slab.position.x=e.open*1.06;else if(e.u.curt)e.u.curt.scale.y=Math.max(.06,1-e.open*.94)}
+     const shut=e.open<.5;const c=e.col;if(c){const isOpen=c.miny<-1000;if(isOpen===shut)pwColSet(c,!shut)}}
+   if(d2>9000)continue;
+   if(e.u.rotor){const w=(f&2)?.6+v.o/14:.15;e.spin=lerp(e.spin,w*(e.type==='pw_wind'?1:0),Math.min(1,dt*.8));e.u.rotor.rotation.z+=e.spin*dt*3}
+   if(e.u.beacon&&(f&1)){e.u.beacon.rotation.y+=dt*6;if(e.u.glow){const k=.6+.4*Math.abs(Math.sin(S.time*7));e.u.glow.scale.set(k*1.1,k*1.1,1)}}
+   if(e.type==='pw_laser'&&e.u.beam&&(f&1)){const own=e.own&&e.dep&&e.dep.pwn;const len=own&&own.s?own.s.len:12;e.u.beam.scale.z=len;e.u.beam.position.z=-.12-len/2;PWM.beam.opacity=(f&2)?.95:.45}
+   if(e.type==='pw_fuelgen'&&(f&2)){const now=S.time;if(!(e.sndT>now)&&d2<1600){e.sndT=now+.42;sfx('pw_gen',.55,e)}if(e.obj&&d2<900)e.obj.position.y=e.y+Math.sin(now*60)*.004}
+   if(e.type==='pw_siren'&&(f&1)){const now=S.time;if(!(e.sndT>now)&&d2<22500){e.sndT=now+1.25;sfx('pw_siren',.9,e)}}}
+ // light pool: nearest lit lamps get a real PointLight, the rest glow with their emissive bulb + sprite
+ PW.poolT-=dt;if(PW.poolT<=0){PW.poolT=.25;const C=[];for(const e of V){if(!(e.lf&1))continue;const T=PW_T[e.type];if(!T.lt&&!T.uv)continue;const dx=e.x-cx,dz=e.z-cz,d2=dx*dx+dz*dz+(e.y-cy)*(e.y-cy);if(d2<2500)C.push([d2,e])}
+   C.sort((a,b)=>a[0]-b[0]);for(let i=0;i<PW_POOLN;i++){const pl=PW_POOL[i],c=C[i];if(c){const e=c[1];pwBulbWorld(e,PWT3);pl.x=PWT3.x;pl.y=PWT3.y-(PW_T[e.type].uv?.1:.05);pl.z=PWT3.z;pl.uv=!!PW_T[e.type].uv;pl.tk=pl.uv?1.1:.62}else pl.tk=0}
+   PW.poolOn=C.length>0}
+ for(const pl of PW_POOL){pl.k=lerp(pl.k,pl.tk,Math.min(1,dt*6));if(pl.k<.01&&pl.tk===0){if(pl.L.intensity!==0)pl.L.intensity=0;continue}pl.L.position.set(pl.x,pl.y,pl.z);pl.L.intensity=pl.k;pl.L.color.setHex(pl.uv?0xa47aff:0xffcf8a);pl.L.distance=pl.uv?15:11}}
+function pwAlarm(e){if(!e.own){return}const T=PW_T[e.type];let nm='your base';try{if(typeof bsBaseAt==='function'){const b=bsBaseAt(e.x,e.z,e.y);if(b&&b.name)nm=b.name}}catch(_){}
+ const t=S.time;if((PW.alarmT[e.pid]||-99)>t-6)return;PW.alarmT[e.pid]=t;const msg='ALARM · '+nm+' ('+Math.round(Math.hypot(e.x-P.x,e.z-P.z))+' m)';
+ try{if(typeof hudToast==='function')hudToast(msg,'bad');else feedMsg(msg)}catch(_){feedMsg(msg)}feedMsg('Your '+T.n+' went off');if(typeof killfeed==='function'&&NET.role)try{killfeed('<b style="color:#ff6a4a">ALARM</b> '+pwEsc(nm))}catch(_){}}
+onHook('anyTick',dt=>{if(!S||!P)return;try{pwVisTick(dt)}catch(e){pwErr('vis',e)}try{pwToolTick(dt)}catch(e){pwErr('tool',e)}});
+// UV floodlights join the items module's UV sources (Night Stalkers: stun + avoid)
+if(typeof uvSources==='function'){const _uv=uvSources;uvSources=function(){const first=!(typeof IX!=='undefined'&&IX&&IX.uvT===(S&&S.time));const out=_uv.apply(this,arguments);
+  if(first&&Array.isArray(out)&&S){try{for(const e of pwVisList()){if(e.type!=='pw_uvflood'||!(e.lf&1))continue;const fx=-Math.sin(e.r),fz=-Math.cos(e.r),c=Math.cos(.28),s=Math.sin(.28);
+     const hx=e.x+fx*.2,hy=e.y+1.25,hz=e.z+fz*.2;out.push({x:hx,y:hy,z:hz,dx:fx*c,dy:-s,dz:fz*c,range:22,cos:.8,own:e.own?'local':e.owner});out.push({x:hx,y:hy-.6,z:hz,dx:0,dy:0,dz:0,range:6,cos:0,own:e.own?'local':e.owner})}}catch(e){pwErr('uv',e)}}
+  return out}}
+// sounds
+{const _sfx=sfx;sfx=function(type,vol,pos){if(typeof type!=='string'||type.slice(0,3)!=='pw_')return _sfx.apply(this,arguments);if(muted||!ac())return;try{if(AC.state==='suspended')AC.resume();const t=AC.currentTime+.005;const d=bus(pos,vol===undefined?1:vol,.12);
+  switch(type){
+   case 'pw_click':tn(t,'square',1800,1600,.12,.001,.03,d);tn(t+.04,'square',1200,1100,.08,.001,.03,d);break;
+   case 'pw_spark':nz(t,.12,'highpass',3500,.7,.5,.002,.1,d);tn(t,'square',2400,900,.12,.002,.08,d);break;
+   case 'pw_cut':nz(t,.06,'highpass',2600,.7,.5,.001,.05,d);tn(t,'triangle',900,500,.2,.001,.06,d);break;
+   case 'pw_flip':tn(t,'square',900,700,.18,.001,.03,d);nz(t,.04,'bandpass',2000,2,.3,.001,.03,d);break;
+   case 'pw_door':tn(t,'sawtooth',70,95,.22,.08,.7,bp(d,420,3));nz(t,.8,'bandpass',300,1,.12,.1,.6,d);break;
+   case 'pw_gen':tn(t,'sawtooth',48,44,.35,.01,.16,bp(d,220,1,'lowpass'));nz(t,.12,'lowpass',380,.7,.25,.005,.1,d);break;
+   case 'pw_siren':{const o=AC.createOscillator();o.type='sawtooth';o.frequency.setValueAtTime(520,t);o.frequency.linearRampToValueAtTime(1150,t+.55);o.frequency.linearRampToValueAtTime(520,t+1.15);
+     const g=AC.createGain();g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.22,t+.06);g.gain.setValueAtTime(.22,t+1.05);g.gain.exponentialRampToValueAtTime(.0001,t+1.2);const f=bp(d,1400,.8);o.connect(g);g.connect(f);o.start(t);o.stop(t+1.25);break}
+   case 'pw_hum':tn(t,'sine',100,100,.05,.05,.4,d);break}}catch(e){pwErr('sfx',e)}}}
+
+/* ---------------- cable meshes ---------------- */
+function pwWirePts(A,bends,B,out){const C=[A].concat(bends||[],[B]);const o=out||[];o.length=0;
+ for(let s=0;s<C.length-1;s++){const a=C[s],b=C[s+1];const L=Math.hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);const hz=Math.hypot(b[0]-a[0],b[2]-a[2]);const sag=Math.min(1.1,.045*L+.02)*(L>0?clamp(hz/L,.15,1):0);const n=clamp(Math.ceil(L/.3),2,20);
+   for(let i=s===0?0:1;i<=n;i++){const t=i/n;o.push(a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t-sag*4*t*(1-t),a[2]+(b[2]-a[2])*t)}}return o}
+function pwTube(polys,rad){let nv=0,ni=0;for(const p of polys){const n=p.length/3|0;if(n<2)continue;nv+=n*4;ni+=(n-1)*24}
+ const g=new THREE.BufferGeometry();if(!nv)return g;const pos=new Float32Array(nv*3),nor=new Float32Array(nv*3),idx=nv>65000?new Uint32Array(ni):new Uint16Array(ni);let v=0,k=0;
+ for(const p of polys){const n=p.length/3|0;if(n<2)continue;const base=v;
+  for(let i=0;i<n;i++){const i0=Math.max(0,i-1),i1=Math.min(n-1,i+1);let tx=p[i1*3]-p[i0*3],ty=p[i1*3+1]-p[i0*3+1],tz=p[i1*3+2]-p[i0*3+2];const tl=Math.hypot(tx,ty,tz)||1;tx/=tl;ty/=tl;tz/=tl;
+   let sx=tz,sz=-tx;let sl=Math.hypot(sx,sz);if(sl<1e-3){sx=1;sz=0;sl=1}sx/=sl;sz/=sl;const ux=-sz*ty,uy=sz*tx-sx*tz,uz=sx*ty;
+   for(let r=0;r<4;r++){const a=r*1.5708+.785,ca=Math.cos(a),sa=Math.sin(a);const nx=sx*ca+ux*sa,ny=uy*sa,nz=sz*ca+uz*sa;pos[v*3]=p[i*3]+nx*rad;pos[v*3+1]=p[i*3+1]+ny*rad;pos[v*3+2]=p[i*3+2]+nz*rad;nor[v*3]=nx;nor[v*3+1]=ny;nor[v*3+2]=nz;v++}}
+  for(let i=0;i<n-1;i++)for(let r=0;r<4;r++){const a=base+i*4+r,b=base+i*4+(r+1)%4,c=a+4,d=b+4;idx[k++]=a;idx[k++]=c;idx[k++]=b;idx[k++]=b;idx[k++]=c;idx[k++]=d}}
+ g.setAttribute('position',new THREE.BufferAttribute(pos,3));g.setAttribute('normal',new THREE.BufferAttribute(nor,3));g.setIndex(new THREE.BufferAttribute(idx,1));g.computeBoundingSphere();return g}
+function pwLocalWires(){const ns=pwOwnNS();const sig=PW.ver+'|'+ns.nodes.length;if(sig===PW.localSig&&PW.localMesh)return;PW.localSig=sig;const polys=[];const A=[0,0,0],B=[0,0,0];
+ for(const w of PW.wires){const a=ns.by.get(w.a),b=ns.by.get(w.b);if(!a||!b){w.samp=null;continue}if(!pwPortWorld(a,'o',w.ap,A)||!pwPortWorld(b,'i',w.bp,B)){w.samp=null;continue}w.samp=pwWirePts(A.slice(),w.pts,B.slice(),[]);polys.push(w.samp)}
+ if(!PW.localMesh){PW.localMesh=new THREE.Mesh(new THREE.BufferGeometry(),PWM.wire);PW.localMesh.frustumCulled=false;PW.localMesh.castShadow=false;PW.localMesh.receiveShadow=false;scene.add(PW.localMesh)}
+ const old=PW.localMesh.geometry;PW.localMesh.geometry=pwTube(polys,.018);try{old.dispose()}catch(e){}}
+onHook('render',()=>{if(!S||!P)return;try{pwLocalWires()}catch(e){pwErr('wires',e)}try{pwGhostFix()}catch(e){}});
+function pwGhostFix(){const id=P.alive&&S.active?P.hot[P.sel]:null;const it=id&&ITEMS[id];if(!it||!PW_T[it.dep]||!ghost.visible)return;const pl=S.dplan;if(pl&&isFinite(pl.yaw))ghost.rotation.y=pl.yaw}
+
+/* ---------------- wire tool: ports, picking, preview ---------------- */
+const PW_PMAX=320;
+const pwPortGeo=new THREE.SphereGeometry(.065,10,8);
+const PW_PM={i:new THREE.InstancedMesh(pwPortGeo,PWM.portI,PW_PMAX),o:new THREE.InstancedMesh(pwPortGeo,PWM.portO,PW_PMAX),c:new THREE.InstancedMesh(pwPortGeo,PWM.portC,PW_PMAX)};
+for(const k in PW_PM){const m=PW_PM[k];m.count=0;m.frustumCulled=false;m.renderOrder=998;m.visible=false;scene.add(m)}
+const pwPortHi=new THREE.Mesh(new THREE.SphereGeometry(.09,12,10),PWM.portH);pwPortHi.renderOrder=999;pwPortHi.visible=false;pwPortHi.frustumCulled=false;scene.add(pwPortHi);
+const PW_PREVN=64;const pwPrevPos=new Float32Array(PW_PREVN*3);const pwPrevGeo=new THREE.BufferGeometry();pwPrevGeo.setAttribute('position',new THREE.BufferAttribute(pwPrevPos,3));pwPrevGeo.setDrawRange(0,0);
+const pwPrev=new THREE.Line(pwPrevGeo,PWM.prev);pwPrev.frustumCulled=false;pwPrev.renderOrder=999;pwPrev.visible=false;scene.add(pwPrev);
+const PW_M4=new THREE.Matrix4(),PW_Q=new THREE.Quaternion(),PW_SV=new V3();
+function pwPortsVisible(on){for(const k in PW_PM)PW_PM[k].visible=on;if(!on){pwPortHi.visible=false;pwPrev.visible=false}}
+function pwRefreshPorts(ns){const cnt={i:0,o:0,c:0};const A=[0,0,0];
+ for(const n of ns.nodes){if(dist2(n.x,n.z,P.x,P.z)>22)continue;
+   for(const dir of['o','i']){const L=pwPorts(n.type,dir,n.cfg.up);for(let k=0;k<L.length;k++){const kind=dir==='o'?'o':(L[k][4]?'c':'i');if(cnt[kind]>=PW_PMAX)continue;pwPortWorld(n,dir,k,A);
+     const wired=dir==='o'?!!n.outW[k]:!!n.inW[k];PW_SV.setScalar(wired?.65:1);PW_M4.compose(PWT3.set(A[0],A[1],A[2]),PW_Q,PW_SV);PW_PM[kind].setMatrixAt(cnt[kind]++,PW_M4)}}}
+ for(const k in PW_PM){PW_PM[k].count=cnt[k];PW_PM[k].instanceMatrix.needsUpdate=true}}
+// nearest port under the crosshair (own items only)
+function pwPickPort(ray,maxT){const ns=pwOwnNS();let best=null,bt=maxT;const A=[0,0,0];const o=ray.o,d=ray.d;
+ for(const n of ns.nodes){if(dist2(n.x,n.z,P.x,P.z)>maxT+3)continue;for(const dir of['o','i']){const L=pwPorts(n.type,dir,n.cfg.up);for(let k=0;k<L.length;k++){pwPortWorld(n,dir,k,A);
+   const px=A[0]-o.x,py=A[1]-o.y,pz=A[2]-o.z,t=px*d.x+py*d.y+pz*d.z;if(t<.1||t>bt+.2)continue;const q=px*px+py*py+pz*pz-t*t;if(q>.011)continue;const sc=t+Math.sqrt(Math.max(0,q))*4;if(!best||sc<best.sc)best={n,dir,k,ctl:!!L[k][4],x:A[0],y:A[1],z:A[2],t,sc}}}}
+ return best}
+function pwPickWire(ray,maxT){let best=null,bd=.018;const o=ray.o,d=ray.d;
+ for(const w of PW.wires){const p=w.samp;if(!p)continue;for(let i=0;i+5<p.length;i+=3){const mx=(p[i]+p[i+3])/2,my=(p[i+1]+p[i+4])/2,mz=(p[i+2]+p[i+5])/2;const px=mx-o.x,py=my-o.y,pz=mz-o.z,t=px*d.x+py*d.y+pz*d.z;if(t<.2||t>maxT)continue;
+   const q=px*px+py*py+pz*pz-t*t;const seg=Math.hypot(p[i+3]-p[i],p[i+4]-p[i+1],p[i+5]-p[i+2]);const tol=Math.max(.012,seg*seg*.25+.006);if(q<tol&&q/tol<bd/.018){bd=q/tol*.018;best={w,t,x:mx,y:my,z:mz}}}}
+ return best}
+function pwWireLen(A,pts,B){let L=0,p=A;for(const q of(pts||[]).concat([B])){L+=Math.hypot(q[0]-p[0],q[1]-p[1],q[2]-p[2]);p=q}return L}
+function pwToolTick(dt){const T=PW.tool,on=pwTool()&&S.active;
+ if(!on){if(PW.portsOn){pwPortsVisible(false);PW.portsOn=false}T.hov=null;T.hovW=null;T.holdE=0;if(T.pend&&!pwTool())T.pend=null;return}
+ const ns=pwOwnNS();if(!PW.portsOn){pwPortsVisible(true);PW.portsOn=true;PW.portVer=-1}
+ PW.portT-=dt;if(PW.portT<=0||PW.portVer!==PW.ver){PW.portT=.3;PW.portVer=PW.ver;pwRefreshPorts(ns)}
+ const ray=aimRay();T.hov=pwPickPort(ray,5.5);T.hovW=T.hov?null:pwPickWire(ray,6);
+ if(T.hov){pwPortHi.position.set(T.hov.x,T.hov.y,T.hov.z);pwPortHi.visible=true}else pwPortHi.visible=false;
+ // pending cable preview
+ if(T.pend){const a=pwOwnNS().by.get(T.pend.pid);if(!a){T.pend=null}else{const A=pwPortWorld(a,T.pend.dir,T.pend.k,[0,0,0]);let B;
+    if(T.hov)B=[T.hov.x,T.hov.y,T.hov.z];else{let h=null;try{h=aim(6)}catch(e){}B=h&&h.point?[h.point.x,h.point.y,h.point.z]:[ray.o.x+ray.d.x*3,ray.o.y+ray.d.y*3,ray.o.z+ray.d.z*3]}
+    const pts=pwWirePts(A,T.pend.pts,B,PW.prevTmp||(PW.prevTmp=[]));const n=Math.min(PW_PREVN,pts.length/3|0);for(let i=0;i<n*3;i++)pwPrevPos[i]=pts[i];pwPrevGeo.attributes.position.needsUpdate=true;pwPrevGeo.setDrawRange(0,n);pwPrev.visible=true;
+    PW.tool.len=pwWireLen(A,T.pend.pts,B)}}else pwPrev.visible=false;
+ // hold E on a cable to cut it
+ const tgtW=T.hovW?T.hovW.w:(T.hov?pwWireAtPort(T.hov):null);
+ if(keys.e&&tgtW&&!anyOpen()){T.holdE+=dt;if(T.holdE>=.55){T.holdE=0;pwRemoveWire(tgtW);keys.e=false}}else T.holdE=0}
+function pwWireAtPort(h){if(!h)return null;const x=h.dir==='o'?h.n.outW[h.k]:h.n.inW[h.k];return x?x.w:null}
+function pwRemoveWire(w){const i=PW.wires.indexOf(w);if(i<0)return;PW.wires.splice(i,1);PW.ver++;NET.buildT=0;sfx('pw_cut',.8,P);feedMsg('Cable removed')}
+function pwToolUse(){if(!P||!P.alive)return;if(typeof mouseL!=='undefined')mouseL=false;if(P.cd>0)return;P.cd=.18;const T=PW.tool;const ns=pwOwnNS();const h=pwPickPort(aimRay(),5.5);
+ if(!T.pend){if(!h){feedMsg(ns.nodes.length?'Click a port: the coloured dots on your electrical items':'Place an electrical item first (Blueprints · Electrical)');return}
+   if(pwWireAtPort(h)){feedMsg('That port already has a cable. Right-click or hold E on it to cut it.');return}
+   T.pend={pid:h.n.pid,dir:h.dir,k:h.k,ctl:h.ctl,pts:[]};sfx('pw_click',.6,P);const L=pwPorts(h.n.type,h.dir,h.n.cfg.up)[h.k];
+   feedMsg(h.n.T.n+' · '+L[3]+': now click '+(h.dir==='o'?'an input':'an output')+' (LMB on a surface bends the cable, RMB undoes)');startAnim('use',.2);return}
+ const a=ns.by.get(T.pend.pid);if(!a){T.pend=null;return}
+ if(h){if(h.n===a&&h.dir===T.pend.dir&&h.k===T.pend.k){T.pend=null;feedMsg('Cable cancelled');return}
+   if(h.dir===T.pend.dir){feedMsg(h.dir==='o'?'Both are outputs: connect an output to an input':'Both are inputs: connect an output to an input');return}
+   if(h.n===a){feedMsg('Connect it to a different item');return}
+   if(pwWireAtPort(h)){feedMsg('That port already has a cable');return}
+   const src=T.pend.dir==='o'?{n:a,k:T.pend.k}:{n:h.n,k:h.k},dst=T.pend.dir==='o'?{n:h.n,k:h.k}:{n:a,k:T.pend.k};
+   if(pwReaches(dst.n,src.n)){feedMsg('That would make a loop: power can\'t flow in a circle');sfx('click');return}
+   const pts=T.pend.dir==='o'?T.pend.pts.slice():T.pend.pts.slice().reverse();const A=pwPortWorld(src.n,'o',src.k,[0,0,0]),B=pwPortWorld(dst.n,'i',dst.k,[0,0,0]);
+   const len=pwWireLen(A,pts,B);if(len>40){feedMsg('Too long: '+Math.round(len)+' m (max 40 m)');return}
+   PW.wires.push({a:src.n.pid,ap:src.k,b:dst.n.pid,bp:dst.k,pts:pts.map(p=>[pwR2(p[0]),pwR2(p[1]),pwR2(p[2])])});PW.ver++;NET.buildT=0;T.pend=null;sfx('pw_spark',.8,P);startAnim('use',.25);
+   const Lo=src.n.T.o[src.k],Li=pwPorts(dst.n.type,'i',dst.n.cfg.up)[dst.k];feedMsg('Connected: '+src.n.T.n+' ('+Lo[3]+') → '+dst.n.T.n+' ('+Li[3]+') · '+len.toFixed(1)+' m');
+   tip('pw_wired','Cable connected','Look at an item to see its power (<b>In / Out rW</b>). Generators feed batteries, batteries feed logic and outputs. An output only works with at least the power it needs.');return}
+ let hit=null;try{hit=aim(6)}catch(e){}if(hit&&hit.point){if(T.pend.pts.length>=12){feedMsg('Too many bends');return}T.pend.pts.push([hit.point.x,hit.point.y,hit.point.z]);sfx('pw_click',.35,P)}}
+function pwToolAlt(){const T=PW.tool;if(T.pend){if(T.pend.pts.length){T.pend.pts.pop();sfx('click',.4)}else{T.pend=null;feedMsg('Cable cancelled')}return}
+ const ray=aimRay();const h=pwPickPort(ray,5.5);const w=h?pwWireAtPort(h):(pwPickWire(ray,6)||{}).w;if(w)pwRemoveWire(w);else feedMsg('Aim at a cable or a wired port to cut it')}
+ITEMS[PW_KEY_TOOL].onUse=function(){try{pwToolUse()}catch(e){pwErr('use',e)}};
+ITEMS[PW_KEY_TOOL].onSecondary=function(){try{pwToolAlt()}catch(e){pwErr('alt',e)}};
+onHook('equip',id=>{if(id!==PW_KEY_TOOL)PW.tool.pend=null;else tip('pw_tool','Wire Tool','Ports show as dots: <b style="color:#ffb347">orange = output</b>, <b style="color:#4ad8ff">cyan = input</b>, <b style="color:#9fe06a">green = control</b>. <b>LMB</b> an output, then an input. LMB a surface in between to bend the cable. <b>RMB</b>/<b>R</b> undo or cut, <b>hold E</b> on a cable to cut it.')});
+
+/* ---------------- hover readout ("In 12 / Out 8 rW") ---------------- */
+{const st=document.createElement('style');st.textContent=`#pwHov{position:absolute;left:50%;top:calc(50% + 98px);transform:translateX(-50%);color:#f4efe4;font:600 13px/1.35 "Roboto Condensed",Arial,sans-serif;text-align:center;
+ text-shadow:0 1px 2px rgba(0,0,0,.95),0 0 6px rgba(0,0,0,.6);pointer-events:none;white-space:nowrap;z-index:3;display:none}#pwHov b{color:#ffd24a}#pwHov .pwg{color:#9fe06a}#pwHov .pwb{color:#ff7a5a}#pwHov small{display:block;color:#c9c1b2;font-weight:400;font-size:11.5px}
+ #pwHov i{display:inline-block;height:4px;width:80px;background:rgba(255,255,255,.2);vertical-align:middle;margin-left:6px}#pwHov i u{display:block;height:100%;background:#ffd24a}
+ .pwbar{height:9px;background:rgba(255,255,255,.1);border-radius:2px;overflow:hidden;margin:4px 0 10px}.pwbar>i{display:block;height:100%}.pwkv{display:grid;grid-template-columns:120px 1fr;gap:3px 10px;margin:8px 0;font-size:13px}.pwkv span{color:var(--dim,#a9a39a)}
+ .pwbtns{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}.pwbtns .btn.on{outline:2px solid #ffd24a}`;document.head.appendChild(st);
+ const el=document.createElement('div');el.id='pwHov';const hud=$('#hud');if(hud&&hud.appendChild)hud.appendChild(el)}
+function pwStatusLine(d,v){const T=PW_T[d.type],on=v.f&1;let x='';
+ if(T.cls==='gen'){if(d.type==='pw_fuelgen')x=(d.pwOn?(v.f&2?'<span class="pwg">running</span>':'<span class="pwb">out of fuel</span>'):'switched off')+' · fuel '+(+v.c||0).toFixed(1);else x='producing '+(v.c|0)+' of '+T.max+' rW';}
+ else if(T.cls==='bat'){const pc=Math.round(clamp(v.c/T.cap,0,1)*100);x='charge '+pc+'% ('+Math.round(v.c/60)+' rWm)'+(v.f&4?' · <span class="pwg">charging</span>':'')+(v.f&2?' · discharging':'')}
+ else if(d.type==='pw_switch')x=d.pwOn?'ON':'OFF';
+ else if(d.type==='pw_timer')x=v.f&2?'running · '+(v.c|0)+' s':'idle · '+(d.pwDur|0)+' s';
+ else if(d.type==='pw_counter')x='count '+(v.c|0)+' / '+(d.pwThr|0)+' · '+['hostiles','players','everyone'][d.pwMode|0];
+ else if(d.type==='pw_blocker')x=v.f&2?'passing':'<span class="pwb">blocked</span>';
+ else if(d.type==='pw_pad'||d.type==='pw_laser')x=v.f&2?'<span class="pwg">triggered</span>':'armed';
+ else if(T.door)x=pwDoorOpen(d)?'open':'closed';
+ if(T.cls!=='gen'&&T.cls!=='bat'&&T.draw)x+=(x?' · ':'')+(on?'<span class="pwg">powered</span>':'<span class="pwb">no power</span>')+' (needs '+T.draw+')';return x}
+function pwHud(){const el=$('#pwHov');if(!el||!el.style)return;let h='';
+ if(P.alive&&S.active){const T=PW.tool,tool=pwTool();
+   if(tool&&T.hov){const n=T.hov.n,L=pwPorts(n.type,T.hov.dir,n.cfg.up)[T.hov.k]||[0,0,0,'Port'];const x=T.hov.dir==='o'?n.outW[T.hov.k]:n.inW[T.hov.k];const v=pwView(pwMe(),n.pid);
+     h=`<b>${pwEsc(n.T.n)}</b> · ${pwEsc(L[3])}${x?' → '+pwEsc(x.n.T.n):' · free'}<br>In ${v.i} / Out ${v.o} rW${x?'<small>RMB or hold E: cut this cable'+(T.holdE>0?` <i><u style="width:${Math.round(T.holdE/.55*100)}%"></u></i>`:'')+'</small>':''}`}
+   else if(tool&&T.hovW){const w=T.hovW.w,ns=pwOwnNS(),a=ns.by.get(w.a),b=ns.by.get(w.b);const g=a?Math.round(a.give?a.give[w.ap]||0:0):0;const v=b?pwView(pwMe(),b.pid):PW_V0;
+     h=`<b>Cable</b> · ${pwEsc(a?a.T.n:'?')} → ${pwEsc(b?b.T.n:'?')}<br>${NET.role==='client'?'In '+v.i+' rW at the end':'Carrying '+g+' rW'}<small>RMB or hold E: cut${T.holdE>0?` <i><u style="width:${Math.round(T.holdE/.55*100)}%"></u></i>`:''}</small>`}
+   else{let a=null;try{a=aim(5)}catch(e){}const d=a&&a.kind==='dep'&&a.e&&PW_T[a.e.type]?a.e:null;
+     if(d&&(!PW_T[d.type].ext||pwWired(d)||(d.type==='shock_fence'&&d.pwUp))){const v=pwPowerOf(d);h=`<b>${pwEsc(PW_T[d.type].n)}</b> · In ${v.i} / Out ${v.o} rW<small>${pwStatusLine(d,v)}</small>`}}
+   if(tool&&T.pend)h+=`<small>Cable ${(T.len||0).toFixed(1)} m · ${T.pend.pts.length} bend${T.pend.pts.length===1?'':'s'} · RMB undo</small>`}
+ if(h!==PW.hudH){PW.hudH=h;el.innerHTML=h;el.style.display=h?'block':'none'}}
+onHook('hud',()=>{if(!S||!P)return;PW.hudN++;if(PW.hudN%4)return;try{pwHud()}catch(e){pwErr('hud',e)}if(PW.panel&&PW.hudN%24===0)try{pwPanelLive()}catch(e){}});
+
+/* ---------------- interaction & panels ---------------- */
+INTERACT_EXT.push(a=>{if(a.kind==='dep'&&a.e&&PW_T[a.e.type]&&!PW_T[a.e.type].ext){PW.aim=a.e;return{kind:a.e.type,e:a.e}}return null});
+for(const k of PW_OWN)INTERACT_DO[k]=t=>{try{pwInteract(t.e)}catch(e){pwErr('interact',e)}};
+function pwSendOp(d,o,v){if(NET.role!=='client'||!d||!d.pwId)return;hostSend({k:'pw_op',pid:d.pwId,o,v,n:v});NET.buildT=0}
+function pwSetOn(d,on){d.pwOn=!!on;PW.ver++;NET.buildT=0;if(NET.role==='client')pwSendOp(d,'on',on?1:0)}
+function pwInteract(d){if(!d||!deps.includes(d))return;const T=PW_T[d.type];if(pwTool()){pwOpenPanel(d);return}
+ if(d.type==='pw_switch'){pwSetOn(d,!d.pwOn);sfx('pw_flip',.8,d);feedMsg(T.n+': '+(d.pwOn?'ON':'OFF'));return}
+ if(T.door&&!pwWired(d)){pwSetOn(d,!d.pwOn);return}
+ pwOpenPanel(d)}
+function pwOpenPanel(d){PW.panel=d;pwRenderPanel()}
+function pwPanelLive(){const d=PW.panel;const el=$('#pwLive');if(!d||!el||$('#panel').classList.contains('hidden')){if(!el||$('#panel').classList.contains('hidden'))PW.panel=null;return}el.innerHTML=pwLiveHtml(d)}
+function pwLiveHtml(d){const T=PW_T[d.type],v=pwPowerOf(d);const bar=(f,c)=>`<div class="pwbar"><i style="width:${Math.round(clamp(f,0,1)*100)}%;background:${c}"></i></div>`;
+ let h=`<div class="pwkv"><span>Power in</span><div><b>${v.i}</b> rW</div><span>Power out</span><div><b>${v.o}</b> rW</div><span>Status</span><div>${pwStatusLine(d,v)||'-'}</div></div>`;
+ if(T.cls==='bat')h+=`<div class="lab">Stored ${Math.round(v.c/60)} / ${Math.round(T.cap/60)} rWm</div>`+bar(v.c/T.cap,'#9fe06a');
+ if(d.type==='pw_fuelgen')h+=`<div class="lab">Fuel ${(+v.c||0).toFixed(1)} Low Grade Fuel (1 per 20 s while on)</div>`+bar((+v.c||0)/100,'#e07a2a');
+ if(T.cls==='gen'&&d.type!=='pw_fuelgen')h+=bar((v.c|0)/T.max,'#ffd24a');return h}
+function pwRenderPanel(){const d=PW.panel;if(!d||!deps.includes(d)){PW.panel=null;return}const T=PW_T[d.type],it=ITEMS[d.type];const B=(a,t,on,dis)=>`<button class="btn ${on?'on':'gray'}" data-pwa="${a}" ${dis?'disabled':''}>${t}</button>`;
+ let h=`<div class="lab" style="margin-bottom:6px">${pwEsc(it.d)}</div><div id="pwLive">${pwLiveHtml(d)}</div>`;const acts=[];
+ if(d.type==='pw_switch')acts.push(B('tog',d.pwOn?'Switch OFF':'Switch ON',d.pwOn));
+ if(d.type==='pw_fuelgen'){const lg=P.inv.lgf||0;acts.push(B('tog',d.pwOn?'Stop engine':'Start engine',d.pwOn),B('fuel10','Add 10 Low Grade Fuel',0,lg<1),B('fuelall','Add all ('+lg+')',0,lg<1))}
+ if(d.type==='pw_timer'){h+=`<div class="lab">Duration</div><div class="pwbtns">${[5,10,30,60,120].map(s=>B('dur'+s,s+' s',(d.pwDur|0)===s)).join('')}</div>`;acts.push(B('start','Start now'))}
+ if(d.type==='pw_counter'){h+=`<div class="lab">Counts</div><div class="pwbtns">${['Hostiles','Players','Everyone'].map((s,i)=>B('mode'+i,s,(d.pwMode|0)===i)).join('')}</div><div class="lab">Passes power at</div><div class="pwbtns">${[1,2,3,5].map(s=>B('thr'+s,s+'+',(d.pwThr|0)===s)).join('')}</div>`}
+ if(T.door&&!pwWired(d))acts.push(B('tog',d.pwOn?'Close':'Open',d.pwOn));
+ const ns=pwOwnNS(),n=ns.by.get(d.pwId);let wn=0;if(n){for(const x of n.inW)if(x)wn++;for(const x of n.outW)if(x)wn++}
+ h+=`<div class="lab" style="margin-top:6px">Ports: ${T.i.map(p=>p[3]).concat(T.o.map(p=>p[3])).join(' · ')||'none'} · ${wn} cable${wn===1?'':'s'}</div>`;
+ acts.push(B('unwire','Cut all cables',0,!wn),B('pickup','Pick up'));h+=`<div class="actions">${acts.join('')}</div>`;
+ openPanel(T.n,h);document.querySelectorAll('#panelBody [data-pwa]').forEach(b=>b.onclick=()=>{try{pwAct(b.dataset.pwa)}catch(e){pwErr('act',e)}})}
+function pwAct(act){const d=PW.panel;if(!d||!deps.includes(d)){closeAll();return}const T=PW_T[d.type],cl=NET.role==='client';const n=d.pwn;
+ if(act==='tog'){pwSetOn(d,!d.pwOn);sfx('pw_flip',.8,d)}
+ else if(act==='fuel10'||act==='fuelall'){const k=Math.min(P.inv.lgf||0,act==='fuel10'?10:9999);if(k>0){take('lgf',k);feed('lgf',-k);if(cl)pwSendOp(d,'fuel',k);else if(n&&n.s)n.s.fuel+=k;d.pwFuel=(+d.pwFuel||0)+k;sfx('df_fill',.8,d)}}
+ else if(act.indexOf('dur')===0){d.pwDur=+act.slice(3);PW.ver++;NET.buildT=0}
+ else if(act==='start'){if(cl)pwSendOp(d,'start',1);else if(n&&n.s)n.s.start=true;sfx('pw_click',.6,d)}
+ else if(act.indexOf('mode')===0){d.pwMode=+act.slice(4);PW.ver++;NET.buildT=0}
+ else if(act.indexOf('thr')===0){d.pwThr=+act.slice(3);PW.ver++;NET.buildT=0}
+ else if(act==='unwire'){const pid=d.pwId;const n0=PW.wires.length;PW.wires=PW.wires.filter(w=>w.a!==pid&&w.b!==pid);if(PW.wires.length!==n0){PW.ver++;NET.buildT=0;sfx('pw_cut',.8,d)}}
+ else if(act==='pickup'){pwPickup(d);closeAll();return}
+ pwRenderPanel()}
+function pwPickup(d){const pid=d.pwId,T=PW_T[d.type];PW.wires=PW.wires.filter(w=>w.a!==pid&&w.b!==pid);if(d.obj)world.remove(d.obj);deps=deps.filter(x=>x!==d);rebuildBoxes();PW.ver++;NET.buildT=0;
+ gain(d.type,1);const v=pwPowerOf(d);if(d.type==='pw_fuelgen'){const f=Math.floor(NET.role==='client'?(+v.c||0):(d.pwn&&d.pwn.s?d.pwn.s.fuel:0));if(f>0)gain('lgf',f)}sfx('pick');feedMsg('Picked up '+T.n);PW.panel=null}
+
+/* ---------------- multiplayer: build data, remote bases, snapshot rows, ops ---------------- */
+{const _mbd=myBuildData;myBuildData=function(){const d=_mbd.apply(this,arguments);try{if(d&&Array.isArray(d.deps)){for(let i=0;i<deps.length&&i<d.deps.length;i++){const x=deps[i];if(!x||!PW_T[x.type])continue;if(!x.pwId)pwInitDep(x);
+    d.deps[i].p=[x.pwId,x.pwOn?1:0,x.pwDur|0,x.pwMode|0,x.pwThr|0,x.pwUp?1:0,Math.round(+x.pwCh||0),Math.round((+x.pwFuel||0)*10)/10]}
+   d.pww=PW.wires.map(w=>{const r=[w.a,w.ap,w.b,w.bp];for(const p of w.pts||[])r.push(pwR2(p[0]),pwR2(p[1]),pwR2(p[2]));return r})}}catch(e){pwErr('build',e)}return d}}
+function pwRemoteVis(owner,d,rb){const L=[];const ents=(d.deps||[]).filter(dp=>dp&&PW_T[dp.type]&&!PW_T[dp.type].ext);const kids=rb&&rb.g?rb.g.children.filter(c=>c&&c.userData&&c.userData.pwType):[];
+ let j=0;for(const dp of ents){const m=kids[j];if(!m||m.userData.pwType!==dp.type){continue}j++;const pid=Array.isArray(dp.p)?dp.p[0]|0:0;if(!pid)continue;
+   const e={own:false,owner,pid,type:dp.type,obj:m,dep:null,x:+dp.x,y:+dp.y,z:+dp.z,r:+dp.r||0,col:null,lf:-1,lb:-1,open:0,spin:0,u:m.userData};
+   if(PW_T[dp.type].door){const fake={type:dp.type,x:e.x,y:e.y,z:e.z,obj:{rotation:{y:e.r}}};pwOrientBox(fake);if(fake.pwCol){e.col=fake.pwCol;rb.bx.push(fake.pwCol)}}L.push(e)}
+ return L}
+{const _br=buildRemote;buildRemote=function(owner,d){const r=_br.apply(this,arguments);try{const rb=remoteBases[owner];if(rb&&d){PW.rv[owner]=pwRemoteVis(owner,d,rb);PW.rvVer=(PW.rvVer||0)+1;
+    // remote cables
+    const by={};for(const dp of d.deps||[])if(dp&&PW_T[dp.type]&&Array.isArray(dp.p))by[dp.p[0]|0]={type:dp.type,T:PW_T[dp.type],x:+dp.x,y:+dp.y,z:+dp.z,r:+dp.r||0,cfg:{up:dp.p[5]?1:0}};
+    const polys=[];for(const w of pwParseWires(d.pww)){const a=by[w.a],b=by[w.b];if(!a||!b)continue;const A=pwPortWorld(a,'o',w.ap,[0,0,0]),B=pwPortWorld(b,'i',w.bp,[0,0,0]);if(A&&B)polys.push(pwWirePts(A,w.pts,B,[]))}
+    if(polys.length){const m=new THREE.Mesh(pwTube(polys,.018),PWM.wire);m.frustumCulled=false;rb.g.add(m)}
+    if(rb.bx&&PW.rv[owner].some(e=>e.col))rebuildBoxes()}}catch(e){pwErr('remote',e)}return r}}
+{const _rp=removePeer;removePeer=function(id){delete PW.rv[id];PW.rvVer=(PW.rvVer||0)+1;return _rp.apply(this,arguments)}}
+onHook('snapshot',m=>{if(NET.role!=='host')return;PW.snapN++;const nc=Object.keys(NET.conns).length;if(nc!==PW.connN){PW.connN=nc;PW.forceFull=true}if(PW.snapN%3)return;
+ const full=PW.forceFull||PW.snapN%36===0;PW.forceFull=false;const owners=[],oi={},rows=[],seen={},last=PW.lastRow;
+ for(const o in PW.ns){const ns=PW.ns[o];const on=o==='me'?NET.myId:o;for(const n of ns.nodes){const v=n.v;const key=on+'|'+n.pid;seen[key]=1;const sig=v.f+','+v.i+','+v.o+','+v.c;if(!full&&last[key]===sig)continue;last[key]=sig;
+   if(oi[on]===undefined){oi[on]=owners.length;owners.push(on)}rows.push([oi[on],n.pid,v.f,v.i,v.o,v.c])}}
+ for(const k in last)if(!seen[k])delete last[k];if(rows.length||full){m.pw=rows;m.pwo=owners}if(full)m.pwf=1});
+onHook('applySnap',m=>{if(!Array.isArray(m.pw)||!Array.isArray(m.pwo))return;const seen=m.pwf?{}:null;
+ for(const r of m.pw){if(!Array.isArray(r)||r.length<6)continue;const o=m.pwo[r[0]];if(typeof o!=='string')continue;const key=o+'|'+(r[1]|0);let v=PW.mir[key];if(!v)v=PW.mir[key]={f:0,i:0,o:0,c:0};v.f=r[2]|0;v.i=+r[3]||0;v.o=+r[4]||0;v.c=+r[5]||0;if(seen)seen[key]=1}
+ if(seen)for(const k in PW.mir)if(!seen[k])delete PW.mir[k]});
+onHook('netMsg',m=>{if(!m||m.k!=='pw_op'||NET.role!=='host'||!m.from)return;const key=m.from+'|'+(m.pid|0);const ns=PW.ns[m.from];const n=ns&&ns.by.get(m.pid|0);
+ if(n&&n.s)pwApplyOp(n,m);else{const L=PW.pend[key]||(PW.pend[key]=[]);if(L.length<20)L.push(m)}});
+
+/* ---------------- saves ---------------- */
+if(typeof savBaseState==='function'){const _sb=savBaseState;savBaseState=function(){try{for(const d of deps){if(!d||!PW_T[d.type]||!d.pwId)continue;
+    if(NET.role==='client'){const v=PW.mir[pwMe()+'|'+d.pwId];if(v){if(PW_T[d.type].cls==='bat')d.pwCh=Math.round(v.c);if(d.type==='pw_fuelgen')d.pwFuel=+v.c||0}}
+    else if(d.pwn&&d.pwn.s){if(PW_T[d.type].cls==='bat')d.pwCh=Math.round(d.pwn.s.ch);if(d.type==='pw_fuelgen')d.pwFuel=Math.round(d.pwn.s.fuel*10)/10}}}catch(e){pwErr('savebase',e)}return _sb.apply(this,arguments)}}
+onHook('saveChar',ch=>{try{if(!ch.ext)ch.ext={};ch.ext.power={v:1,w:PW.wires.map(w=>{const r=[w.a,w.ap,w.b,w.bp];for(const p of w.pts||[])r.push(pwR2(p[0]),pwR2(p[1]),pwR2(p[2]));return r})}}catch(e){pwErr('saveChar',e)}});
+onHook('loadChar',ch=>{try{const pw=ch&&ch.ext&&ch.ext.power;PW.wires=pw&&Array.isArray(pw.w)?pwParseWires(pw.w):[];for(const d of deps)if(d&&d.pwn)d.pwn=null;
+  let mx=0;for(const d of deps)if(d&&PW_T[d.type]&&d.pwId>mx)mx=d.pwId;PW.next=mx+1;PW.ver++;
+  // drop cables that point at missing items or reuse a port
+  const ns=pwOwnNS();const used=new Set();PW.wires=PW.wires.filter(w=>{const a=ns.by.get(w.a),b=ns.by.get(w.b);if(!a||!b||a===b)return false;if(!pwPorts(a.type,'o',a.cfg.up)[w.ap]||!pwPorts(b.type,'i',b.cfg.up)[w.bp])return false;
+    const ka='o'+w.a+':'+w.ap,kb='i'+w.b+':'+w.bp;if(used.has(ka)||used.has(kb))return false;used.add(ka);used.add(kb);return true});PW.ver++;
+  for(const d of deps)if(d&&PW_T[d.type]&&!PW_T[d.type].ext)pwOrientBox(d);rebuildBoxes()}catch(e){pwErr('loadChar',e)}});
+onHook('newGame',()=>{PW.wires=[];PW.next=1;PW.ver++;PW.ns={};PW.rs={};PW.rn={};PW.pend={};PW.mir={};PW.tur={};PW.fen={};PW.rv={};PW.rvVer=(PW.rvVer||0)+1;PW.acc=0;PW.lastRow={};PW.connN=0;PW.tool.pend=null;PW.panel=null;PW.aim=null;PW.alarmT={};PW.nsMe=null;PW.vis=[];PW.visVer=-1;PW.nearT=-9;
+ if(PW.localMesh){try{PW.localMesh.geometry.dispose()}catch(e){}PW.localMesh.geometry=new THREE.BufferGeometry();PW.localSig=''}for(const pl of PW_POOL){pl.tk=0;pl.k=0;pl.L.intensity=0}});
+onHook('craft',id=>{if(id&&PW_T[id]||id===PW_KEY_TOOL)tip('pw_craft','Electrical items','Place them like any deployable, then connect them with the <b>Wire Tool</b>. Lights hang from ceilings, wall lamps mount on walls, the electric door fits a doorway and the garage door an open foundation edge.')});
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
