@@ -20244,6 +20244,609 @@ function h2PauseBtn(){if($('#h2PCtl'))return true;const L=document.querySelector
 {let n=0;const tryAdd=()=>{let ok=true;try{ok=h2MenuBtn()&&ok}catch(e){}try{ok=h2PauseBtn()&&ok}catch(e){}if(!ok&&++n<40)setTimeout(tryAdd,100)};setTimeout(tryAdd,120)}
 h2Build();
 
+/* ================= FARM: SEEDS, PLANTERS, WATER, GENES, COMPOST AND COOKING ================= */
+// farm module (wave 5, key "farm"). Wraps and hooks only, no patches.
+// · Seeds: picking wild hemp / corn (core) and the new wild pumpkin, bramble berry, potato and bitterleaf plants (ents 800000+,
+//   appended after generation with their own seeded RNG, regrow in place) sometimes gives seeds. Seeds also roll from loot
+//   (rollLoot wrapper) and come back from every harvest. Every seed carries a 6-letter gene string; the inventory keeps one
+//   gene list per seed type (P.fmSeeds[id], kept in step with the item count; seeds of unknown origin get wild genes).
+// · Genes: S Sprout (+15% growth), B Bounty (+1 harvest), T Tough (cold / darkness / trampling), D Dryroot (-12% water),
+//   Q Thirsty (+25% water), V Void (nothing). Crossbreeding: when a crop turns Mature, each gene slot may be overwritten by the
+//   strongest gene among same-species neighbours within 1.6 m that are already Mature or older (weights: good 0.6, bad 1.0;
+//   it replaces the plant's own gene only if the neighbours' total beats the own gene's weight, so bad genes spread more
+//   easily). Strategy: plant the parents first, the seed to improve once they are Mature.
+// · Crops: Seedling > Sapling > Mature > Fruiting > Ripe > Dying, one InstancedMesh per species and stage. Growth depends on
+//   water (hydration meter), light (sun, or a lit Grow Lamp, or farmLight providers), air temperature and ground (large /
+//   small planter, or open dirt with a worse yield). Fertilizer speeds growth and raises the yield.
+// · Water: Water Jug (fill at fresh water or a Rain Barrel, pour on a planter / crop, drink), Rain Barrel (collects rain),
+//   Sprinkler (draws from a barrel within 6 m; needs power when a power module answers the farmPower hook).
+// · Composter turns plant matter into Fertilizer. Camp Kitchen + campfire: stews, pies, herbal tea with real effects
+//   (regen, poison cure, radiation, warmth, stamina, slower hunger / thirst).
+// · Pests: boars and the infected trample unprotected crops (fence / spike barricade / shock fence within 4.5 m, or a roof,
+//   protects them); boars wander towards unprotected crops now and then.
+// · Multiplayer: crops are host-authoritative world state (snapshots 'fm_s', client actions 'fm_a', harvest results 'fm_h').
+//   Planters, barrels, composters, lamps, sprinklers, kitchens and fences are ordinary owner-local deployables; lamp "lit"
+//   state rides along in myBuildData so the host can light crops in a friend's planter.
+// · Saves: world.ext.farm (crops + id counter), ch.ext.farm (seed genes, jug, buffs). Per-deployable state lives in primitive
+//   fields on the dep (wl, fuel, on, cp, ct, fzr, fb) and in d.store, which the saves module stores with the base.
+// Public API (window.FARM): FARM.plants() · FARM.lightAt(x,z,y) (also global farmLightAt) · FARM.yield(plant)
+// Hooks consumed: runHook('farmLight',q) q={x,y,z,v} — raise q.v (0..1) to light crops (e.g. power's lamps).
+//                 runHook('farmPower',q) q={dep,type,has:false,on:false} — set q.has=true and q.on=<powered> to make
+//                 Sprinklers and Grow Lamps need power (without an answer the sprinkler is gravity-fed, the lamp burns fuel).
+// Consumers for a power module: deps of type fm_sprinkler (d.pwUse=5) and fm_lamp (d.pwUse=10).
+const FM={plants:[],nid:1,lastT:null,dirty:true,visDirty:true,sendT:0,snapT:0,visT:0,envT:0,pestT:0,boarT:0,wildT:0,depT:null,depVisT:0,
+  look:null,lookSig:'',lookDep:null,pl:[],plT:-1e9,plN:-1,wild:[],im:{},wim:{},mound:null,moundW:null,built:false,sel:{},msgT:-99,ui:null,errs:{},dummy:null};
+function fmErr(k,e){if(FM.errs[k])return;FM.errs[k]=1;try{console.warn('farm: '+k,e)}catch(_){}}
+const fmEsc=s=>String(s==null?'':s).replace(/[<>&"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const FM_CAP=160,FM_XR=1.6,FM_BARREL=50,FM_JUG=4;
+
+/* ---------- species, stages, ground, genes ---------- */
+const FM_SP={
+ hemp:{n:'Hemp',seed:'seed_hemp',out:'cloth',per:5,base:3,grow:.9,h:1.4},
+ corn:{n:'Corn',seed:'seed_corn',out:'corn',per:1,base:3,grow:1,h:1.7},
+ pumpkin:{n:'Pumpkin',seed:'seed_pumpkin',out:'pumpkin',per:1,base:2,grow:1.3,h:.6},
+ berry:{n:'Bramble Berry',seed:'seed_berry',out:'berries',per:1,base:4,grow:1.1,h:.9},
+ potato:{n:'Potato',seed:'seed_potato',out:'potato',per:1,base:4,grow:1,h:.6},
+ herb:{n:'Bitterleaf',seed:'seed_herb',out:'bitterleaf',per:1,base:3,grow:.8,h:.55}};
+const FM_SPK=Object.keys(FM_SP);
+const FM_STN=['Seedling','Sapling','Mature','Fruiting','Ripe','Dying'];
+const FM_STD=[90,120,150,120];const FM_RIPE=360,FM_DYING=240;
+const FM_GR={L:{n:'Large planter',g:1.1,y:1,w:1},S:{n:'Small planter',g:1,y:1,w:1},D:{n:'Open dirt',g:.75,y:.6,w:1.3}};
+const FM_GN={S:{n:'Sprout',good:1,d:'+15% growth speed'},B:{n:'Bounty',good:1,d:'+1 harvest'},T:{n:'Tough',good:1,d:'shrugs off cold, darkness and trampling'},
+ D:{n:'Dryroot',good:1,d:'-12% water use'},Q:{n:'Thirsty',good:0,d:'+25% water use'},V:{n:'Void',good:0,d:'does nothing'}};
+const FM_GW={S:.6,B:.6,T:.6,D:.6,Q:1,V:1};
+const FM_PL={fm_planter_s:{gr:'S',hw:.84,hd:.29,slots:[[-.56,0],[0,0],[.56,0]]},fm_planter_l:{gr:'L',hw:1.14,hd:1.14,slots:[[-.75,-.75],[0,-.75],[.75,-.75],[-.75,0],[0,0],[.75,0],[-.75,.75],[0,.75],[.75,.75]]}};
+const FM_SOIL=.39;
+const FM_PROT=new Set(['fm_fence','spike_trap','shock_fence']);
+function fmGC(g,L){let n=0;for(const c of String(g||''))if(c===L)n++;return n}
+function fmWildGenes(rnd){rnd=rnd||Math.random;const pool='SSSBBBTTTDDDQQQQVVV';let g='';for(let i=0;i<6;i++)g+=pool[Math.floor(rnd()*pool.length)%pool.length];return g}
+function fmValidG(g){g=String(g||'').toUpperCase();return /^[SBTDQV]{6}$/.test(g)?g:fmWildGenes()}
+function fmGScore(g){let s=0;for(const c of g)s+=FM_GN[c]&&FM_GN[c].good?2:(c==='Q'?-1:0);return s}
+function fmGHtml(g){return '<b style="font-family:monospace;letter-spacing:1px">'+String(g).split('').map(c=>`<span style="color:${FM_GN[c]&&FM_GN[c].good?'#9fe08a':c==='Q'?'#ff8a6a':'#9a948a'}">${c}</span>`).join('')+'</b>'}
+function fmGSum(g){const o=[];const s=fmGC(g,'S'),b=fmGC(g,'B'),t=fmGC(g,'T'),d=fmGC(g,'D'),q=fmGC(g,'Q');
+  if(s)o.push(`+${s*15}% growth`);if(b)o.push(`+${b} harvest`);if(t)o.push(`tough ×${t}`);const wu=Math.round((fmWaterMul(g)-1)*100);if(wu)o.push(`${wu>0?'+':''}${wu}% water`);return o.join(' · ')||'no useful traits'}
+function fmWaterMul(g){return Math.max(.4,1-.12*fmGC(g,'D')+.25*fmGC(g,'Q'))}
+
+/* ---------- items ---------- */
+const FM_SEEDS=FM_SPK.map(k=>FM_SP[k].seed);
+function fmSeedDesc(id){const sp=FM_SPK.find(k=>FM_SP[k].seed===id);const v=(P&&P.inv)?fmVariants(id):[];
+  return `Seeds of ${FM_SP[sp].n}. Each seed carries a 6-letter gene string (S growth, B harvest, T tough, D dry-root; Q thirsty and V void are bad).`+(v.length?' Yours: '+v.slice(0,6).map(x=>`${x.g}×${x.n}`).join(', ')+'.':'')}
+Object.assign(ITEMS,{
+ seed_hemp:{n:'Hemp Seeds',c:'#9cbf5a',cat:'Seed',hot:1,fmSeed:'hemp'},
+ seed_corn:{n:'Corn Seeds',c:'#e8cf6a',cat:'Seed',hot:1,fmSeed:'corn'},
+ seed_pumpkin:{n:'Pumpkin Seeds',c:'#e8d8a8',cat:'Seed',hot:1,fmSeed:'pumpkin'},
+ seed_berry:{n:'Berry Seeds',c:'#a04a6a',cat:'Seed',hot:1,fmSeed:'berry'},
+ seed_potato:{n:'Seed Potato',c:'#a8885a',cat:'Seed',hot:1,fmSeed:'potato'},
+ seed_herb:{n:'Bitterleaf Seeds',c:'#7aa86a',cat:'Seed',hot:1,fmSeed:'herb'},
+ pumpkin:{n:'Pumpkin',c:'#d9822b',cat:'Food',food:{cal:60,hyd:15},d:'A heavy orange squash. Filling raw, better baked into a pie.',f:'Wild pumpkin vines in grassland, or grow it.',u:'Eat raw (+60 cal) · Camp Kitchen: Pumpkin Pie, Garden Stew · Composter.'},
+ berries:{n:'Bramble Berries',c:'#8a2a4a',cat:'Food',food:{cal:20,hyd:12},d:'Tart dark berries.',f:'Bramble bushes at forest edges, or grow them.',u:'Snack raw · Camp Kitchen: Berry Pie.'},
+ potato:{n:'Potato',c:'#b8925a',cat:'Food',food:{cal:35,hyd:2},d:'A starchy tuber. Much better cooked.',f:'Wild potato plants in open grassland, or grow them.',u:'Campfire: Baked Potato · Camp Kitchen: stews.'},
+ bitterleaf:{n:'Bitterleaf',c:'#6a9a5a',cat:'Food',food:{cal:2,hyd:4},fmfx:{pois:10},d:'A sharp-smelling medicinal herb. Chewing it settles the stomach a little.',f:'Wild bitterleaf in shady forest, or grow it.',u:'Chew raw: -10 sickness · Campfire: Herbal Tea (cures poison) · Hearty Stew.'},
+ plant_waste:{n:'Plant Scraps',c:'#7a8a3a',cat:'Resource',d:'Stalks, husks and leaves left over from harvesting.',f:'Harvesting or pulling up crops.',u:'Composter → Fertilizer.'},
+ fertilizer:{n:'Fertilizer',c:'#5a4a2a',cat:'Resource',hot:1,d:'Rich, dark compost. Makes crops grow 40% faster for a while and raises their harvest by 25%.',f:'Composter (plant matter in, fertilizer out).',u:'Hold it and left click a planter or a crop. One bag treats a whole planter.'},
+ water_jug:{n:'Water Jug',c:'#6aa0c8',cat:'Tool',hot:1,d:'A 4-litre plastic jug with a carry handle.',f:'Craft: 25 metal fragments, 5 cloth (Farming).',u:'Left click fresh water or a Rain Barrel to fill it, left click a planter or crop to pour 1 L. Right click to drink 1 L (or pour it into a barrel you look at).'},
+ planter_small:{n:'Small Planter Box',c:'#8a6a3e',cat:'Deployable',hot:1,dep:'fm_planter_s',d:'A raised wooden bed for 3 crops. Full yield.',f:'Craft: 150 wood (Farming).',u:'Place it, then left click it with seeds (or press E) to plant.'},
+ planter_large:{n:'Large Planter Box',c:'#7a5a34',cat:'Deployable',hot:1,dep:'fm_planter_l',d:'A deep 3×3 bed for 9 crops. Full yield, slightly faster growth.',f:'Craft: 350 wood (Farming).',u:'Place it, then left click it with seeds (or press E) to plant.'},
+ rain_barrel:{n:'Rain Barrel',c:'#2f5f86',cat:'Deployable',hot:1,dep:'fm_barrel',d:'A 50-litre drum with a funnel lid that collects rain.',f:'Craft: 150 wood, 50 metal fragments (Farming).',u:'Leave it under the open sky. E: fill your jug, pour water in, drink. Sprinklers draw from it.'},
+ composter:{n:'Composter',c:'#6a5030',cat:'Deployable',hot:1,dep:'fm_composter',d:'A slatted wooden bin that rots plant matter down into fertilizer.',f:'Craft: 300 wood (Farming).',u:'E: add plant scraps and spare produce (4 compost points = 1 Fertilizer), take fertilizer.'},
+ sprinkler:{n:'Sprinkler',c:'#8a9096',cat:'Deployable',hot:1,dep:'fm_sprinkler',d:'Waters every crop within 4 m every few seconds.',f:'Craft: 100 metal fragments, 1 metal pipe (Farming).',u:'Place it within 6 m of a Rain Barrel that has water. Uses electricity when a power grid exists.'},
+ grow_lamp:{n:'Grow Lamp',c:'#c070d0',cat:'Deployable',hot:1,dep:'fm_lamp',d:'A violet grow lamp. Gives crops within 4.5 m full light at night or under a roof.',f:'Craft: 120 metal fragments, 20 cloth, 1 gears (Farming).',u:'Turns itself on in the dark. Burns 1 Low Grade Fuel a minute (E: add fuel), or runs on power when a power grid exists.'},
+ garden_fence:{n:'Garden Fence',c:'#9a7a4a',cat:'Deployable',hot:1,dep:'fm_fence',d:'A 3 m picket fence. Crops within 4.5 m are safe from boars and the infected.',f:'Craft: 75 wood (Farming).',u:'Place it next to your crops.'},
+ camp_kitchen:{n:'Camp Kitchen',c:'#8a4a34',cat:'Deployable',hot:1,dep:'fm_kitchen',d:'A brick stove with a stockpot. Cooks stews and pies that a plain campfire cannot.',f:'Craft: 150 stone, 150 wood, 50 metal fragments (Farming).',u:'E: cook. Burns wood from your inventory; stews need 1 L of water (jug or a Rain Barrel nearby).'},
+ baked_potato:{n:'Baked Potato',c:'#c8a060',cat:'Food',food:{cal:95,hyd:5},fmfx:{regen:5},d:'Fluffy inside, charred outside.',f:'Campfire / Camp Kitchen: 1 potato + 1 wood.',u:'+95 cal, +5 HP over time.'},
+ roast_corn:{n:'Roasted Corn',c:'#d8a83a',cat:'Food',food:{cal:85,hyd:8},fmfx:{regen:3},d:'Corn roasted in its husk.',f:'Campfire / Camp Kitchen: 1 corn + 1 wood.',u:'+85 cal, +8 hydration.'},
+ herbal_tea:{n:'Herbal Tea',c:'#9ab06a',cat:'Food',food:{cal:5,hyd:70},fmfx:{cure:1,rad:30,regen:5},d:'A bitter green brew that settles the stomach.',f:'Campfire / Camp Kitchen: 2 bitterleaf + 1 L water + 1 wood.',u:'+70 hydration · cures poison and food sickness · -30 radiation.'},
+ hearty_stew:{n:'Hearty Stew',c:'#8a4a2a',cat:'Food',food:{cal:200,hyd:45},fmfx:{regen:25,warm:300},d:'Meat, potato and bitterleaf simmered for hours.',f:'Camp Kitchen: 2 raw meat + 2 potato + 1 bitterleaf + 1 L water + 2 wood → 2.',u:'+200 cal, +45 hydration, +25 HP over time, WARM (+6°C) for 5 minutes.'},
+ garden_stew:{n:'Garden Stew',c:'#a8883a',cat:'Food',food:{cal:160,hyd:60},fmfx:{regen:15,stam:300},d:'A thick vegetable stew.',f:'Camp Kitchen: 1 potato + 1 corn + 1 pumpkin + 1 L water + 2 wood → 2.',u:'+160 cal, +60 hydration, +15 HP, ENERGISED (stamina refills faster) for 5 minutes.'},
+ pumpkin_pie:{n:'Pumpkin Pie',c:'#d8923a',cat:'Food',food:{cal:260,hyd:10},fmfx:{regen:10,fed:360},d:'Sweet, dense and very filling.',f:'Camp Kitchen: 1 pumpkin + 2 corn + 1 animal fat + 2 wood → 2.',u:'+260 cal, +10 HP, WELL FED (hunger 40% slower) for 6 minutes.'},
+ berry_pie:{n:'Berry Pie',c:'#7a2a4a',cat:'Food',food:{cal:190,hyd:30},fmfx:{regen:10,quench:360},d:'Juicy bramble berries in a corn crust.',f:'Camp Kitchen: 6 berries + 2 corn + 1 animal fat + 2 wood → 2.',u:'+190 cal, +30 hydration, +10 HP, QUENCHED (thirst 40% slower) for 6 minutes.'}});
+for(const k of FM_SPK){const it=ITEMS[FM_SP[k].seed];it.f='Picking wild '+FM_SP[k].n.toLowerCase()+' (sometimes), loot, and every harvest.';it.u='Hold and left click a planter (full yield) or open ground (60% yield). Right click: choose which gene variant to plant.';
+  Object.defineProperty(it,'d',{get(){try{return fmSeedDesc(FM_SP[k].seed)}catch(e){return 'Seeds.'}},enumerable:true,configurable:true})}
+const FM_NOHOT=new Set(['pumpkin','berries','potato','bitterleaf','plant_waste']);
+const FM_COMP={plant_waste:1,pumpkin:2,corn:1,potato:1,berries:.5,bitterleaf:.5,mushroom:.5};
+const FM_DEPT={fm_planter_s:1,fm_planter_l:1,fm_barrel:1,fm_composter:1,fm_sprinkler:1,fm_lamp:1,fm_fence:1,fm_kitchen:1};
+Object.assign(DEPS,{fm_planter_s:{size:[1.8,.45,.7]},fm_planter_l:{size:[2.4,.45,2.4]},fm_barrel:{size:[.8,1.15,.8],solid:1},fm_composter:{size:[1.1,1,1.1],solid:1},
+ fm_sprinkler:{size:[.35,.8,.35]},fm_lamp:{size:[.5,2.2,.5]},fm_fence:{size:[3,1,.25]},fm_kitchen:{size:[1.6,1.1,.8],solid:1}});
+{const i=RECIPES.findIndex(r=>r.wb);RECIPES.splice(i<0?RECIPES.length:i,0,
+ {id:'planter_small',cost:{wood:150},time:15,cat:'Farming'},{id:'planter_large',cost:{wood:350},time:25,cat:'Farming'},
+ {id:'water_jug',cost:{metal_frag:25,cloth:5},time:10,cat:'Farming'},{id:'rain_barrel',cost:{wood:150,metal_frag:50},time:20,cat:'Farming'},
+ {id:'composter',cost:{wood:300},time:20,cat:'Farming'},{id:'sprinkler',cost:{metal_frag:100,metal_pipe:1},time:20,cat:'Farming'},
+ {id:'grow_lamp',cost:{metal_frag:120,cloth:20,gears:1},time:25,cat:'Farming'},{id:'garden_fence',cost:{wood:75},time:8,cat:'Farming'},
+ {id:'camp_kitchen',cost:{stone:150,wood:150,metal_frag:50},time:30,cat:'Farming'})}
+const FM_COOK=[
+ {id:'baked_potato',n:1,fire:1,cost:{potato:1},wood:1},{id:'roast_corn',n:1,fire:1,cost:{corn:1},wood:1},
+ {id:'herbal_tea',n:1,fire:1,cost:{bitterleaf:2},water:1,wood:1},
+ {id:'hearty_stew',n:2,cost:{raw_meat:2,potato:2,bitterleaf:1},water:1,wood:2},{id:'garden_stew',n:2,cost:{potato:1,corn:1,pumpkin:1},water:1,wood:2},
+ {id:'pumpkin_pie',n:2,cost:{pumpkin:1,corn:2,animal_fat:1},wood:2},{id:'berry_pie',n:2,cost:{berries:6,corn:2,animal_fat:1},wood:2}];
+
+/* ---------- INFO cards, prompts, guide ---------- */
+Object.assign(INFO,{
+ fm_planter_s:{k:'Farming',t:'Small Planter Box',d:'3 crop slots. Full yield.',rows:[['Plant','Hold seeds and left click it, or press E'],['Water','Pour a Water Jug on it, or a Sprinkler']],g:'farming'},
+ fm_planter_l:{k:'Farming',t:'Large Planter Box',d:'9 crop slots. Full yield, +10% growth.',rows:[['Plant','Hold seeds and left click it, or press E'],['Water','Pour a Water Jug on it, or a Sprinkler']],g:'farming'},
+ fm_rpl:{k:'Farming',t:'Friend\'s Planter',d:'Shared crops: anyone can plant, water and harvest here.',rows:[['Plant','Hold seeds and left click it, or press E']],g:'farming'},
+ fm_barrel:{k:'Farming',t:'Rain Barrel',d:'Collects rain under the open sky (50 L).',rows:[['E','Fill your jug · pour water in · drink'],['Sprinklers','Draw from a barrel within 6 m']],g:'farming'},
+ fm_composter:{k:'Farming',t:'Composter',d:'Plant matter in, Fertilizer out. 4 compost points = 1 bag, one item every 15 s.',rows:[['Compost','Scraps 1 · pumpkin 2 · corn, potato 1 · berries, herbs, mushrooms ½']],g:'farming'},
+ fm_sprinkler:{k:'Farming',t:'Sprinkler',d:'Waters crops within 4 m from a Rain Barrel within 6 m.',rows:[['Power','Needs electricity when a power grid exists']],g:'farming'},
+ fm_lamp:{k:'Farming',t:'Grow Lamp',d:'Full light for crops within 4.5 m at night or under a roof.',rows:[['Fuel','1 Low Grade Fuel a minute while lit, or power']],g:'farming'},
+ fm_fence:{k:'Farming',t:'Garden Fence',d:'Crops within 4.5 m are safe from boars and the infected.',rows:[],g:'farming'},
+ fm_kitchen:{k:'Cooking',t:'Camp Kitchen',d:'Cooks stews and pies. Press E.',rows:[['Fuel','Wood from your inventory'],['Water','Jug or a Rain Barrel within 8 m']],g:'farming'},
+ fm_dirt:{k:'Farming',t:'Open Ground',d:'Crops grow here, but slower, thirstier and with 60% of the harvest.',rows:[['Better','Build a planter box']],g:'farming'}});
+const FM_WILDI={pumpkin:['Wild Pumpkin','A sprawling pumpkin vine.'],berry:['Bramble Bush','Dark berries on a thorny bush.'],potato:['Wild Potato','Dig up the tubers under the leaves.'],herb:['Bitterleaf','A medicinal herb with purple flower spikes.']};
+for(const k in FM_WILDI)INFO['fmw_'+k]={k:'Food',t:FM_WILDI[k][0],d:FM_WILDI[k][1]+' Press E to pick; sometimes gives seeds.',rows:[['Regrows','After a few minutes']],g:'farming'};
+INFO.fm_plant={k:'Crop',g:'farming',get t(){return fmCardT()},get d(){return fmCardD()},get rows(){return fmCardRows()}};
+PROMPTS.fm_dirt='Plant in open ground';
+for(const k in FM_WILDI)PROMPTS['fmw_'+k]='Pick '+FM_WILDI[k][0];
+{const DYN={fm_plant:()=>{const L=FM.look&&FM.look.p;if(!L)return'Inspect crop';return L.st>=3?'Harvest '+FM_SP[L.sp].n:'Inspect crop'},
+  fm_planter_s:()=>fmPlPrompt(),fm_planter_l:()=>fmPlPrompt(),fm_rpl:()=>fmPlPrompt(),
+  fm_barrel:()=>{const d=FM.lookDep;return'Rain barrel · '+(d?(+d.wl||0).toFixed(1):'0')+' / '+FM_BARREL+' L'},
+  fm_composter:()=>{const d=FM.lookDep;return'Composter'+(d&&d.fzr>0?' · '+d.fzr+' fertilizer ready':'')},
+  fm_sprinkler:()=>{const d=FM.lookDep;return'Sprinkler · '+(d?fmSprStatus(d):'')},
+  fm_lamp:()=>{const d=FM.lookDep;return'Grow lamp · '+(d?(d.lit?'LIT':(d.on===0?'off':'idle'))+(fmPower(d)===null?' · fuel '+(d.fuel|0):''):'')},
+  fm_kitchen:()=>'Cook'};
+ for(const k in DYN)Object.defineProperty(PROMPTS,k,{get(){try{return DYN[k]()}catch(e){return'Use'}},enumerable:true,configurable:true})}
+{const w0=PROMPTS.water||'Drink';Object.defineProperty(PROMPTS,'water',{get(){return fmHold()==='water_jug'?w0+' · <kbd>LMB</kbd> fill jug':w0},set(v){},enumerable:true,configurable:true})}
+function fmPlPrompt(){const h=fmHold();const s=h&&ITEMS[h]&&ITEMS[h].fmSeed;const L=FM.look&&FM.look.pl;const n=L?fmPlantsIn(L).length:0,c=L?FM_PL[L.type].slots.length:0;
+  return 'Manage planter ('+n+'/'+c+')'+(s?' · <kbd>LMB</kbd> plant '+FM_SP[s].n:h==='water_jug'?' · <kbd>LMB</kbd> water':h==='fertilizer'?' · <kbd>LMB</kbd> fertilize':'')}
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='farming'))GUIDE.push({id:'farming',t:'Farming & Cooking',h:`<h2>Farming &amp; Cooking</h2><p class="lead">Grow your own food, breed better seeds and cook meals that do more than fill you up.</p>
+<h3>Seeds</h3><p>Picking wild <b>hemp, corn, pumpkin, bramble berries, potatoes and bitterleaf</b> sometimes drops seeds. Crates, barrels, cabinets and the infected carry them too, and every ripe harvest gives seeds back.</p>
+<h3>Planting</h3><p>Craft a <b>Small</b> (3 slots) or <b>Large Planter Box</b> (9 slots) under <b>Farming</b>. Hold seeds and left click the planter, or press <b>E</b> on it to pick seeds and slots. You can also plant straight into open ground, but those crops grow slower, drink more and give only 60% of the harvest.</p>
+<table><tr><th>Stage</th><th>What happens</th></tr><tr><td>Seedling → Sapling → Mature</td><td>Growing. Crossbreeding happens when a crop turns Mature (Mature neighbours pass their genes on).</td></tr><tr><td>Fruiting</td><td>Harvestable at half yield.</td></tr><tr><td>Ripe</td><td>Full yield plus seeds. Harvest within ~6 minutes.</td></tr><tr><td>Dying</td><td>Half yield. It rots away soon after.</td></tr></table>
+<h3>What crops need</h3><ul><li><b>Water</b>: every crop has a hydration meter. Rain fills it; a <b>Water Jug</b> (fill at the lake or a <b>Rain Barrel</b>) pours 1 L per click over a whole planter. A <b>Sprinkler</b> next to a barrel waters everything within 4 m. Dry crops stop growing and wilt.</li>
+<li><b>Light</b>: crops grow fastest in sunshine and crawl at night. Under a roof they need a <b>Grow Lamp</b> (fuel or power).</li>
+<li><b>Warmth</b>: cold nights and rain slow growth; frost hurts crops. Roofs and lamps keep them warmer.</li>
+<li><b>Ground</b>: planters beat open dirt. <b>Fertilizer</b> from a <b>Composter</b> adds +40% growth and +25% harvest.</li></ul>
+<h3>Genes and crossbreeding</h3><p>Every seed has six genes. <b style="color:#9fe08a">S</b> +15% growth · <b style="color:#9fe08a">B</b> +1 harvest · <b style="color:#9fe08a">T</b> tough (cold, darkness, trampling) · <b style="color:#9fe08a">D</b> −12% water. <b style="color:#ff8a6a">Q</b> +25% water and <b style="color:#9a948a">V</b> do harm or nothing.</p>
+<p>When a crop turns Mature, each of its gene slots looks at the same slot of neighbouring crops of the same kind within 1.6 m that are <b>already Mature or older</b>. Good genes weigh 0.6, bad genes 1.0. If the neighbours' total for one letter beats the weight of the crop's own gene, the slot changes. Two good neighbours overwrite one bad gene; one bad neighbour overwrites a good one.</p><div class="box">Breeding: plant two good <b>parents</b> first. Once they are Mature, plant the seed you want to improve between them. When it turns Mature it copies the parents' strong genes, and its harvested seeds carry them. Parents are never changed by younger crops.</div>
+<p>Harvested seeds carry the genes of the crop they came from. Look at a crop to see its genes, or check the seed in your inventory. Right click while holding seeds to choose which variant you plant.</p>
+<h3>Pests</h3><p>Boars and the infected trample crops they walk through, and boars wander over to unprotected fields. A <b>Garden Fence</b>, Spike Barricade or Shock Fence within 4.5 m, or a roof over the crops, keeps them safe.</p>
+<h3>Cooking</h3><table><tr><th>Dish</th><th>Where</th><th>Effect</th></tr>
+<tr><td>Baked Potato / Roasted Corn</td><td>Campfire</td><td>Solid calories</td></tr>
+<tr><td>Herbal Tea</td><td>Campfire</td><td>+70 hydration, cures poison and food sickness, −30 radiation</td></tr>
+<tr><td>Hearty Stew</td><td>Camp Kitchen</td><td>+200 cal, +25 HP, WARM (+6°C) for 5 min</td></tr>
+<tr><td>Garden Stew</td><td>Camp Kitchen</td><td>+160 cal, +15 HP, ENERGISED stamina for 5 min</td></tr>
+<tr><td>Pumpkin Pie</td><td>Camp Kitchen</td><td>+260 cal, WELL FED (hunger 40% slower) for 6 min</td></tr>
+<tr><td>Berry Pie</td><td>Camp Kitchen</td><td>+190 cal, QUENCHED (thirst 40% slower) for 6 min</td></tr></table>
+<div class="box">Real Rust farming works the same way at heart: planters, water, light, temperature and six-letter genes. The letters, weights and timings here are this island's own.</div>`});
+
+/* ---------- helpers ---------- */
+function fmHold(){return P&&P.hot?P.hot[P.sel]:null}
+function fmRng(seed){let a=(seed>>>0)||1;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function fmSun(t){const L=S&&S.dayLen>0?S.dayLen:600;const p=(((t%L)+L)%L)/L;if(p>=.66)return 0;const s=p/.66;return smooth(0,.1,s)*smooth(0,.1,1-s)}
+function fmRain(){return S?Math.max(+S.rain||0,S.raining?.6:0):0}
+function fmCoveredAt(x,y,z){try{return supportH(x,z,y+15,.15)>y+.9}catch(e){return false}}
+function fmPower(d){const q={dep:d,type:d&&d.type,has:false,on:false};try{runHook('farmPower',q)}catch(e){}return q.has?!!q.on:null}
+function fmToast(t){try{if(typeof hudToast==='function'){hudToast(t,'info');return}}catch(e){}feedMsg(t)}
+function fmIsHost(){return NET.role!=='client'}
+function fmMe(){return NET.role?(NET.name||'Player'):''}
+
+/* ---------- seed pools (genes per seed) ---------- */
+function fmPool(id){if(!P.fmSeeds||typeof P.fmSeeds!=='object')P.fmSeeds={};if(!Array.isArray(P.fmSeeds[id]))P.fmSeeds[id]=[];return P.fmSeeds[id]}
+function fmSeedSync(id){if(!P||!P.inv)return[];const a=fmPool(id);const n=Math.max(0,P.inv[id]|0);for(let i=0;i<a.length;i++)if(!/^[SBTDQV]{6}$/.test(a[i]))a[i]=fmWildGenes();while(a.length<n)a.push(fmWildGenes());if(a.length>n)a.length=n;return a}
+function fmGainSeeds(id,n,genes,silent){if(!ITEMS[id]||!(n>0))return;fmSeedSync(id);gain(id,n,silent);const a=fmPool(id);for(let i=0;i<n;i++)a.push(genes?fmValidG(genes):fmWildGenes());fmSeedSync(id)}
+function fmSeedTake(id,genes){const a=fmSeedSync(id);if(!a.length)return null;let i=genes?a.indexOf(genes):-1;if(i<0)i=0;const g=a.splice(i,1)[0];take(id,1);fmSeedSync(id);return g}
+function fmVariants(id){const a=fmSeedSync(id);const m={};for(const g of a)m[g]=(m[g]||0)+1;return Object.keys(m).map(g=>({g,n:m[g]})).sort((x,y)=>fmGScore(y.g)-fmGScore(x.g)||(x.g<y.g?-1:1))}
+function fmSelGenes(id){const v=fmVariants(id);if(!v.length)return null;const s=FM.sel[id];return v.some(x=>x.g===s)?s:v[0].g}
+
+/* ---------- planters (own deps + friends' deps from NET.builds) ---------- */
+function fmEntryOf(d){return{type:d.type,x:d.x,y:d.y,z:d.z,r:d.obj?+d.obj.rotation.y||0:0,own:1,dep:d}}
+function fmPlanters(){const now=performance.now();if(now-FM.plT<500&&FM.plN===deps.length)return FM.pl;FM.plT=now;FM.plN=deps.length;const L=[];
+  for(const d of deps)if(FM_PL[d.type])L.push(fmEntryOf(d));
+  try{for(const o in NET.builds){if(o===NET.myId)continue;const b=NET.builds[o];if(!b||!Array.isArray(b.deps))continue;
+    for(const dp of b.deps)if(dp&&FM_PL[dp.type]&&isFinite(dp.x)&&isFinite(dp.z))L.push({type:dp.type,x:+dp.x,y:+dp.y,z:+dp.z,r:+dp.r||0,own:0,owner:o})}}catch(e){}
+  FM.pl=L;return L}
+function fmLocal(e,x,z){const dx=x-e.x,dz=z-e.z,c=Math.cos(e.r),s=Math.sin(e.r);return[dx*c-dz*s,dx*s+dz*c]}
+function fmInPl(e,x,y,z){const T=FM_PL[e.type];if(!T)return false;const [lx,lz]=fmLocal(e,x,z);return Math.abs(lx)<=T.hw+.05&&Math.abs(lz)<=T.hd+.05&&(y===undefined||Math.abs(y-(e.y+FM_SOIL))<.35)}
+function fmSlotPos(e,i){const s=FM_PL[e.type].slots[i],c=Math.cos(e.r),n=Math.sin(e.r);return{x:e.x+s[0]*c+s[1]*n,y:e.y+FM_SOIL,z:e.z-s[0]*n+s[1]*c}}
+function fmPlantsIn(e){return FM.plants.filter(p=>p.gr!=='D'&&fmInPl(e,p.x,p.y,p.z))}
+function fmPlanterOf(p){if(p.gr==='D')return null;for(const e of fmPlanters())if(fmInPl(e,p.x,p.y,p.z))return e;return null}
+function fmFreeSlot(e,pt){const T=FM_PL[e.type];const order=T.slots.map((s,i)=>{const q=fmSlotPos(e,i);return{i,q,d:pt?dist2(q.x,q.z,pt.x,pt.z):i}}).sort((a,b)=>a.d-b.d);
+  for(const o of order)if(!FM.plants.some(p=>Math.abs(p.x-o.q.x)<.3&&Math.abs(p.z-o.q.z)<.3&&Math.abs(p.y-o.q.y)<.5))return o.q;return null}
+function fmDirtOK(pt){if(!pt||!isFinite(pt.x))return'Look at the ground';const h=groundH(pt.x,pt.z);if(h<.4||inLake(pt.x,pt.z,2))return'Too wet to plant here';
+  if(Math.abs(pt.y-h)>.25)return'Plant on open ground or in a planter';if(slopeAt(pt.x,pt.z)>.9)return'Too steep';
+  if(FM.plants.some(p=>dist2(p.x,p.z,pt.x,pt.z)<.65))return'Too close to another crop';if(fmPlanters().some(e=>fmInPl(e,pt.x,undefined,pt.z)))return'Use the planter slots';return null}
+
+/* ---------- crop simulation (host / solo) ---------- */
+function fmNewPlant(o){return{id:o.id,sp:o.sp,x:+o.x,y:+o.y,z:+o.z,g:fmValidG(o.g),gr:FM_GR[o.gr]?o.gr:'D',st:clamp(o.st|0,0,5),pr:clamp(+o.pr||0,0,1),w:clamp(isFinite(+o.w)?+o.w:40,0,100),hp:clamp(isFinite(+o.hp)?+o.hp:100,0,100),fe:clamp(+o.fe||0,0,100),fz:o.fz?1:0,cb:o.cb?1:0,ow:String(o.ow||'').slice(0,16)}}
+function fmSnapArr(p){return[p.id,p.sp,+p.x.toFixed(2),+p.y.toFixed(2),+p.z.toFixed(2),p.g,p.gr,p.st,+p.pr.toFixed(3),Math.round(p.w*10)/10,Math.round(p.hp*10)/10,Math.round(p.fe*10)/10,p.fz?1:0,p.cb?1:0,p.ow||'']}
+function fmFromArr(a){if(!Array.isArray(a)||!FM_SP[a[1]]||!isFinite(a[2])||!isFinite(a[4]))return null;return fmNewPlant({id:a[0],sp:a[1],x:a[2],y:a[3],z:a[4],g:a[5],gr:a[6],st:a[7],pr:a[8],w:a[9],hp:a[10],fe:a[11],fz:a[12],cb:a[13],ow:a[14]})}
+function fmLamps(){const L=[];for(const d of deps)if(d.type==='fm_lamp'&&d.lit)L.push(d);
+  try{for(const o in NET.builds){if(o===NET.myId)continue;const b=NET.builds[o];if(b&&Array.isArray(b.deps))for(const dp of b.deps)if(dp&&dp.type==='fm_lamp'&&dp.lit)L.push(dp)}}catch(e){}return L}
+function fmProtectors(){const L=[];for(const d of deps)if(FM_PROT.has(d.type))L.push(d);
+  try{for(const o in NET.builds){if(o===NET.myId)continue;const b=NET.builds[o];if(b&&Array.isArray(b.deps))for(const dp of b.deps)if(dp&&FM_PROT.has(dp.type))L.push(dp)}}catch(e){}return L}
+function fmEnv(p,lamps,prot){p._cv=fmCoveredAt(p.x,p.y,p.z);let lm=0;for(const l of lamps)if(dist2(l.x,l.z,p.x,p.z)<4.5&&+l.y+1.2>p.y)lm=1;
+  if(lm<1){const q={x:p.x,y:p.y,z:p.z,v:0};try{runHook('farmLight',q)}catch(e){}lm=Math.max(lm,clamp(+q.v||0,0,1))}p._lm=lm;
+  p._pt=p._cv||prot.some(d=>dist2(+d.x,+d.z,p.x,p.z)<4.5);p._envT=performance.now()}
+function farmLightAt(x,z,y){y=isFinite(y)?y:groundH(x,z);const p={x,y,z};fmEnv(p,fmLamps(),[]);const sun=S?fmSun(S.time)*(1-.4*fmRain()):1;return Math.max(p._cv?0:sun,p._lm)}
+function fmAirT(sun,rain,p){return 6+14*sun-5*rain+(p._cv?4:0)+(p._lm>.5?3:0)}
+function fmRates(p,t){const sun=fmSun(t),rain=fmRain();const T=fmGC(p.g,'T');const L=Math.max(p._cv?0:sun*(1-.4*rain),p._lm||0);
+  let lf=.2+.8*L;lf=1-(1-lf)*(1-.12*T);const tA=fmAirT(sun,rain,p);let tf=tA>=12?1:tA>=0?.45+.55*tA/12:.2;tf=1-(1-tf)*(1-.12*T);
+  const wf=p.w>=40?1:p.w>=15?.75:p.w>0?.4:.05;const gr=FM_GR[p.gr]||FM_GR.D;
+  return{rate:(1+.15*fmGC(p.g,'S'))*lf*tf*wf*gr.g*(p.fe>0?1.4:1),use:.09*gr.w*fmWaterMul(p.g)*(.6+.4*sun),rain:p._cv?0:rain,tA,L,lf,tf,wf,sun}}
+function fmStep(p,h,t){const r=fmRates(p,t);
+  p.w=clamp(p.w-r.use*h+.8*r.rain*h,0,100);if(p.fe>0)p.fe=Math.max(0,p.fe-h/6);
+  if(p.w<=0)p.hp-=.3*h;if(r.tA<0)p.hp-=.25*h*(1-.15*fmGC(p.g,'T'));else if(p.w>15)p.hp=Math.min(100,p.hp+.08*h);
+  if(p.hp<=0)return'dead';const sp=FM_SP[p.sp];
+  if(p.st<=3){p.pr+=r.rate*h/(FM_STD[p.st]*sp.grow);if(p.pr>=1){p.pr=0;p.st++;if(p.st===2)fmCross(p);return'stage'}}
+  else if(p.st===4){p.pr+=h/FM_RIPE;if(p.pr>=1){p.pr=0;p.st=5;return'stage'}}
+  else{p.pr+=h/FM_DYING;if(p.pr>=1)return'rot'}return null}
+function fmCross(p){const nb=FM.plants.filter(q=>q!==p&&q.sp===p.sp&&q.st>=2&&q.st<=4&&dist2(q.x,q.z,p.x,p.z)<=FM_XR&&Math.abs(q.y-p.y)<1);p.cb=1;if(!nb.length)return null;
+  const g=p.g.split('');let ch=0;for(let i=0;i<6;i++){const tally={};for(const q of nb){const L=q.g[i];tally[L]=(tally[L]||0)+(FM_GW[L]||1)}let best=null,bv=0;
+    for(const L of 'QVSBTD')if((tally[L]||0)>bv+1e-9){bv=tally[L];best=L}if(best&&best!==g[i]&&bv>(FM_GW[g[i]]||1)+1e-9){g[i]=best;ch++}}
+  if(ch){const old=p.g;p.g=g.join('');if(dist2(p.x,p.z,P.x,P.z)<25)feedMsg(`${FM_SP[p.sp].n} crossbred: ${old} → ${p.g}`);return old}return null}
+function fmRemove(p){FM.plants=FM.plants.filter(q=>q!==p);FM.dirty=FM.visDirty=true}
+function fmSim(dt){if(!S)return;const t=S.time;if(FM.lastT==null||t<FM.lastT-1||t-FM.lastT>1e6){FM.lastT=t;return}
+  FM.envT-=dt;const now=performance.now();if(FM.envT<=0&&FM.plants.length){FM.envT=3;const lamps=fmLamps(),prot=fmProtectors();for(const p of FM.plants)fmEnv(p,lamps,prot)}
+  let rem=t-FM.lastT;if(rem<.5)return;rem=Math.min(rem,30000);const H=rem>600?15:5;let tt=FM.lastT;FM.lastT=t;if(!FM.plants.length)return;
+  for(const p of FM.plants)if(p._envT===undefined)fmEnv(p,fmLamps(),fmProtectors());
+  let dead=null;while(rem>1e-6){const h=Math.min(H,rem);rem-=h;tt+=h;for(const p of FM.plants){if(p._gone)continue;const r=fmStep(p,h,tt);if(r==='stage')FM.dirty=FM.visDirty=true;
+      else if(r==='dead'||r==='rot'){p._gone=r;(dead||(dead=[])).push(p)}}}
+  if(dead){for(const p of dead){fmRemove(p);if(dist2(p.x,p.z,P.x,P.z)<30)feedMsg(p._gone==='rot'?`A ${FM_SP[p.sp].n} crop rotted away`:`A ${FM_SP[p.sp].n} crop withered${p.w<=0?' (no water)':''}`)}}
+  FM.dirty=true}
+function fmYield(p){const sp=FM_SP[p.sp];const B=fmGC(p.g,'B');const gr=FM_GR[p.gr]||FM_GR.D;const q=.5+.5*clamp(p.hp,0,100)/100;const stm=p.st===4?1:.5;
+  const units=Math.max(1,Math.round((sp.base+B)*gr.y*q*(p.fz?1.25:1)*stm));return{units,items:units*sp.per,out:sp.out,seeds:p.st===4?(p.gr==='D'?1:2):p.st===5?1:0,waste:p.st===5?2:1}}
+
+/* ---------- actions (host applies; clients request) ---------- */
+function fmAct(m){if(NET.role==='client'){hostSend(Object.assign({k:'fm_a'},m));fmPredict(m);return}fmApply(m,null)}
+function fmPredict(m){try{if(m.a==='water'||m.a==='fert'){for(const id of m.ids||[]){const p=FM.plants.find(q=>q.id===id);if(!p)continue;if(m.a==='water')p.w=Math.min(100,p.w+(+m.amt||0));else{p.fe=Math.min(100,p.fe+100);p.fz=1}}}}catch(e){}}
+function fmResult(res,from){if(from&&from!==NET.myId){sendTo(from,Object.assign({k:'fm_h'},res));return}fmGotResult(res)}
+function fmGotResult(r){if(!r||!P)return;
+  if(r.items)for(const [k,v] of Object.entries(r.items))if(ITEMS[k]&&v>0)gain(k,Math.floor(v));
+  if(r.seed&&ITEMS[r.seed.id]&&r.seed.n>0)fmGainSeeds(r.seed.id,r.seed.n|0,r.seed.g);
+  if(r.refund&&ITEMS[r.refund.id])fmGainSeeds(r.refund.id,1,r.refund.g,true);
+  if(r.msg)feedMsg(r.msg);if(r.sfx)sfx(r.sfx,.5);fmUiRefresh()}
+function fmApply(m,from){if(!m||!S)return;const byId=id=>FM.plants.find(q=>q.id===id);
+  if(m.a==='plant'){const sp=FM_SP[m.sp];const seedId=sp?sp.seed:null;const x=+m.x,y=+m.y,z=+m.z;
+    const bad=!sp||!isFinite(x)||!isFinite(y)||!isFinite(z)||FM.plants.length>=FM_CAP*2||FM.plants.some(p=>Math.abs(p.y-y)<.5&&dist2(p.x,p.z,x,z)<(m.gr==='D'?.6:.3));
+    if(bad){if(seedId)fmResult({refund:{id:seedId,g:m.g},msg:'That spot is taken'},from);return}
+    const p=fmNewPlant({id:FM.nid++,sp:m.sp,x,y,z,g:m.g,gr:m.gr,w:m.gr==='D'?30:40,ow:from?(NET.names[from]||'Friend'):fmMe()});FM.plants.push(p);fmEnv(p,fmLamps(),fmProtectors());
+    FM.dirty=FM.visDirty=true;fmResult({sfx:'thud'},from);return}
+  if(m.a==='water'||m.a==='fert'){let n=0;for(const id of Array.isArray(m.ids)?m.ids.slice(0,40):[]){const p=byId(id);if(!p)continue;n++;if(m.a==='water')p.w=Math.min(100,p.w+clamp(+m.amt||0,0,100));else{p.fe=Math.min(100,p.fe+100);p.fz=1}}if(n)FM.dirty=true;return}
+  if(m.a==='harvest'||m.a==='remove'){const p=byId(m.id);if(!p)return;const sp=FM_SP[p.sp];
+    if(m.a==='harvest'&&p.st>=3){const y=fmYield(p);fmRemove(p);const items={[y.out]:y.items,plant_waste:y.waste};
+      fmResult({items,seed:y.seeds?{id:sp.seed,n:y.seeds,g:p.g}:null,msg:`Harvested ${sp.n}: ${y.items} ${ITEMS[y.out].n}${y.seeds?` + ${y.seeds} seed${y.seeds>1?'s':''} (${p.g})`:''}`,sfx:'pick'},from)}
+    else{fmRemove(p);fmResult({items:{plant_waste:p.st>=2?1:0},msg:`Pulled up the ${sp.n.toLowerCase()} ${FM_STN[p.st].toLowerCase()}`,sfx:'pick'},from)}
+    burst(new V3(p.x,p.y+.3,p.z),['#6a8a3a','#8aa04a','#5a4a2a'],10,2,1.4);return}}
+function fmApplySnap(m){if(!Array.isArray(m.p))return;const L=[];for(const a of m.p){const p=fmFromArr(a);if(p)L.push(p)}FM.plants=L;FM.visDirty=true;if(m.nid)FM.nid=m.nid;fmUiRefresh(true)}
+onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='fm_')return;
+  try{if(m.k==='fm_s'&&NET.role==='client')fmApplySnap(m);else if(m.k==='fm_a'&&NET.role==='host')fmApply(m,m.from);else if(m.k==='fm_h'&&NET.role==='client')fmGotResult(m)}catch(e){fmErr('net '+m.k,e)}});
+function fmNetTick(dt){if(NET.role!=='host')return;FM.sendT-=dt;FM.snapT-=dt;if((FM.dirty&&FM.sendT<=0)||FM.snapT<=0){FM.sendT=.25;FM.snapT=2;FM.dirty=false;netBroadcast({k:'fm_s',nid:FM.nid,p:FM.plants.map(fmSnapArr)})}}
+
+/* ---------- pests ---------- */
+function fmPests(dt){FM.pestT-=dt;FM.boarT-=dt;if(!FM.plants.length)return;
+  if(FM.pestT<=0){FM.pestT=2;const cr=[];for(const a of animals)if(a&&a.t==='boar'&&!a.dead)cr.push(a);try{if(typeof zombies!=='undefined'&&Array.isArray(zombies))for(const z of zombies)if(z&&!z.dead&&!z.rm)cr.push(z)}catch(e){}
+    let hit=0;for(const c of cr)for(const p of FM.plants){if(p._pt||p._gone)continue;const dx=c.x-p.x,dz=c.z-p.z;if(dx>1.4||dx<-1.4||dz>1.4||dz<-1.4||dx*dx+dz*dz>1.7)continue;
+      if(Math.random()>.5*(1-.12*fmGC(p.g,'T')))continue;p.hp-=p.st<=1?55:30;p._tr=S.time;hit++;FM.dirty=true;if(p.hp<=0){p._gone='trample';fmRemove(p)}}
+    if(hit&&S.time-FM.msgT>20&&FM.plants.some(p=>dist2(p.x,p.z,P.x,P.z)<60)){FM.msgT=S.time;feedMsg('Something is trampling your crops! Fence them in.');try{tip('fm_pest','Pests','Boars and the infected trample crops they walk through. A <b>Garden Fence</b> (or a spike barricade / shock fence) within 4.5 m, or a roof, protects them.',true)}catch(e){}}}
+  if(FM.boarT<=0){FM.boarT=20;const open=FM.plants.filter(p=>!p._pt&&p.st>=2);if(!open.length)return;
+    for(const a of animals){if(!a||a.t!=='boar'||a.dead||a.state!=='wander')continue;let best=null,bd=40;for(const p of open){const d=dist2(a.x,a.z,p.x,p.z);if(d<bd){bd=d;best=p}}
+      if(best&&Math.random()<.3){a.target={x:best.x+R(-.3,.3),z:best.z+R(-.3,.3)};a.tt=14}}}}
+
+/* ---------- geometry ---------- */
+const FMG={};
+function fmG(){if(!FMG.oct){FMG.oct=new THREE.OctahedronGeometry(1,0);FMG.cyl=new THREE.CylinderGeometry(.75,1,1,5);FMG.cyl8=new THREE.CylinderGeometry(1,1,1,8);FMG.ico=new THREE.IcosahedronGeometry(1,1);FMG.ico0=new THREE.IcosahedronGeometry(1,0);FMG.box=new THREE.BoxGeometry(1,1,1);FMG.cone=new THREE.ConeGeometry(1,1,8)}return FMG}
+function fmPB(){const a=[];const G=fmG();const o={a,
+  leaf(x,y,z,len,w,yaw,up,c,j){const cu=Math.cos(up),su=Math.sin(up);a.push({g:G.oct,c,p:[x+Math.sin(yaw)*cu*len/2,y+su*len/2,z+Math.cos(yaw)*cu*len/2],r:[-up,yaw,0,'YXZ'],s:[w,.02,len/2],j:j===undefined?.18:j});return o},
+  stalk(x,y,z,h,r,c,tx,tz){a.push({g:G.cyl,c,p:[x,y+h/2,z],r:[tx||0,0,tz||0],s:[r,h,r],j:.1});return o},
+  ball(x,y,z,r,c,sy,j){a.push({g:G.ico,c,p:[x,y,z],r:[0,0,0],s:[r,r*(sy||1),r],j:j===undefined?.12:j});return o},
+  lump(x,y,z,r,c,sy,ry){a.push({g:G.ico0,c,p:[x,y,z],r:[0,ry||0,0],s:[r,r*(sy||1),r],j:.2});return o},
+  box(w,h,d,c,x,y,z,rx,ry,rz,j){a.push({g:G.box,c,p:[x,y,z],r:[rx||0,ry||0,rz||0],s:[w,h,d],j:j===undefined?.1:j});return o},
+  cyl(r,h,c,x,y,z,rx,ry,rz,j){a.push({g:G.cyl8,c,p:[x,y,z],r:[rx||0,ry||0,rz||0,'YXZ'],s:[r,h,r],j:j===undefined?.08:j});return o},
+  cone(r,h,c,x,y,z,rx){a.push({g:G.cone,c,p:[x,y,z],r:[rx||0,0,0],s:[r,h,r],j:.08});return o},
+  geo(){return buildGeo(a)}};return o}
+// m: 0 sapling (sparse), 1 mature, 2 fruiting, 3 ripe, 4 dying
+const FM_BLD={
+ hemp(b,k,m){const L=m===4?'#9a8a42':'#6fae3e',St=m===4?'#8a7a3a':'#5e8a32';const n=m===0?3:5;
+  for(let i=0;i<n;i++){const a=i*2*Math.PI/n+.3,h=k*(1.15+.12*(i%2)),bx=Math.cos(a)*.09*k,bz=Math.sin(a)*.09*k;b.stalk(bx,0,bz,h,.02*Math.max(k,.6),St,Math.sin(a)*.08,Math.cos(a)*.08);
+   for(let t=0;t<(m===0?2:3);t++){const y=h*(.35+t*.22);for(let f=0;f<5;f++)b.leaf(bx,y,bz,.24*k*(1-t*.15),.04*k,a+(f-2)*.45,m===4?-.45:.35-(f%2)*.12,L)}
+   if(m>=2)b.ball(bx,h,bz,.065*k,m===2?'#b8d080':m===3?'#d8c46a':'#8a7a4a',1.9)}},
+ corn(b,k,m){const L=m===4?'#a8964a':'#5f9a38',St=m===4?'#9a8a4a':'#6e9a3e';const h=1.7*k;b.stalk(0,0,0,h,.04*Math.max(k,.6),St);
+  const nl=m===0?4:8;for(let i=0;i<nl;i++)b.leaf(0,h*(.16+i*.09),0,.62*k,.055*k,i*2.4,m===4?-.55:.28-(i%3)*.16,L);
+  if(m>=1)for(let i=0;i<3;i++)b.leaf(0,h,0,.24*k,.018*k,i*2.1,1.15,m>=3?'#c8a85a':'#a8b85a');
+  if(m>=2){const cob=m===2?'#8ab04a':m===3?'#e2c24a':'#a08a4a';for(const [yy,a] of [[.5,.6],[.63,3.6]]){const y=h*yy,cx=Math.sin(a)*.07*k,cz=Math.cos(a)*.07*k;b.cyl(.05*k,.26*k,cob,cx,y,cz,.35,a,0);b.leaf(cx,y-.12*k,cz,.28*k,.045*k,a,1,'#8aa850')}}},
+ pumpkin(b,k,m){const L=m===4?'#9a8a40':'#4f8a36',V=m===4?'#7a6a30':'#4a7a2a';const n=m===0?4:7;
+  for(let i=0;i<n;i++){const a=i*2*Math.PI/n,len=.55*k;b.cyl(.014,len,V,Math.sin(a)*len/2,.03,Math.cos(a)*len/2,Math.PI/2,a,0);
+   for(let j=0;j<2;j++){const r=len*(.45+j*.45);b.leaf(Math.sin(a)*r,.04,Math.cos(a)*r,.3*k,.17*k,a+(j?.6:-.6),m===4?.02:.35,L)}}
+  if(m===2)b.ball(.18*k,.08*k,.05*k,.09*k,'#6a9a3a',.85);
+  if(m===3){b.ball(.2*k,.17*k,.06*k,.22*k,'#e07f22',.72,.08);b.ball(.2*k,.17*k,.06*k,.205*k,'#c86a18',.78,.05);b.stalk(.2*k,.31*k,.06*k,.06*k,.02,'#5a6a2a')}
+  if(m===4)b.ball(.2*k,.13*k,.06*k,.2*k,'#9a6a2a',.6)},
+ berry(b,k,m){const L=m===4?'#7a6a3a':'#3f7a34',L2=m===4?'#8a7a42':'#4e8a3a';const n=m===0?4:7;
+  for(let i=0;i<n;i++){const a=i*2*Math.PI/n;b.stalk(0,0,0,.45*k,.02,'#5a4a2a',Math.sin(a)*.5,Math.cos(a)*.5);b.lump(Math.cos(a)*.22*k,(.32+.12*(i%3))*k,Math.sin(a)*.22*k,.21*k,i%2?L:L2,.75,a)}
+  b.lump(0,.55*k,0,.22*k,L2,.8,0);
+  if(m>=2)for(let i=0;i<16;i++){const a=i*2.4,r=(.24+.08*((i*7)%3))*k;b.ball(Math.cos(a)*r,(.28+.06*((i*5)%5))*k,Math.sin(a)*r,.032*k,m===2?(i%2?'#b8d080':'#d8e0a0'):m===3?(i%3?'#8a1a3a':'#4a1430'):'#5a3a2a',1,.2)}},
+ potato(b,k,m){const L=m===4?'#8a7a3a':m===3?'#a8a84a':'#4f8f3a';const n=m===0?5:10;
+  for(let i=0;i<4;i++)b.stalk(Math.cos(i*1.6)*.05*k,0,Math.sin(i*1.6)*.05*k,.38*k,.016,'#5a8a3a',Math.sin(i*1.6)*.2,Math.cos(i*1.6)*.2);
+  for(let i=0;i<n;i++)b.leaf(Math.cos(i*2.3)*.06*k,(.12+(i%4)*.07)*k,Math.sin(i*2.3)*.06*k,.3*k,.1*k,i*2.3,m===4?-.3:.45-(i%3)*.18,L);
+  if(m===2)for(let i=0;i<5;i++)b.ball(Math.cos(i*1.3)*.1*k,.44*k,Math.sin(i*1.3)*.1*k,.03*k,i%2?'#f0eef8':'#c8b0e0');
+  if(m>=3)for(let i=0;i<4;i++)b.lump(Math.cos(i*1.7)*.2*k,.03,Math.sin(i*1.7)*.2*k,.07*k,m===4?'#7a5a3a':'#b8925a',.75,i)},
+ herb(b,k,m){const L=m===4?'#8a8a6a':'#5a8a4a';const n=m===0?6:11;
+  for(let i=0;i<n;i++)b.leaf(0,.02,0,.3*k,.04*k,i*.57,.75+(i%2)*.3,L,.25);
+  if(m>=2){const ns=m===2?2:4;for(let i=0;i<ns;i++){const a=i*1.7,x=Math.cos(a)*.05*k,z=Math.sin(a)*.05*k,h=(m===2?.38:.5)*k;b.stalk(x,0,z,h,.012,'#5a7a3a',Math.sin(a)*.12,Math.cos(a)*.12);
+    for(let j=0;j<4;j++)b.ball(x,h*(.72+j*.08),z,(.03-j*.004)*k,m===4?'#8a8478':m===2?'#b090d0':'#7a3aa8')}}}};
+function fmPlantGeo(sp,st){const b=fmPB();
+  if(st===0){b.stalk(0,0,0,.07,.008,'#7aa04a');b.leaf(0,.07,0,.09,.035,0,.4,'#8cc456');b.leaf(0,.07,0,.09,.035,Math.PI,.4,'#8cc456');b.leaf(0,.075,0,.06,.028,1.6,.85,'#9ad060')}
+  else{const B=FM_BLD[sp];if(st===1)B(b,.45,0);else if(st===2)B(b,1,1);else if(st===3)B(b,1,2);else if(st===4)B(b,1,3);else B(b,.95,4)}
+  return b.geo()}
+function fmMoundGeo(wet){const b=fmPB();b.lump(0,0,0,.32,wet?'#2e2419':'#5a4630',.18,0);b.lump(.08,.02,-.06,.16,wet?'#382a1c':'#6a543a',.3,1);return b.geo()}
+const FMM={};
+function fmMats(){if(FMM.plant)return FMM;FMM.plant=new THREE.MeshStandardMaterial({vertexColors:true,flatShading:true,roughness:.85,side:THREE.DoubleSide});
+  FMM.soilDry=M('#5a4630',{roughness:1,flatShading:true});FMM.soilWet=M('#2c2218',{roughness:.7,flatShading:true});
+  FMM.water=M('#3a7ab0',{roughness:.2,metalness:.1});FMM.lampOff=new THREE.MeshBasicMaterial({color:0x2a2630});FMM.lampOn=new THREE.MeshBasicMaterial({color:0xf0a8ff});
+  FMM.glow=new THREE.MeshBasicMaterial({color:0xd890ff,transparent:true,opacity:.12,blending:THREE.AdditiveBlending,depthWrite:false,side:THREE.DoubleSide});return FMM}
+function fmBuildVis(){if(FM.built)return;FM.built=true;fmMats();
+  for(const sp of FM_SPK){FM.im[sp]=[];for(let st=0;st<6;st++){const im=new THREE.InstancedMesh(fmPlantGeo(sp,st),FMM.plant,FM_CAP);im.count=0;im.frustumCulled=false;im.castShadow=st>=1;im.receiveShadow=true;im.visible=false;FM.im[sp].push(im)}
+    if(sp!=='hemp'&&sp!=='corn'){const w=new THREE.InstancedMesh(fmPlantGeo(sp,4),FMM.plant,48);w.count=0;w.frustumCulled=false;w.castShadow=true;w.receiveShadow=true;w.visible=false;FM.wim[sp]=w}}
+  FM.mound=new THREE.InstancedMesh(fmMoundGeo(false),FMM.plant,FM_CAP);FM.moundW=new THREE.InstancedMesh(fmMoundGeo(true),FMM.plant,FM_CAP);
+  for(const m of[FM.mound,FM.moundW]){m.count=0;m.frustumCulled=false;m.receiveShadow=true;m.visible=false}FM.dummy=new THREE.Object3D()}
+function fmAttachVis(){fmBuildVis();for(const sp of FM_SPK){for(const im of FM.im[sp]){if(im.parent!==world)world.add(im)}if(FM.wim[sp]&&FM.wim[sp].parent!==world)world.add(FM.wim[sp])}for(const m of[FM.mound,FM.moundW])if(m.parent!==world)world.add(m)}
+const _fmM4=new THREE.Matrix4(),_fmQ=new THREE.Quaternion(),_fmE=new THREE.Euler(),_fmV=new THREE.Vector3(),_fmS=new THREE.Vector3();
+function fmVis(){if(!FM.built)return;FM.visDirty=false;
+  for(const sp of FM_SPK)for(const im of FM.im[sp])im.count=0;FM.mound.count=0;FM.moundW.count=0;
+  for(const p of FM.plants){const L=FM.im[p.sp];if(!L)continue;const im=L[p.st];if(!im||im.count>=FM_CAP)continue;
+    const sc=p.st===0?.7+.3*p.pr:p.st<=3?.8+.2*p.pr:1;_fmE.set(0,(p.id*2.399)%6.283,0);_fmQ.setFromEuler(_fmE);_fmV.set(p.x,p.y-.01,p.z);_fmS.set(sc,sc,sc);_fmM4.compose(_fmV,_fmQ,_fmS);im.setMatrixAt(im.count++,_fmM4);
+    if(p.gr==='D'){const mm=p.w>35?FM.moundW:FM.mound;if(mm.count<FM_CAP){_fmV.set(p.x,p.y-.02,p.z);_fmS.set(1,1,1);_fmM4.compose(_fmV,_fmQ,_fmS);mm.setMatrixAt(mm.count++,_fmM4)}}}
+  for(const sp of FM_SPK)for(const im of FM.im[sp]){im.instanceMatrix.needsUpdate=true;im.visible=im.count>0}
+  for(const m of[FM.mound,FM.moundW]){m.instanceMatrix.needsUpdate=true;m.visible=m.count>0}}
+
+/* ---------- wild plants (ents 800000+, seeded, regrow in place) ---------- */
+const FM_WILD=[['pumpkin',14,f=>f<.38],['berry',20,f=>f>.3&&f<.62],['potato',12,f=>f<.42],['herb',16,f=>f>.45]];
+function fmSpawnWild(seed){FM.wild=[];const rnd=fmRng(((seed|0)^0x5eed7a)>>>0);let id=800000;
+  for(const [sp,n,test] of FM_WILD){const im=FM.wim[sp];let k=0;
+    for(let t=0;t<n*60&&k<n;t++){const x=30+rnd()*(WS0-60),z=30+rnd()*(WS0-60),s=.85+rnd()*.35,rot=rnd()*6.28;if(!landOK(x,z,2.6))continue;const f=forest(x,z);if(!test(f))continue;
+      try{if(typeof TOWN!=='undefined'&&TOWN&&isFinite(TOWN.x0)&&x>TOWN.x0-15&&x<TOWN.x1+15&&z>TOWN.z0-15&&z<TOWN.z1+15)continue;if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready&&dist2(x,z,CAMP.x,CAMP.z)<CAMP.r+20)continue}catch(e){}
+      if(nearEnts(x,z,2.5).length)continue;
+      const e={id:id++,t:'fmw_'+sp,sp,x,z,y:groundH(x,z),r:.5,ph:sp==='berry'?.9:.6,amt:1,fmw:1,s,rot,ix:k,im,obj:FM.dummy,rgAt:0};regEnt(e);FM.wild.push(e);k++;fmWildSync(e)}
+    if(im){im.count=k;im.visible=k>0;im.instanceMatrix.needsUpdate=true}}}
+function fmWildSync(e){if(!e||!e.im)return;const on=e.amt>0;e.r=on?.5:.02;_fmE.set(0,e.rot,0);_fmQ.setFromEuler(_fmE);_fmV.set(e.x,e.y-.02,e.z);const s=on?e.s:0;_fmS.set(s,s,s);_fmM4.compose(_fmV,_fmQ,_fmS);e.im.setMatrixAt(e.ix,_fmM4);e.im.instanceMatrix.needsUpdate=true}
+function fmWildTick(dt){FM.wildT-=dt;if(FM.wildT>0)return;FM.wildT=2;for(const e of FM.wild){if(e.amt>0)continue;if(!e.rgAt){e.rgAt=S.time+R(300,480);continue}if(S.time>=e.rgAt){e.amt=1;e.rgAt=0;fmWildSync(e);netEnt(e)}}}
+{const _ae=applyEnt;applyEnt=function(m){const r=_ae.apply(this,arguments);try{if(m&&m.id>=800000){const e=findEnt(m.id);if(e&&e.fmw){fmWildSync(e);if(e.amt<=0&&NET.role!=='client'&&!e.rgAt)e.rgAt=S.time+R(300,480)}}}catch(e){fmErr('applyEnt',e)}return r}}
+function fmPickWild(e){if(!e||!(e.amt>0))return;const sp=e.sp;const out={pumpkin:['pumpkin',1,1],berry:['berries',3,5],potato:['potato',2,3],herb:['bitterleaf',2,3]}[sp];if(!out)return;
+  e.amt=0;fmWildSync(e);netEnt(e);if(NET.role!=='client')e.rgAt=S.time+R(300,480);gain(out[0],RI(out[1],out[2]));
+  if(Math.random()<.45)fmGainSeeds(FM_SP[sp].seed,RI(1,2));burst(new V3(e.x,e.y+.3,e.z),['#5a8a3a','#7aa04a'],8,1.6,1.2);
+  tip('fm_seeds','Seeds','Wild plants sometimes drop <b>seeds</b>. Craft a <b>Planter Box</b> (Farming) and grow your own food. Every seed carries <b>genes</b>; see the Field Guide (G).')}
+
+/* ---------- deployable meshes ---------- */
+const FM_DGEO={};
+function fmDepGeo(type){if(FM_DGEO[type])return FM_DGEO[type];const b=fmPB();const W='#7a5a34',W2='#5a4024',W3='#8a6a3e',MT='#6e757b',DK='#2a2a2a';
+  if(type==='fm_planter_s'||type==='fm_planter_l'){const [w,,d]=DEPS[type].size;const hw=w/2,hd=d/2;
+    b.box(w,.36,.06,W,0,.2,hd-.03).box(w,.36,.06,W,0,.2,-hd+.03).box(.06,.36,d-.12,W3,hw-.03,.2,0).box(.06,.36,d-.12,W3,-hw+.03,.2,0);
+    for(const sx of[-1,1])for(const sz of[-1,1])b.box(.09,.44,.09,W2,sx*(hw-.04),.22,sz*(hd-.04));b.box(w+.04,.04,.1,W2,0,.4,hd-.03).box(w+.04,.04,.1,W2,0,.4,-hd+.03);b.box(w-.1,.04,d-.1,'#3a2c1c',0,.02,0)}
+  else if(type==='fm_barrel'){b.cyl(.36,1,'#2f5f86',0,.5,0).cyl(.372,.05,'#24496a',0,.2,0).cyl(.372,.05,'#24496a',0,.8,0).cone(.42,.2,'#3a3a3c',0,1.08,0,Math.PI).cyl(.43,.03,'#4a4a4c',0,1.18,0);
+    b.box(.06,.06,.12,MT,0,.15,.38).box(.08,.9,.05,'#1e3a52',.3,.52,.22,0,.6,0)}
+  else if(type==='fm_composter'){for(let i=0;i<5;i++){const y=.12+i*.19;b.box(1.08,.13,.05,i%2?W:W3,0,y,.52).box(1.08,.13,.05,i%2?W3:W,0,y,-.52).box(.05,.13,1.0,W,.52,y,0).box(.05,.13,1.0,W3,-.52,y,0)}
+    for(const sx of[-1,1])for(const sz of[-1,1])b.box(.08,1.02,.08,W2,sx*.53,.51,sz*.53);b.lump(0,.62,0,.42,'#3a2a1a',.5,0).lump(.15,.75,.1,.2,'#5a6a2a',.5,1).lump(-.2,.72,-.1,.16,'#4a3a1a',.6,2);b.box(.6,.04,1.1,W,.28,1.03,0,0,0,-.15)}
+  else if(type==='fm_sprinkler'){b.box(.3,.04,.3,MT,0,.02,0).cyl(.03,.7,MT,0,.38,0).cyl(.07,.06,'#3a3a3c',0,.75,0).box(.26,.03,.03,'#c8b040',0,.79,0).box(.03,.03,.26,'#c8b040',0,.79,0).cyl(.02,.06,'#3a3a3c',0,.84,0);
+    b.cyl(.025,.5,'#2a5a2a',.15,.05,.2,Math.PI/2,.6,0)}
+  else if(type==='fm_lamp'){b.box(.4,.08,.4,'#3a3a3c',0,.04,0).cyl(.03,2,MT,0,1.04,0).box(.04,.04,.5,MT,0,2.03,-.22).box(.6,.1,.38,'#2a2a30',0,1.98,-.45).box(.05,.18,.05,DK,.2,.2,0)}
+  else if(type==='fm_fence'){for(const x of[-1.45,0,1.45])b.box(.1,1,.1,W2,x,.5,0);b.box(3,.06,.04,W,0,.35,.05).box(3,.06,.04,W,0,.8,.05);
+    for(let i=0;i<11;i++){const x=-1.35+i*.27;b.box(.08,.86,.025,i%2?W3:'#a08458',x,.45,.08).cone(.045,.08,i%2?W3:'#a08458',x,.92,.08)}}
+  else if(type==='fm_kitchen'){b.box(1,.72,.72,'#8a4a34',-.28,.36,0).box(1.04,.06,.76,'#5a3a2a',-.28,.74,0).box(.42,.26,.04,'#1a1410',-.28,.3,.37).box(.5,.03,.5,'#2a2a2c',-.28,.78,0);
+    b.cyl(.2,.26,'#3a3a3c',-.28,.92,0).cyl(.205,.03,'#4a4a4c',-.28,1.05,0).box(.55,.05,.6,W3,.5,.72,0);for(const x of[.28,.72])for(const z of[-.25,.25])b.box(.05,.7,.05,W2,x,.35,z);b.lump(.55,.8,.1,.07,'#b8925a',.8,0).lump(.45,.8,-.1,.09,'#d9822b',.7,1)}
+  FM_DGEO[type]=b.geo();return FM_DGEO[type]}
+function fmDepMesh(type){fmMats();const g=new THREE.Group();g.add(new THREE.Mesh(fmDepGeo(type),MAT.vc));const u=g.userData;u.fmType=type;
+  if(FM_PL[type]){const [w,,d]=DEPS[type].size;const s=new THREE.Mesh(fmG().box,FMM.soilDry);s.scale.set(w-.12,.06,d-.12);s.position.y=.36;s.receiveShadow=true;g.add(s);u.soil=s}
+  else if(type==='fm_barrel'){const s=new THREE.Mesh(fmG().box,FMM.water);s.scale.set(.05,.01,.035);s.position.set(.3,.1,.245);s.rotation.y=.6;g.add(s);u.gauge=s}
+  else if(type==='fm_lamp'){const pnl=new THREE.Mesh(fmG().box,FMM.lampOff);pnl.scale.set(.52,.02,.3);pnl.position.set(0,1.925,-.45);g.add(pnl);u.panel=pnl;
+    const gl=new THREE.Mesh(fmG().cone,FMM.glow);gl.scale.set(1.6,1.8,1.6);gl.position.set(0,1.02,-.45);gl.visible=false;g.add(gl);u.glow=gl}
+  return shadowAll(g)}
+{const _dm=depMesh;depMesh=function(type){return FM_DEPT[type]?fmDepMesh(type):_dm.apply(this,arguments)}}
+{const _vf=vmFor;vmFor=function(id){const it=ITEMS[id];const mine=it&&(FM_DEPT[it.dep]||id==='water_jug'||id==='fertilizer'||it.fmSeed);if(!mine||vmCache[id])return _vf.apply(this,arguments);
+  try{const root=new THREE.Group(),g=new THREE.Group();g.position.z=-.25;root.add(g);g.add(armMesh());const itg=new THREE.Group();itg.position.set(0,0,-.06);g.add(itg);
+    if(FM_DEPT[it.dep]){const mini=fmDepMesh(it.dep);const sz=DEPS[it.dep].size;mini.scale.setScalar(.22/Math.max(sz[0],sz[1],sz[2]));mini.position.set(0,-.03,-.1);mini.rotation.set(.35,.6,0);itg.add(mini)}
+    else if(id==='water_jug'){const b=fmPB();b.box(.11,.15,.08,'#6aa0c8',0,.06,-.06).box(.03,.05,.06,'#6aa0c8',0,.16,-.06).cyl(.022,.03,'#d8d8d0',0,.15,-.02).box(.025,.04,.07,'#4a7aa0',0,.18,-.08);itg.add(new THREE.Mesh(b.geo(),MAT.vc))}
+    else{const b=fmPB();const c=id==='fertilizer'?'#5a4a2a':'#c8b890';b.box(.1,.12,.05,c,0,.05,-.06).box(.1,.02,.052,id==='fertilizer'?'#8a7a3a':it.c,0,.08,-.06);itg.add(new THREE.Mesh(b.geo(),MAT.vc))}
+    shadowAll(root,false,false);vmCache[id]=root;return root}catch(e){fmErr('vm',e);return _vf.apply(this,arguments)}}}
+{const _mb=myBuildData;myBuildData=function(){const d=_mb.apply(this,arguments);try{if(d&&Array.isArray(d.deps))for(const q of d.deps)if(q&&q.type==='fm_lamp'){const o=deps.find(x=>x.type==='fm_lamp'&&Math.abs(x.x-q.x)<.06&&Math.abs(x.z-q.z)<.06);if(o)q.lit=o.lit?1:0}}catch(e){}return d}}
+{const _pd=placeDep;placeDep=function(id){const n=deps.length;const r=_pd.apply(this,arguments);try{const it=ITEMS[id];if(it&&FM_DEPT[it.dep]&&deps.length>n){const d=deps[deps.length-1];if(d&&d.type===it.dep)fmOnPlaced(d)}}catch(e){fmErr('place',e)}return r}}
+function fmOnPlaced(d){if(d.type==='fm_barrel'&&!(d.wl>=0))d.wl=0;if(d.type==='fm_lamp'){if(d.on===undefined)d.on=1;if(!(d.fuel>=0))d.fuel=0;d.pwUse=10}if(d.type==='fm_sprinkler'){if(d.on===undefined)d.on=1;d.pwUse=5}
+  if(d.type==='fm_composter'){d.cp=+d.cp||0;d.ct=+d.ct||0;d.fzr=d.fzr|0}FM.plT=-1e9;
+  const T={fm_planter_s:['fm_pl','Planter placed','Hold <b>seeds</b> and left click a slot, or press <b>E</b> to choose seeds. Keep it watered with a <b>Water Jug</b> (fill it at the lake) and give it light.'],
+   fm_planter_l:['fm_pl','Planter placed','Hold <b>seeds</b> and left click a slot, or press <b>E</b> to choose seeds. Keep it watered with a <b>Water Jug</b> (fill it at the lake) and give it light.'],
+   fm_barrel:['fm_bar','Rain Barrel','It fills when it rains, as long as nothing covers it. Fill your jug from it, or put a <b>Sprinkler</b> within 6 m.'],
+   fm_sprinkler:['fm_spr','Sprinkler','It waters every crop within 4 m, drawing from a <b>Rain Barrel</b> within 6 m.'],
+   fm_lamp:['fm_lamp','Grow Lamp','Press <b>E</b> to add Low Grade Fuel. It lights itself in the dark and gives crops within 4.5 m full light.'],
+   fm_composter:['fm_comp','Composter','Press <b>E</b> and add plant scraps and spare produce. Every 4 compost points become a bag of Fertilizer.'],
+   fm_kitchen:['fm_kit','Camp Kitchen','Press <b>E</b> to cook stews and pies. Stews need water: carry a filled jug or keep a Rain Barrel close.']}[d.type];if(T)tip(T[0],T[1],T[2])}
+
+/* ---------- owner-local deployable logic ---------- */
+function fmSprStatus(d){if(d.on===0)return'off';const pw=fmPower(d);if(pw===false)return'no power';return d.fst||'idle'}
+function fmBarrelNear(x,z,r){let best=null,bd=r;for(const d of deps)if(d.type==='fm_barrel'&&(+d.wl||0)>=.15){const dd=dist2(d.x,d.z,x,z);if(dd<bd){bd=dd;best=d}}return best}
+function fmDepTick(dt){if(!S)return;const t=S.time;if(FM.depT==null||t<FM.depT-1||t-FM.depT>1e6){FM.depT=t;return}const h=t-FM.depT;if(h<.5)return;FM.depT=t;
+  const sun=fmSun(t),rain=fmRain();
+  for(const d of deps){const ty=d.type;if(!FM_DEPT[ty])continue;
+    if(ty==='fm_barrel'){if(!(d.wl>=0))d.wl=0;if(rain>.1){if(d._cvT===undefined||performance.now()-d._cvT>5000){d._cvT=performance.now();d._cv=fmCoveredAt(d.x,d.y+1.2,d.z)}if(!d._cv)d.wl=Math.min(FM_BARREL,d.wl+.06*rain*h)}}
+    else if(ty==='fm_composter'){d.ct=(+d.ct||0)+h;d.cp=+d.cp||0;d.fzr=d.fzr|0;let guard=0;const st=d.store||(d.store={});
+      while(d.ct>=15&&guard++<5000){const k=Object.keys(FM_COMP).find(k=>(st[k]||0)>0);if(!k){d.ct=Math.min(d.ct,15);break}st[k]--;if(st[k]<=0)delete st[k];d.cp+=FM_COMP[k];d.ct-=15;while(d.cp>=4){d.cp-=4;d.fzr++}}}
+    else if(ty==='fm_lamp'){if(d.on===undefined)d.on=1;if(!(d.fuel>=0))d.fuel=0;if(d._cvT===undefined||performance.now()-d._cvT>5000){d._cvT=performance.now();d._cv=fmCoveredAt(d.x,d.y+2.3,d.z)}
+      const pw=fmPower(d);const dark=sun<.35||d._cv;let lit=d.on!==0&&dark&&(pw===null?d.fuel>0:pw);
+      if(lit&&pw===null){d.fb=(+d.fb||0)+h;while(d.fb>=60&&d.fuel>0){d.fb-=60;d.fuel--}if(d.fuel<=0){lit=false;d.fb=0}}d.lit=lit?1:0}
+    else if(ty==='fm_sprinkler'){if(d.on===undefined)d.on=1;d.acc=(+d.acc||0)+h;const k=Math.floor(d.acc/4);if(k<1)continue;d.acc-=k*4;
+      if(d.on===0){d.fst='off';continue}const pw=fmPower(d);if(pw===false){d.fst='no power';continue}const b=fmBarrelNear(d.x,d.z,6);if(!b){d.fst='no water (barrel)';continue}
+      const ids=FM.plants.filter(p=>p.w<92&&dist2(p.x,p.z,d.x,d.z)<4&&Math.abs(p.y-d.y)<2).map(p=>p.id);if(!ids.length){d.fst='standing by';continue}
+      const n=Math.min(k,Math.floor(b.wl/.15),40);if(n<1){d.fst='no water (barrel)';continue}b.wl=Math.max(0,b.wl-n*.15);d.fst='watering';
+      fmAct({a:'water',ids:ids.slice(0,40),amt:Math.min(100,n*8)});if(dist2(d.x,d.z,P.x,P.z)<35){burst(new V3(d.x,d.y+.85,d.z),['#cfe8ff','#a8d0f0','#ffffff'],14,3,1.6,7,.6);sfx('splash',.25,d)}}}}
+function fmDepVis(){const now=performance.now();if(now-FM.depVisT<400)return;FM.depVisT=now;fmMats();
+  for(const d of deps){if(!FM_DEPT[d.type]||!d.obj)continue;const u=d.obj.userData;
+    if(u.soil){const e=fmEntryOf(d);const L=fmPlantsIn(e);const wet=L.length?L.reduce((a,p)=>a+p.w,0)/L.length>35:false;const m=wet?FMM.soilWet:FMM.soilDry;if(u.soil.material!==m)u.soil.material=m}
+    if(u.gauge){const f=clamp((+d.wl||0)/FM_BARREL,0,1);u.gauge.scale.y=Math.max(.01,.85*f);u.gauge.position.y=.08+.85*f/2}
+    if(u.panel){const m=d.lit?FMM.lampOn:FMM.lampOff;if(u.panel.material!==m)u.panel.material=m;if(u.glow)u.glow.visible=!!d.lit}}}
+
+/* ---------- held-item actions ---------- */
+function fmAimPlanter(a){if(!a||!a.kind)return null;if(a.kind==='dep'&&a.e&&FM_PL[a.e.type])return fmEntryOf(a.e);if(a.kind==='fm_rpl')return a.e;if(a.kind==='fm_plant'&&a.e)return fmPlanterOf(a.e);return null}
+function fmTargets(a){if(!a||!a.kind)return null;const pl=fmAimPlanter(a);if(pl)return{ids:fmPlantsIn(pl).map(p=>p.id),pl,label:'the planter'};
+  if(a.kind==='fm_plant'&&a.e)return{ids:[a.e.id],label:'the '+FM_SP[a.e.sp].n.toLowerCase()};
+  if(a.kind==='terrain'&&a.point){const L=FM.plants.filter(p=>p.gr==='D'&&dist2(p.x,p.z,a.point.x,a.point.z)<1.2);if(L.length)return{ids:L.map(p=>p.id),label:'the crop'}}return null}
+function fmPlantFrom(seedId,genes,pl,pt){const sp=ITEMS[seedId]&&ITEMS[seedId].fmSeed;if(!sp||!has(seedId))return'No seeds';let pos,gr;
+  if(pl){pos=fmFreeSlot(pl,pt);if(!pos)return'This planter is full';gr=FM_PL[pl.type].gr}
+  else{const bad=fmDirtOK(pt);if(bad)return bad;pos={x:pt.x,y:groundH(pt.x,pt.z),z:pt.z};gr='D'}
+  const g=fmSeedTake(seedId,genes||fmSelGenes(seedId));if(!g)return'No seeds';fmAct({a:'plant',sp,g,x:+pos.x.toFixed(3),y:+pos.y.toFixed(3),z:+pos.z.toFixed(3),gr});
+  burst(new V3(pos.x,pos.y+.05,pos.z),CHIP.dirt,6,1.2,1);sfx('pick',.5);updateHotbar();
+  if(gr==='D')tip('fm_dirt','Planted in open ground','Crops in open ground grow slower, drink more and give only <b>60%</b> of the harvest. A <b>Planter Box</b> is better.');
+  else tip('fm_plant','Planted','Water it (Water Jug: fill at the lake, left click the planter), give it light and wait. Look at the crop to see its stage, water, light and <b>genes</b>.');return null}
+function fmUseSeed(id){if(P.cd>0)return;P.cd=.35;mouseL=false;let a=null;try{a=aim(4.5)}catch(e){a=null}if(!a||!a.kind){feedMsg('Look at a planter or open ground');return}
+  const pl=fmAimPlanter(a);if(!pl&&a.kind!=='terrain'){feedMsg('Plant in a planter or on open ground');return}startAnim('place',.3);const r=fmPlantFrom(id,null,pl,a.point);if(r)feedMsg(r)}
+function fmSeedCycle(id){const v=fmVariants(id);if(v.length<2){feedMsg(v.length?'All your '+ITEMS[id].n+' have genes '+v[0].g:'No seeds');return}const cur=fmSelGenes(id);const i=v.findIndex(x=>x.g===cur);const nx=v[(i+1)%v.length];FM.sel[id]=nx.g;feedMsg(`Planting ${ITEMS[id].n}: ${nx.g} (×${nx.n}) · ${fmGSum(nx.g)}`);sfx('click',.4)}
+function fmFresh(a){if(!a)return false;if(a.kind==='water'&&a.point)return inLake(a.point.x,a.point.z,30)?'fresh':'salt';if(a.kind==='df_water')return'fresh';return false}
+function fmUseJug(){if(P.cd>0)return;P.cd=.6;mouseL=false;let a=null;try{a=aim(4.5)}catch(e){a=null}if(!a||!a.kind){feedMsg('Look at water, a barrel or your crops');return}
+  if(!(P.fmJug>=0))P.fmJug=0;const fw=fmFresh(a);
+  if(fw==='salt'){feedMsg('Salt water would kill your crops. Fill up at the lake.');return}
+  if(fw==='fresh'){P.fmJug=FM_JUG;sfx('splash',.5);startAnim('use',.5);feedMsg(`Water Jug filled (${FM_JUG} L)`);updateHotbar();return}
+  if(a.kind==='dep'&&a.e&&a.e.type==='fm_barrel'){const d=a.e;const n=Math.min(FM_JUG-P.fmJug,+d.wl||0);if(n<=.01){feedMsg(d.wl>0?'Your jug is full':'The barrel is empty');return}d.wl-=n;P.fmJug+=n;sfx('splash',.4);feedMsg(`Filled ${n.toFixed(1)} L from the barrel`);updateHotbar();return}
+  const T=fmTargets(a);if(!T){feedMsg('Pour it on a planter or a crop');return}if(P.fmJug<1){feedMsg('Your jug is empty. Fill it at the lake or a Rain Barrel.');return}if(!T.ids.length){feedMsg('Nothing planted there yet');return}
+  P.fmJug=Math.max(0,P.fmJug-1);fmAct({a:'water',ids:T.ids,amt:T.pl?45:60});startAnim('use',.5);sfx('splash',.5);burst(a.point,['#cfe8ff','#a8d0f0'],12,1.5,.6);feedMsg(`Watered ${T.label} (+${T.pl?45:60}%) · jug ${P.fmJug.toFixed(1)} L`);updateHotbar();
+  tip('fm_water','Watering','One litre waters a whole planter. Crops below 40% water slow down; dry crops stop growing and wilt. Rain waters crops that are not under a roof.')}
+function fmJugSecondary(){if(P.cd>0)return;P.cd=.6;if(!(P.fmJug>=0))P.fmJug=0;let a=null;try{a=aim(4.5)}catch(e){a=null}
+  if(a&&a.kind==='dep'&&a.e&&a.e.type==='fm_barrel'){const d=a.e;const n=Math.min(P.fmJug,FM_BARREL-(+d.wl||0));if(n<=.01){feedMsg(P.fmJug>0?'The barrel is full':'Your jug is empty');return}d.wl=(+d.wl||0)+n;P.fmJug-=n;sfx('splash',.4);feedMsg(`Poured ${n.toFixed(1)} L into the barrel`);updateHotbar();return}
+  if(P.fmJug<1){feedMsg('Your jug is empty');return}P.fmJug-=1;P.hyd=Math.min(250,P.hyd+40);S.drank=true;startAnim('eat',.8);sfx('splash',.3);feedMsg(`+40 hydration · jug ${P.fmJug.toFixed(1)} L`);updateHotbar()}
+function fmUseFert(){if(P.cd>0)return;P.cd=.5;mouseL=false;let a=null;try{a=aim(4.5)}catch(e){a=null}const T=fmTargets(a);if(!T||!T.ids.length){feedMsg('Use it on a planter or a crop');return}if(!has('fertilizer'))return;
+  take('fertilizer',1);fmAct({a:'fert',ids:T.ids});startAnim('use',.5);sfx('thud',.4);if(a&&a.point)burst(a.point,['#3a2a1a','#5a4a2a'],10,1.2,.8);feedMsg(`Fertilized ${T.label}: +40% growth for a while, +25% harvest`)}
+for(const id of FM_SEEDS){ITEMS[id].onUse=fmUseSeed;ITEMS[id].onSecondary=fmSeedCycle}
+ITEMS.water_jug.onUse=fmUseJug;ITEMS.water_jug.onSecondary=fmJugSecondary;ITEMS.fertilizer.onUse=fmUseFert;
+{const _h=hintFor;hintFor=function(id){try{const it=ITEMS[id];if(it&&it.fmSeed){const g=fmSelGenes(id);return `Left click a planter or open ground to plant · right click: next gene variant · planting ${g||'—'}`}
+  if(id==='water_jug')return `Left click: fill at fresh water / pour on crops · right click: drink · ${(+P.fmJug||0).toFixed(1)} / ${FM_JUG} L`;
+  if(id==='fertilizer')return'Left click a planter or crop: +40% growth, +25% harvest'}catch(e){}return _h.apply(this,arguments)}}
+
+/* ---------- aim / interact ---------- */
+AIM_EXT.push((o,d,maxT,consider)=>{if(!FM.plants.length&&!FM.pl.length)return;const lim=maxT+2;
+  for(const p of FM.plants){if(Math.abs(p.x-o.x)>lim||Math.abs(p.z-o.z)>lim)continue;const sp=FM_SP[p.sp];const h=Math.max(.15,sp.h*(p.st===0?.12:p.st===1?.45:1));consider(rayCyl(o,d,p.x,p.z,p.st<=1?.18:.32,p.y,p.y+h,maxT),{kind:'fm_plant',e:p})}
+  for(const e of FM.pl){if(e.own||Math.abs(e.x-o.x)>lim+1.5||Math.abs(e.z-o.z)>lim+1.5)continue;const sz=DEPS[e.type].size,hf=Math.max(sz[0],sz[2])/2;consider(rayBox(o,d,{minx:e.x-hf,maxx:e.x+hf,miny:e.y,maxy:e.y+sz[1],minz:e.z-hf,maxz:e.z+hf},maxT),{kind:'fm_rpl',e})}});
+INTERACT_EXT.push(a=>{if(!a||!a.kind)return null;
+  if(a.kind==='fm_plant'&&a.e){FM.look={p:a.e};return{kind:'fm_plant',e:a.e}}
+  if(a.kind==='fm_rpl'&&a.e){FM.look={pl:a.e};return{kind:'fm_rpl',e:a.e}}
+  if(a.kind==='dep'&&a.e&&FM_DEPT[a.e.type]){FM.lookDep=a.e;if(FM_PL[a.e.type])FM.look={pl:fmEntryOf(a.e)};return a.e.type==='fm_fence'?null:{kind:a.e.type,e:a.e}}
+  if(a.kind==='ent'&&a.e&&a.e.fmw)return a.e.amt>0?{kind:a.e.t,e:a.e}:null;
+  if(a.kind==='terrain'&&a.point){const h=fmHold();if(h&&ITEMS[h]&&ITEMS[h].fmSeed&&!fmDirtOK(a.point))return{kind:'fm_dirt',e:a.point}}return null});
+INTERACT_DO.fm_plant=t=>{const p=t.e;if(p.st>=3)fmAct({a:'harvest',id:p.id});else fmOpenUi({kind:'plant',id:p.id})};
+INTERACT_DO.fm_rpl=t=>fmOpenUi({kind:'planter',e:t.e});
+INTERACT_DO.fm_dirt=t=>{const h=fmHold();const r=fmPlantFrom(h,null,null,t.e);if(r)feedMsg(r)};
+for(const k in FM_WILDI)INTERACT_DO['fmw_'+k]=t=>fmPickWild(t.e);
+for(const k in FM_DEPT)if(k!=='fm_fence')INTERACT_DO[k]=t=>{if(FM_PL[k])fmOpenUi({kind:'planter',e:fmEntryOf(t.e)});else{FM.ui=null;openDepPanel(t.e)}};
+HIT_EXT.fm_plant=(a)=>{burst(a.point,['#5a8a3a','#7aa04a'],5,1.2,1);sfx('thud',.25);return true};
+HIT_EXT.fm_rpl=(a)=>{sfx('thud',.4);burst(a.point,CHIP.build,5,1.5,1.2);return true};
+{const _int=interact;interact=function(){let t=null;try{t=P&&P.alive?interactTarget():null}catch(e){t=null}const r=_int.apply(this,arguments);
+  try{if(t&&(t.kind==='hemp'||t.kind==='corn')&&Math.random()<.4){fmGainSeeds(FM_SP[t.kind].seed,RI(1,2));tip('fm_seeds','Seeds','Wild plants sometimes drop <b>seeds</b>. Craft a <b>Planter Box</b> (Farming) and grow your own food. Every seed carries <b>genes</b>; see the Field Guide (G).')}}catch(e){fmErr('interact',e)}return r}}
+
+/* ---------- INFO card for crops ---------- */
+function fmEnvLocal(p){if(p._envT===undefined||performance.now()-p._envT>1500)fmEnv(p,fmLamps(),fmProtectors());return p}
+function fmCardT(){const p=FM.look&&FM.look.p;if(!p)return'Crop';return FM_SP[p.sp].n+' · '+FM_STN[p.st]}
+function fmCardD(){const p=FM.look&&FM.look.p;if(!p)return'';const nx=p.st<=3?FM_STN[p.st+1]:p.st===4?'Dying':'gone';
+  return `Genes ${fmGHtml(p.g)}${p.cb?' <span style="color:#9fc6e8">(crossbred)</span>':''}<br><span style="color:#cfc8b8">${fmGSum(p.g)}</span><br>`+(p.st>=3?`<b>E</b> to harvest${p.st===3?' (half yield; wait for Ripe)':''}`:`${Math.round(p.pr*100)}% to ${nx} · <b>E</b> for details`)}
+function fmBarH(v,c){return `<span style="display:inline-block;width:64px;height:7px;background:rgba(255,255,255,.12);vertical-align:middle;margin-right:6px"><span style="display:block;height:100%;width:${clamp(v,0,100)}%;background:${c}"></span></span>`}
+function fmCardRows(){const p=FM.look&&FM.look.p;if(!p||!S)return[];fmEnvLocal(p);const r=fmRates(p,S.time);const y=fmYield(Object.assign({},p,{st:4}));
+  const wc=p.w>=40?'#6ab0e8':p.w>=15?'#d8b24a':'#e0624d';const lt=p._lm>=1?'Grow lamp':p._cv?'Covered (dark)':r.sun>.5?'Sunlight':r.sun>.05?'Dim':'Night (slow)';
+  return[['Water',fmBarH(p.w,wc)+Math.round(p.w)+'%'+(p.w<15?' — thirsty!':'')],['Health',fmBarH(p.hp,p.hp>60?'#71a83a':'#e0624d')+Math.round(p.hp)+'%'],
+   ['Light',lt+' · '+Math.round(r.lf*100)+'%'],['Air',Math.round(r.tA)+'°C · '+Math.round(r.tf*100)+'%'],['Ground',FM_GR[p.gr].n+(p.fe>0?' · fertilized':'')],
+   ['Growth','×'+r.rate.toFixed(2)+(p._pt?'':' · <span style="color:#e0a24a">unprotected</span>')],['Ripe yield',`${y.items} ${ITEMS[y.out].n} + ${y.seeds} seed${y.seeds>1?'s':''}`]]}
+// runs at the start of updateHud: on the frames where the core recomputes prompt + card (hudT%3===0), compare the crop
+// looked at last time with its current state and force the card to re-render when it changed; then clear the look so
+// INTERACT_EXT sets it fresh during this frame's interactTarget()
+onHook('hud',()=>{try{if(typeof hudT!=='undefined'&&hudT%3!==0)return;const L=FM.look;let sig='';if(L&&L.p){const p=L.p;sig=p.id+':'+p.st+':'+Math.round(p.pr*20)+':'+Math.round(p.w/5)+':'+Math.round(p.hp/5)+':'+p.g+':'+(p.fe>0?1:0)+':'+(FM.plants.includes(p)?1:0)}
+  if(sig!==FM.lookSig){FM.lookSig=sig;try{lastInfo=''}catch(e){}}if(!fmPanelOpen())FM.look=null}catch(e){}});
+
+/* ---------- panels ---------- */
+function fmPanelOpen(){try{return !!FM.ui&&!$('#panel').classList.contains('hidden')}catch(e){return false}}
+function fmOpenUi(u){FM.ui=u;curDep=null;fmRenderUi()}
+function fmUiRefresh(force){if(fmPanelOpen()&&(force||true))fmRenderUi(true)}
+function fmPlantRow(p,btn){const y=p.st>=3?fmYield(p):null;
+  return `<div style="display:grid;grid-template-columns:1.2fr 1fr 1fr 1.3fr auto;gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.06)"><div><b>${FM_SP[p.sp].n}</b><br><span class="lab">${FM_STN[p.st]}${p.st<=3?' '+Math.round(p.pr*100)+'%':''}</span></div>
+   <div>${fmBarH(p.w,p.w>=40?'#6ab0e8':p.w>=15?'#d8b24a':'#e0624d')}<br><span class="lab">water ${Math.round(p.w)}%</span></div><div>${fmBarH(p.hp,p.hp>60?'#71a83a':'#e0624d')}<br><span class="lab">health ${Math.round(p.hp)}%</span></div>
+   <div>${fmGHtml(p.g)}<br><span class="lab">${p.fe>0?'fertilized':''}</span></div><div>${btn?(p.st>=3?`<button class="btn sm" onclick="fmUiHarvest(${p.id})">Harvest ${y.items}</button>`:`<button class="btn sm gray" onclick="fmUiPull(${p.id})">Pull up</button>`):''}</div></div>`}
+function fmSeedPicker(){const rows=[];for(const id of FM_SEEDS){if(!has(id))continue;for(const v of fmVariants(id))rows.push(`<button class="btn sm" style="margin:2px" onclick="fmUiPlant('${id}','${v.g}')" title="${fmEsc(fmGSum(v.g))}">${ITEMS[id].n} ${v.g} ×${v.n}</button>`)}
+  return rows.length?rows.join(''):'<span class="lab">No seeds. Pick wild hemp, corn, pumpkins, berries, potatoes or bitterleaf, or search crates.</span>'}
+function fmRenderUi(){const u=FM.ui;if(!u)return;let h='';
+  if(u.kind==='planter'){const e=u.e;const L=fmPlantsIn(e);const T=FM_PL[e.type];const ripe=L.filter(p=>p.st>=3).length;
+    h+=`<div class="kv"><span>Slots</span><div>${L.length} / ${T.slots.length} planted${e.own?'':' · a friend\'s planter'}</div><span>Water Jug</span><div>${has('water_jug')?(+P.fmJug||0).toFixed(1)+' / '+FM_JUG+' L':'none (craft one under Farming)'}</div><span>Fertilizer</span><div>${P.inv.fertilizer||0}</div></div>`;
+    h+=`<div class="actions"><button class="btn" ${has('water_jug')&&P.fmJug>=1&&L.length?'':'disabled'} onclick="fmUiWater()">Water (1 L)</button><button class="btn" ${has('fertilizer')&&L.length?'':'disabled'} onclick="fmUiFert()">Fertilize</button><button class="btn" ${ripe?'':'disabled'} onclick="fmUiHarvestAll()">Harvest all (${ripe})</button></div>`;
+    h+=`<div class="sec" style="margin-top:10px">Crops</div>`+(L.length?L.map(p=>fmPlantRow(p,true)).join(''):'<span class="lab">Nothing planted yet.</span>');
+    if(L.length<T.slots.length)h+=`<div class="sec" style="margin-top:12px">Plant a seed</div><div>${fmSeedPicker()}</div>`;
+    h+=`<p style="color:var(--dim);font-size:12px;margin-top:10px">Crossbreeding: when a crop turns Mature, each gene slot can be overwritten by the strongest matching gene of already-Mature neighbours of the same kind within 1.6 m (good 0.6, bad 1.0 each). Plant two good parents first, then the seed to improve between them once they are Mature.</p>`;
+    openPanel(e.type==='fm_planter_l'?'Large Planter Box':'Small Planter Box',h);return}
+  if(u.kind==='plant'){const p=FM.plants.find(q=>q.id===u.id);if(!p){openPanel('Crop','<span class="lab">This crop is gone.</span>');return}FM.look={p};
+    h+=fmPlantRow(p,true)+'<div class="kv" style="margin-top:8px">'+fmCardRows().map(r=>`<span>${r[0]}</span><div>${r[1]}</div>`).join('')+'</div>';
+    h+=`<div class="sec" style="margin-top:10px">Genes</div><div>${p.g.split('').map(c=>`<span style="margin-right:10px">${fmGHtml(c)} ${FM_GN[c].n}: ${FM_GN[c].d}</span>`).join('<br>')}</div>`;
+    openPanel(FM_SP[p.sp].n+' · '+FM_STN[p.st],h);return}}
+function fmUiPl(){const u=FM.ui;return u&&u.kind==='planter'?u.e:null}
+function fmUiPlant(id,g){const e=fmUiPl();if(!e)return;const r=fmPlantFrom(id,g,e,null);if(r)feedMsg(r);setTimeout(()=>fmUiRefresh(),60)}
+function fmUiWater(){const e=fmUiPl();if(!e||!(P.fmJug>=1))return;const ids=fmPlantsIn(e).map(p=>p.id);if(!ids.length)return;P.fmJug-=1;fmAct({a:'water',ids,amt:45});sfx('splash',.5);updateHotbar();fmUiRefresh()}
+function fmUiFert(){const e=fmUiPl();if(!e||!has('fertilizer'))return;const ids=fmPlantsIn(e).map(p=>p.id);if(!ids.length)return;take('fertilizer',1);fmAct({a:'fert',ids});sfx('thud',.4);fmUiRefresh()}
+function fmUiHarvest(id){fmAct({a:'harvest',id});setTimeout(()=>fmUiRefresh(),60)}
+function fmUiHarvestAll(){const e=fmUiPl();if(!e)return;for(const p of fmPlantsIn(e))if(p.st>=3)fmAct({a:'harvest',id:p.id});setTimeout(()=>fmUiRefresh(),60)}
+function fmUiPull(id){fmAct({a:'remove',id});setTimeout(()=>fmUiRefresh(),60)}
+// own deployables through the core dep panel
+function fmWaterSrc(){if(has('water_jug')&&P.fmJug>=1)return{t:'jug'};const b=fmBarrelNear(P.x,P.z,8);if(b&&b.wl>=1)return{t:'barrel',b};return null}
+function fmCookBlock(r,fire){if(fire&&!r.fire)return'Needs a Camp Kitchen';for(const [k,v] of Object.entries(r.cost))if(!has(k,v))return'Missing '+ITEMS[k].n;if(!has('wood',r.wood||0))return'Needs '+r.wood+' wood';if(r.water&&!fmWaterSrc())return'Needs 1 L water (jug or barrel)';return null}
+function fmCookHtml(fire){return FM_COOK.filter(r=>!fire||r.fire).map(r=>{const it=ITEMS[r.id];const blk=fmCookBlock(r,fire);const cost=Object.entries(r.cost).map(([k,v])=>`<span class="${has(k,v)?'':'no'}">${v} ${ITEMS[k].n}</span>`).concat([`<span class="${has('wood',r.wood)?'':'no'}">${r.wood} Wood</span>`]).concat(r.water?[`<span class="${fmWaterSrc()?'':'no'}">1 L water</span>`]:[]).join(' · ');
+  return `<div class="recipe ${blk?'dim':''}" style="display:flex;gap:8px;align-items:center;margin:4px 0"><div style="flex:1"><b>${it.n}${r.n>1?' ×'+r.n:''}</b><br><small>${blk?`<span class="warn">${blk}</span>`:fmEsc(it.u)}</small><br><small>${cost}</small></div><button class="btn sm" ${blk?'disabled':''} onclick="fmCook('${r.id}')">Cook</button></div>`}).join('')}
+function fmCook(id){const r=FM_COOK.find(x=>x.id===id);if(!r)return;const fire=!(curDep&&curDep.type==='fm_kitchen');if(fmCookBlock(r,fire))return;
+  const ws=r.water?fmWaterSrc():null;pay(r.cost);take('wood',r.wood);if(ws){if(ws.t==='jug'){P.fmJug-=1;updateHotbar()}else ws.b.wl-=1}gain(r.id,r.n);sfx('thud',.4);
+  if(curDep)burst(new V3(curDep.x,curDep.y+1.1,curDep.z),['#e8e8e8','#cfcfcf','#ffffff'],8,.6,1.6,-1,1.2);
+  tip('fm_cook','Cooked meals','Farm dishes do more than fill you: tea cures poison, stews warm you or refill stamina, pies slow hunger or thirst. Select a dish and left click to eat.');renderDepPanel()}
+function fmDepPanel(d){const st=d.store||(d.store={});
+  if(d.type==='fm_barrel'){const w=+d.wl||0;openPanel('Rain Barrel',`<div class="kv"><span>Water</span><div>${fmBarH(w/FM_BARREL*100,'#6ab0e8')}${w.toFixed(1)} / ${FM_BARREL} L</div><span>Your jug</span><div>${has('water_jug')?(+P.fmJug||0).toFixed(1)+' / '+FM_JUG+' L':'none'}</div><span>Rain</span><div>${fmRain()>.1?(d._cv?'Raining, but something covers the barrel':'Collecting rain'):'Dry weather'}</div></div>
+    <div class="actions"><button class="btn" ${has('water_jug')&&w>=.1&&P.fmJug<FM_JUG?'':'disabled'} onclick="fmBarrel('fill')">Fill jug</button><button class="btn" ${has('water_jug')&&P.fmJug>0&&w<FM_BARREL?'':'disabled'} onclick="fmBarrel('pour')">Pour jug in</button><button class="btn gray" ${w>=1?'':'disabled'} onclick="fmBarrel('drink')">Drink 1 L</button></div>
+    <p style="color:var(--dim);font-size:13px">Sprinklers within 6 m draw 0.15 L per watering. Rain only fills a barrel under the open sky.</p>`);return}
+  if(d.type==='fm_composter'){const items=Object.entries(st).filter(([k,v])=>v>0);const pts=items.reduce((a,[k,v])=>a+(FM_COMP[k]||0)*v,0)+(+d.cp||0);
+    const mine=Object.keys(FM_COMP).filter(k=>has(k)&&k!=='plant_waste');openPanel('Composter',`<div class="kv"><span>In the bin</span><div>${items.length?items.map(([k,v])=>`${v} ${ITEMS[k].n}`).join(', '):'Empty'}</div><span>Compost</span><div>${fmBarH(((+d.cp||0)%4)/4*100,'#8a6a3a')}${(+d.cp||0).toFixed(1)} / 4 points · ${pts.toFixed(1)} points to come</div><span>Ready</span><div><b>${d.fzr|0}</b> Fertilizer</div></div>
+    <div class="actions"><button class="btn" ${has('plant_waste')?'':'disabled'} onclick="fmCompost('add')">Add Plant Scraps (${P.inv.plant_waste||0})</button><button class="btn gray" ${mine.length?'':'disabled'} onclick="fmCompost('addall')">Add produce too (${mine.map(k=>P.inv[k]+' '+ITEMS[k].n).join(', ')||'none'})</button><button class="btn" ${d.fzr>0?'':'disabled'} onclick="fmCompost('take')">Take fertilizer (${d.fzr|0})</button></div>
+    <p style="color:var(--dim);font-size:13px">Breaks down one item every 15 seconds. Plant Scraps 1 point · pumpkin 2 · corn, potato 1 · berries, bitterleaf, mushrooms ½. Food you put in is gone for good.</p>`);return}
+  if(d.type==='fm_sprinkler'){const b=fmBarrelNear(d.x,d.z,6);const pw=fmPower(d);openPanel('Sprinkler',`<div class="kv"><span>Status</span><div>${fmSprStatus(d)}</div><span>Barrel</span><div>${b?(+b.wl).toFixed(1)+' L in the nearest barrel':'No Rain Barrel with water within 6 m'}</div><span>Power</span><div>${pw===null?'Gravity-fed (no power grid on this island)':pw?'Powered':'<span class="warn">Not powered</span>'}</div><span>Crops in reach</span><div>${FM.plants.filter(p=>dist2(p.x,p.z,d.x,d.z)<4).length}</div></div>
+    <div class="actions"><button class="btn" onclick="fmToggle()">${d.on===0?'Turn on':'Turn off'}</button></div>`);return}
+  if(d.type==='fm_lamp'){const pw=fmPower(d);openPanel('Grow Lamp',`<div class="kv"><span>State</span><div>${d.lit?'<span class="good">LIT</span>':d.on===0?'Switched off':'Idle (waits for dark)'}</div><span>${pw===null?'Fuel':'Power'}</span><div>${pw===null?(d.fuel|0)+' Low Grade Fuel (1 per minute lit)':pw?'Powered':'<span class="warn">Not powered</span>'}</div><span>Crops lit</span><div>${FM.plants.filter(p=>dist2(p.x,p.z,d.x,d.z)<4.5).length} within 4.5 m</div></div>
+    <div class="actions"><button class="btn" onclick="fmToggle()">${d.on===0?'Turn on':'Turn off'}</button>${pw===null?`<button class="btn" ${has('lgf')?'':'disabled'} onclick="fmLampFuel()">Add fuel (up to 20)</button>`:''}</div>`);return}
+  if(d.type==='fm_kitchen'){openPanel('Camp Kitchen',`<div class="kv"><span>Wood</span><div>${P.inv.wood||0}</div><span>Water</span><div>${has('water_jug')?(+P.fmJug||0).toFixed(1)+' L in your jug':'no jug'}${fmBarrelNear(P.x,P.z,8)?' · Rain Barrel nearby':''}</div></div><div class="sec" style="margin-top:8px">Recipes</div>${fmCookHtml(false)}`);return}}
+function fmBarrel(a){const d=curDep;if(!d||d.type!=='fm_barrel')return;if(!(P.fmJug>=0))P.fmJug=0;const w=+d.wl||0;
+  if(a==='fill'){const n=Math.min(FM_JUG-P.fmJug,w);d.wl=w-n;P.fmJug+=n}else if(a==='pour'){const n=Math.min(P.fmJug,FM_BARREL-w);d.wl=w+n;P.fmJug-=n}else if(a==='drink'&&w>=1){d.wl=w-1;P.hyd=Math.min(250,P.hyd+40);S.drank=true;feedMsg('+40 hydration')}
+  sfx('splash',.4);updateHotbar();renderDepPanel()}
+function fmCompost(a){const d=curDep;if(!d||d.type!=='fm_composter')return;const st=d.store||(d.store={});
+  if(a==='add'||a==='addall'){for(const k of Object.keys(FM_COMP)){if(a==='add'&&k!=='plant_waste')continue;const n=P.inv[k]||0;if(!n)continue;take(k,n);feed(k,-n);st[k]=(st[k]||0)+n}sfx('thud',.4)}
+  else if(a==='take'&&d.fzr>0){gain('fertilizer',d.fzr|0);d.fzr=0}renderDepPanel()}
+function fmToggle(){const d=curDep;if(!d)return;d.on=d.on===0?1:0;sfx('click',.5);renderDepPanel()}
+function fmLampFuel(){const d=curDep;if(!d||d.type!=='fm_lamp')return;const n=Math.min(20,P.inv.lgf||0);if(!n)return;take('lgf',n);feed('lgf',-n);d.fuel=(d.fuel|0)+n;sfx('pick');renderDepPanel()}
+{const _rdp=renderDepPanel;renderDepPanel=function(){const d=curDep;if(d&&FM_DEPT[d.type]){FM.ui=null;try{fmDepPanel(d)}catch(e){fmErr('panel',e)}return}const r=_rdp.apply(this,arguments);
+  try{if(d&&d.type==='campfire'&&P){const pb=$('#panelBody');if(pb&&pb.insertAdjacentHTML)pb.insertAdjacentHTML('beforeend',`<div class="sec" style="margin-top:12px">Farm recipes</div>${fmCookHtml(true)}<p style="color:var(--dim);font-size:12px">Stews and pies need a Camp Kitchen (Farming).</p>`)}}catch(e){fmErr('campfire',e)}return r}}
+
+/* ---------- eating effects, buffs ---------- */
+function fmBuff(k){return P&&P.fmBuff&&S&&(P.fmBuff[k]||0)>S.time}
+function fmApplyFx(id,fx){const msg=[];if(!P.fmBuff)P.fmBuff={};
+  if(fx.regen){P.regen=(P.regen||0)+fx.regen}
+  if(fx.cure&&(P.poison>0)){P.poison=0;msg.push('sickness cured')}else if(fx.cure)msg.push('stomach settled');
+  if(fx.pois&&P.poison>0){P.poison=Math.max(0,P.poison-fx.pois);msg.push('a little less sick')}
+  if(fx.rad&&P.rad>0){P.rad=Math.max(0,P.rad-fx.rad);msg.push('-'+fx.rad+' radiation')}
+  for(const [k,n] of [['warm','WARM'],['stam','ENERGISED'],['fed','WELL FED'],['quench','QUENCHED']])if(fx[k]){P.fmBuff[k]=Math.max(P.fmBuff[k]||0,S.time)+fx[k];msg.push(n+' '+Math.round(fx[k]/60)+' min')}
+  if(msg.length)fmToast(ITEMS[id].n+': '+msg.join(' · '))}
+{const _eat=eat;eat=function(id){const it=ITEMS[id];const n0=P&&P.inv?(P.inv[id]||0):0;const r=_eat.apply(this,arguments);try{if(it&&it.fmfx&&P&&(P.inv[id]||0)<n0)fmApplyFx(id,it.fmfx)}catch(e){fmErr('eat',e)}return r}}
+{const _w=warmth;warmth=function(){return _w.apply(this,arguments)+(fmBuff('warm')?6:0)}}
+onHook('playerTick',dt=>{if(!P||!P.fmBuff)return;if(fmBuff('stam')&&P.stam>=0&&P.stam<100)P.stam=Math.min(100,P.stam+8*dt);
+  if(fmBuff('fed'))P.cal=Math.min(500,P.cal+.088*dt);if(fmBuff('quench'))P.hyd=Math.min(250,P.hyd+.128*dt)});
+onHook('status',o=>{try{if(!P||!P.fmBuff||!S)return;const L=[['warm','WARM','#ffb070'],['stam','ENERGISED','#9fe08a'],['fed','WELL FED','#e8c86a'],['quench','QUENCHED','#7fd0ff']];
+  for(const [k,n,c] of L)if(fmBuff(k))o.push(`<span style="color:${c}">${n} ${Math.ceil((P.fmBuff[k]-S.time)/60)}m</span>`)}catch(e){}});
+
+/* ---------- loot, hotbar ---------- */
+if(typeof rollLoot==='function'){try{const _rl=rollLoot;rollLoot=function(kind,mult){const r=_rl.apply(this,arguments);
+  try{if(r&&typeof r==='object'){const ch={crate:.22,barrel:.12,cabinet:.18,trunk:.15,toolbox:.08,town:.15,infected:.08,airdrop:.35}[kind]||0;if(Math.random()<ch){const id=pick(FM_SEEDS);r[id]=(r[id]||0)+RI(1,3)}}}catch(e){}return r}}catch(e){}}
+else{const _lc=lootCrate;lootCrate=function(){const r=_lc.apply(this,arguments);if(Math.random()<.22)fmGainSeeds(pick(FM_SEEDS),RI(1,3));return r}}
+{const _g=gain;gain=function(id,n,silent){const it=ITEMS[id];if(!P||!P.hot||!it||!(FM_NOHOT.has(id)||it.fmSeed))return _g.apply(this,arguments);
+  const before=P.hot.slice();const seedIn=before.some(h=>h&&ITEMS[h]&&ITEMS[h].fmSeed);const r=_g.apply(this,arguments);let ch=false;
+  for(let i=0;i<P.hot.length;i++)if(P.hot[i]===id&&before[i]!==id&&(FM_NOHOT.has(id)||seedIn)){P.hot[i]=before[i];ch=true}if(ch)updateHotbar();return r}}
+
+/* ---------- ticks ---------- */
+onHook('worldTick',dt=>{try{fmSim(dt);fmPests(dt);fmWildTick(dt);fmNetTick(dt)}catch(e){fmErr('worldTick',e)}});
+onHook('anyTick',dt=>{try{if(!S||!P)return;fmDepTick(dt);fmDepVis();FM.visT-=dt;if(FM.visDirty||FM.visT<=0){FM.visT=2;fmVis()}if(P.fmJug>0&&!has('water_jug'))P.fmJug=0;fmPlanters()}catch(e){fmErr('anyTick',e)}});
+onHook('newGame',seed=>{try{FM.plants=[];FM.nid=1;FM.lastT=null;FM.depT=null;FM.dirty=FM.visDirty=true;FM.pl=[];FM.plT=-1e9;FM.ui=null;FM.look=null;FM.sel={};
+  fmBuildVis();fmAttachVis();fmSpawnWild(seed||1);fmVis()}catch(e){fmErr('newGame',e)}});
+
+/* ---------- saves ---------- */
+onHook('saveState',w=>{try{w.ext.farm={v:1,nid:FM.nid,p:FM.plants.map(fmSnapArr)}}catch(e){fmErr('save',e)}});
+onHook('loadState',w=>{try{const x=w&&w.ext&&w.ext.farm;if(!x||!Array.isArray(x.p))return;const L=[];let mx=0;for(const a of x.p){const p=fmFromArr(a);if(p){L.push(p);mx=Math.max(mx,+p.id||0)}}
+  FM.plants=L;FM.nid=Math.max(+x.nid||1,mx+1);FM.lastT=null;FM.dirty=FM.visDirty=true}catch(e){fmErr('load',e)}});
+onHook('saveChar',ch=>{try{const sd={};for(const id of FM_SEEDS){const a=fmSeedSync(id);if(a.length)sd[id]=a.slice(0,400)}const bf={};if(P.fmBuff&&S)for(const k in P.fmBuff){const r=P.fmBuff[k]-S.time;if(r>0)bf[k]=Math.round(r)}
+  ch.ext.farm={sd,jug:+(+P.fmJug||0).toFixed(2),sel:Object.assign({},FM.sel),bf}}catch(e){fmErr('saveChar',e)}});
+onHook('loadChar',ch=>{try{const x=ch&&ch.ext&&ch.ext.farm;if(!x)return;P.fmSeeds={};for(const id of FM_SEEDS){const a=x.sd&&Array.isArray(x.sd[id])?x.sd[id].map(fmValidG):[];P.fmSeeds[id]=a;fmSeedSync(id)}
+  P.fmJug=clamp(+x.jug||0,0,FM_JUG);if(x.sel&&typeof x.sel==='object')for(const k in x.sel)if(ITEMS[k])FM.sel[k]=String(x.sel[k]);P.fmBuff={};if(x.bf)for(const k in x.bf)P.fmBuff[k]=S.time+(+x.bf[k]||0)}catch(e){fmErr('loadChar',e)}});
+
+/* ---------- public API ---------- */
+const FARM={plants:()=>FM.plants.map(p=>Object.assign({},p)),lightAt:(x,z,y)=>farmLightAt(x,z,y),yield:p=>fmYield(p),species:FM_SP,genes:FM_GN,state:FM};
+try{window.FARM=FARM;window.farmLightAt=farmLightAt}catch(e){}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
