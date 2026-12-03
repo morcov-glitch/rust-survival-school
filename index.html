@@ -21543,6 +21543,568 @@ onHook('newGame',()=>{PW.wires=[];PW.next=1;PW.ver++;PW.ns={};PW.rs={};PW.rn={};
  if(PW.localMesh){try{PW.localMesh.geometry.dispose()}catch(e){}PW.localMesh.geometry=new THREE.BufferGeometry();PW.localSig=''}for(const pl of PW_POOL){pl.tk=0;pl.k=0;pl.L.intensity=0}});
 onHook('craft',id=>{if(id&&PW_T[id]||id===PW_KEY_TOOL)tip('pw_craft','Electrical items','Place them like any deployable, then connect them with the <b>Wire Tool</b>. Lights hang from ceilings, wall lamps mount on walls, the electric door fits a doorway and the garage door an open foundation edge.')});
 
+/* ================= RAIDS: RAIDER CREWS AND INFECTED NESTS ================= */
+// Wave-5 module "raids".
+// · Raider crews: an original faction, the Cinder Dogs. Every few in-game days (RD_CFG.everyDays, scaled by the server's
+//   infected-density setting; never in the first 2 days, during a Red Moon or a story fight; SAV.cfg.raids===false turns
+//   them off) the host/solo picks one of the players' bases: bsBases() for its own, WL.rb / NET.builds for connected
+//   clients (offline owners and 'off:' placeholders are skipped). A radio intercept warns first (toast, compass marker,
+//   countdown of 3 in-game hours), then a crew of 3-6 armed raiders, scaled by the base's weakest grade and the loot
+//   stored in it, walks in from 110-150 m. Gunners take cover and shoot defenders (players, turrets, dogs, the infected:
+//   the core pickFoe/FOE_EXT), a breacher plants beeping charges on the weakest wall or door (explode() + walls-module
+//   piece damage), looters go through the breach and empty storage boxes (items really move into the raider and drop
+//   in his backpack when he dies), and the crew retreats when broken, done or out of charges.
+//   Raiders are ordinary core NPCs (npcs[], role 'raider', team 'rd', kits rd_rifle / rd_smg / rd_breach), so turrets,
+//   traps, the infected and the NPC snapshot treat them like any other human. Their AI runs in an updateNpcs wrapper.
+// · Infected nests: fixed sites (own seeded RNG, identical on every peer) in dark interiors: Saltreach warehouses,
+//   Ironvale and Vellmarch/Brinewick ground floors, Marrow Creek houses. Each has 3-4 pulsing growth pods (ents 'rd_pod',
+//   string ids, so generation ids never shift). Nests spawn infected at night while someone is near; pods take heavy
+//   damage from fire and explosives, little from bullets and melee, drop loot, regrow after 3 days and show on the map
+//   once discovered.
+// · Item: Breach Charge (rd_charge), looted from breachers or crafted (Raiding): LMB plants it on a wall, door or pod.
+// Net kinds: rd_st rd_msg rd_bk rd_ns rd_tr rd_xp (host->all/one) · rd_ph rd_req (client->host) · rd_lt / rd_ltr (host<->base
+//   owner loot) · rd_cv (planted-charge visual, relayed).  Saves: world.ext.raids {next,cnt,pend,nests}.
+// Public: RAIDS {cfg,state(),force(secs),nests(),setOn(b)} · rdDebug(cmd) (host/solo console helper).
+const RD_CFG={on:true,firstDays:2,everyDays:2.5,jitter:.3,warnHours:3,minPieces:4,crewMin:3,crewMax:6,spawnMin:110,spawnMax:150,
+  maxSiege:210,maxRaid:480,stacks:4,raw:220,blastR:4.5,blastDmg:130,fuse:7,regrowDays:3,podHp:260,nestCap:4,nestEvery:22,discoverR:24};
+const RD={raid:null,next:null,cnt:0,spawning:false,core:null,foeT:[],cvis:[],bub:[],nests:[],sites:null,built:false,cst:null,mkT:0,mkKey:'',
+  lookR:false,hudN:0,netT:0,nsDirty:false,nsT:0,nsFull:0,fireT:0,nestT:0,pend:null,pcN:0,bkT:0,beepT:0,reqT:0,mo:{x:0,z:0,blocked:0},trs:[],trI:0,
+  nmk:{},dying:null,lastLook:null,pulse:0};
+const RD_FAC='Cinder Dogs';
+const RD_KIT={rd_rifle:{shirt:'#4a3b30',pants:'#2f2c28',hat:'#a3401c',pack:'#3b3328',armor:'#5d564c'},
+  rd_smg:{shirt:'#3d3a36',pants:'#34302a',hat:'#b4561e',pack:'#4a3a2a',armor:false},
+  rd_breach:{shirt:'#5a4632',pants:'#2b2824',hat:'#c26a1e',pack:'#6a4a2a',armor:'#6b6156'}};
+KITS.rd_rifle={cloth:'#4a3b30',pants:'#2f2c28',hat:'#a3401c',range:30,name:'Scrap Rifle',armor:1};
+KITS.rd_smg={cloth:'#3d3a36',pants:'#34302a',hat:'#b4561e',range:18,name:'Rattle Gun'};
+KITS.rd_breach={cloth:'#5a4632',pants:'#2b2824',hat:'#c26a1e',range:12,name:'Slug Gun',armor:1};
+// per-shot numbers are tuned so a full crew in the open kills a player in ~6-8 s; cover, walls and armour buy far more
+const RD_W={rd_rifle:{n:'Scrap Rifle',dmg:13,cd:[1.1,1.6],mag:8,rel:2.8,acc:.7,fall:70,range:46,hp:120},
+  rd_smg:{n:'Rattle Gun',dmg:6,cd:[.12,.16],burst:[3,5],bcd:[1.5,2.3],mag:24,rel:2.6,acc:.5,fall:45,range:28,hp:110},
+  rd_breach:{n:'Slug Gun',dmg:22,cd:[1.4,1.9],mag:5,rel:3,acc:.62,fall:28,range:18,hp:150,sg:1}};
+const rdDmgMul=()=>{const d=rdDens();return d==='low'?.7:d==='high'?1:.85};
+const RD_BARK={
+  go:['Keep it tight, Dogs.','Smell that? Somebody\'s been hoarding.','Quiet now. Nobody shoots till I say.','Their walls, our stuff.'],
+  siege:['Light \'em up!','Covering!','Get the brick on that wall!','They\'re dug in like ticks.','Keep their heads down!'],
+  plant0:['Setting the brick!','Cover me, I\'m on the wall!'],
+  plant:['Charge set! Back, back!','Fire in the hole!','It\'s gonna pop!'],
+  loot:['We\'re in! Grab the shiny stuff!','Jackpot!','Bag it and go!'],
+  hurt:['I\'m hit!','Gah! Patch me later!','They got teeth!'],
+  down:['Dog down!','They dropped Rook!','Man down, keep firing!'],
+  inf:['Biters on the left!','Freaks! Burn \'em!','Infected, watch your back!'],
+  ret:['Scatter! Back to the yard!','Not worth it, fall back!','Pull out, pull out!']};
+const rdOK=()=>!!(S&&P);
+function rdDens(){try{if(typeof SAV!=='undefined'&&SAV&&SAV.cfg&&SAV.cfg.dens)return SAV.cfg.dens}catch(e){}return'normal'}
+function rdEnabled(){if(RD_CFG.on===false)return false;try{if(typeof SAV!=='undefined'&&SAV&&SAV.cfg&&SAV.cfg.raids===false)return false}catch(e){}return true}
+function rdSafe(x,z){try{return typeof safeZone==='function'&&!!safeZone(x,z)}catch(e){return false}}
+function rdPlayers(){const o=[];if(P&&P.alive)o.push(P);if(NET.role==='host')for(const r of remoteList())if(r&&!r.dead)o.push(r);return o}
+function rdNearestPD(x,z){let d=1e9;for(const p of rdPlayers()){const q=dist2(p.x,p.z,x,z);if(q<d)d=q}return d}
+function rdDir(dx,dz){try{if(typeof evDir==='function'&&typeof EV_DIRL!=='undefined')return EV_DIRL[evDir(dx,dz)]||''}catch(e){}return''}
+function rdClockAt(t){const p=((t%S.dayLen)+S.dayLen)%S.dayLen/S.dayLen;const h=(6+p*24)%24;return String(Math.floor(h)).padStart(2,'0')+':'+String(Math.floor((h%1)*60)).padStart(2,'0')}
+
+/* ---- toasts, XP ---- */
+function rdToastLocal(t,k){try{if(typeof hudToast==='function'){hudToast(t,k||'warn');return}}catch(e){}try{feedMsg(t)}catch(e){}}
+function rdToast(t,k){rdToastLocal(t,k);if(NET.role==='host')netBroadcast({k:'rd_msg',t,c:k||'warn'})}
+function rdToastTo(owner,t,k){if(!owner||owner===NET.myId){rdToastLocal(t,k);return}if(NET.role==='host')sendTo(owner,{k:'rd_msg',t,c:k||'warn'})}
+function rdXP(tree,amt,why){try{if(typeof skAddXP==='function')skAddXP(tree,amt,why);else if(typeof gainXP==='function')gainXP(tree,amt,why||'')}catch(e){}}
+function rdXPTo(who,tree,amt,why){if(who==='player'||who===P||who===undefined){rdXP(tree,amt,why);return}if(who&&who.t==='rplayer'&&NET.role==='host')sendTo(who.id,{k:'rd_xp',tr:tree,a:amt,w:why})}
+function rdXPNear(x,z,r,tree,amt,why){if(P&&P.alive&&dist2(P.x,P.z,x,z)<r)rdXP(tree,amt,why);if(NET.role==='host')for(const rp of remoteList())if(rp&&!rp.dead&&dist2(rp.x,rp.z,x,z)<r)sendTo(rp.id,{k:'rd_xp',tr:tree,a:amt,w:why})}
+
+/* ---- shared materials & geometry (created once) ---- */
+const RD_MAT={flesh:new THREE.MeshStandardMaterial({vertexColors:true,roughness:.38,metalness:.04,emissive:col('#3a0607'),emissiveIntensity:.4}),
+  ledOn:new THREE.MeshBasicMaterial({color:0xff2a1a}),ledOff:new THREE.MeshBasicMaterial({color:0x2a0806}),
+  tr:new THREE.LineBasicMaterial({color:0xffd27a,transparent:true,opacity:.85,blending:THREE.AdditiveBlending,depthWrite:false})};
+const RD_GEO={};const RD_HP=Math.PI/2;
+function rdGunGeo(kit){if(RD_GEO[kit])return RD_GEO[kit];let p;const B=(w,h,d)=>new THREE.BoxGeometry(w,h,d),C=(r,h,s)=>new THREE.CylinderGeometry(r,r,h,s||7);
+  if(kit==='rd_smg')p=[{g:B(.05,.085,.3),c:'#2a2a2c',p:[0,.03,-.1]},{g:C(.015,.2),c:'#1c1c1e',p:[0,.05,-.34],r:[RD_HP,0,0]},{g:C(.024,.09,8),c:'#3a3a3a',p:[0,.05,-.3],r:[RD_HP,0,0]},
+    {g:B(.034,.17,.05),c:'#3a3a3c',p:[0,-.07,-.13],r:[.3,0,0]},{g:B(.04,.06,.16),c:'#6a4a2a',p:[0,.02,.12]},{g:B(.052,.02,.06),c:'#c26a1e',p:[0,.08,-.02]}];
+  else if(kit==='rd_breach')p=[{g:B(.06,.09,.34),c:'#2c2a28',p:[0,.03,-.1]},{g:C(.022,.42),c:'#1e1e20',p:[0,.06,-.46],r:[RD_HP,0,0]},{g:C(.02,.36),c:'#262628',p:[0,.02,-.42],r:[RD_HP,0,0]},
+    {g:B(.05,.07,.18),c:'#7a5636',p:[0,.0,-.38]},{g:B(.045,.1,.22),c:'#5a3c22',p:[0,-.02,.14],r:[-.12,0,0]},{g:B(.065,.012,.05),c:'#c26a1e',p:[0,.08,-.05]}];
+  else p=[{g:B(.05,.09,.42),c:'#2e2c2a',p:[0,.03,-.12]},{g:C(.014,.5),c:'#1c1c1e',p:[0,.06,-.56],r:[RD_HP,0,0]},{g:B(.03,.12,.05),c:'#3a3836',p:[0,-.05,-.12],r:[.2,0,0]},
+    {g:B(.045,.09,.22),c:'#6e4a2c',p:[0,.0,.18],r:[-.1,0,0]},{g:C(.02,.16,8),c:'#3c3c3e',p:[0,.12,-.1],r:[RD_HP,0,0]},{g:B(.012,.05,.012),c:'#c26a1e',p:[0,.1,-.36]}];
+  return RD_GEO[kit]=buildGeo(p)}
+function rdHeadGeo(){if(RD_GEO.head)return RD_GEO.head;const C=(r,h,s)=>new THREE.CylinderGeometry(r,r,h,s||10);
+  return RD_GEO.head=buildGeo([{g:new THREE.BoxGeometry(.19,.085,.06),c:'#b4561e',p:[0,-.035,-.098],j:.05},{g:new THREE.ConeGeometry(.07,.09,4),c:'#a34a1a',p:[0,-.085,-.09],r:[Math.PI,Math.PI/4,0],j:.05},
+    {g:C(.03,.035),c:'#161616',p:[-.045,.035,-.112],r:[RD_HP,0,0]},{g:C(.03,.035),c:'#161616',p:[.045,.035,-.112],r:[RD_HP,0,0]},
+    {g:C(.021,.012),c:'#e09a30',p:[-.045,.035,-.131],r:[RD_HP,0,0],j:.02},{g:C(.021,.012),c:'#e09a30',p:[.045,.035,-.131],r:[RD_HP,0,0],j:.02},
+    {g:new THREE.BoxGeometry(.205,.022,.17),c:'#1e1a16',p:[0,.035,-.02]}])}
+function rdChargeGeo(){if(RD_GEO.ch)return RD_GEO.ch;const B=(w,h,d)=>new THREE.BoxGeometry(w,h,d);
+  return RD_GEO.ch=buildGeo([{g:B(.3,.2,.04),c:'#3a3a3c',p:[0,0,.02]},{g:B(.26,.16,.07),c:'#b59a62',p:[0,0,.075]},{g:B(.035,.17,.075),c:'#2a2a2a',p:[-.07,0,.078]},{g:B(.035,.17,.075),c:'#2a2a2a',p:[.07,0,.078]},
+    {g:B(.09,.06,.03),c:'#161616',p:[0,.04,.125]},{g:B(.06,.02,.005),c:'#3c8a3c',p:[0,.045,.141]},{g:new THREE.CylinderGeometry(.006,.006,.16,4),c:'#c8281e',p:[.05,-.02,.13],r:[0,0,.9]},
+    {g:new THREE.CylinderGeometry(.006,.006,.14,4),c:'#2050c0',p:[-.04,-.03,.13],r:[0,0,-.7]}])}
+const RD_LEDG=new THREE.BoxGeometry(.024,.024,.02);
+// growth pod: a lumpy egg on a root stalk, vertex-coloured flesh with veins and glowing sacs
+function rdNoise3(x,y,z){return Math.sin(x*3.1+y*1.7)*.5+Math.sin(y*4.3+z*2.9)*.3+Math.sin(z*5.7+x*3.7)*.2}
+function rdFleshGeo(detail,sx,sy,sz,oy,bump,base,vein,sac,seed){const g=new THREE.IcosahedronGeometry(1,detail);const p=g.attributes.position;const cl=[];
+  const cb=col(base),cv=col(vein),cs=col(sac),tmp=new THREE.Color();
+  for(let i=0;i<p.count;i++){let x=p.getX(i),y=p.getY(i),z=p.getZ(i);const n=rdNoise3(x+seed,y,z-seed);const r=1+n*bump;x*=r*sx;y=y*r*sy+oy;z*=r*sz;if(y<0)y*=.2;p.setXYZ(i,x,y,z);
+    const vn=Math.abs(Math.sin(x*9+seed)+Math.sin(z*8-y*6));tmp.copy(cb).multiplyScalar(.75+.35*(n*.5+.5));if(vn<.22)tmp.lerp(cv,.7);if(rdNoise3(x*3+seed,y*3,z*3)>.88)tmp.lerp(cs,.85);cl.push(tmp.r,tmp.g,tmp.b)}
+  g.setAttribute('color',new THREE.Float32BufferAttribute(cl,3));g.computeVertexNormals();return g}
+function rdConcat(geos){const pos=[],nor=[],cl=[];for(let g of geos){if(g.index)g=g.toNonIndexed();const P_=g.attributes.position.array,N=g.attributes.normal.array,C=g.attributes.color?g.attributes.color.array:null;
+    for(let i=0;i<P_.length;i++){pos.push(P_[i]);nor.push(N[i]);cl.push(C?C[i]:.5)}}
+  const o=new THREE.BufferGeometry();o.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));o.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));o.setAttribute('color',new THREE.Float32BufferAttribute(cl,3));return o}
+function rdPodGeo(){if(RD_GEO.pod)return RD_GEO.pod;const body=rdFleshGeo(3,.55,.72,.55,.78,.22,'#4a1418','#93343a','#c8b058',1.3);
+  const stalk=buildGeo([{g:new THREE.CylinderGeometry(.16,.34,.4,8),c:'#4a1014',p:[0,.15,0]},{g:new THREE.CylinderGeometry(.05,.09,1.1,5),c:'#5a1418',p:[.45,.08,.1],r:[0,0,1.35]},
+    {g:new THREE.CylinderGeometry(.05,.08,1,5),c:'#5a1418',p:[-.3,.07,.38],r:[1.3,0,.4]},{g:new THREE.CylinderGeometry(.04,.07,.9,5),c:'#4a1014',p:[-.2,.06,-.42],r:[-1.3,0,-.3]},
+    {g:new THREE.SphereGeometry(.07,6,4),c:'#f0d870',p:[.18,1.25,.28],j:.04},{g:new THREE.SphereGeometry(.06,6,4),c:'#f0d870',p:[-.25,.95,.3],j:.04}]);
+  return RD_GEO.pod=rdConcat([body,stalk])}
+function rdNestGeo(rng){const parts=[rdFleshGeo(3,3.6,.26,3.6,.03,.3,'#2a0a0d','#5a181c','#9a8040',rng()*9)];const roots=[];
+  for(let i=0;i<9;i++){const a=i/9*6.283+rng()*.4,L=2.2+rng()*2.4,D=2.3+L*.4;roots.push({g:new THREE.CylinderGeometry(.05,.13,L,5),c:i%2?'#33090c':'#421014',p:[-Math.cos(a)*D,.06,Math.sin(a)*D],r:[0,a,RD_HP]})}
+  for(let i=0;i<7;i++){const a=rng()*6.283,r=rng()*3;roots.push({g:new THREE.SphereGeometry(.1+rng()*.08,7,5),c:'#b8a050',p:[Math.sin(a)*r,.12,Math.cos(a)*r],s:[1,.6,1],j:.05})}
+  parts.push(buildGeo(roots));return rdConcat(parts)}
+
+/* ---- raider look: the shared rig with scavenger colours, a bandana + goggles and a scrap gun ---- */
+{const _mh=makeHuman;makeHuman=function(kit){const L=RD_KIT[kit];if(!L||typeof makeRig!=='function')return _mh.apply(this,arguments);
+  try{const r=makeRig({skin:pick(['#c99d7b','#a87a5a','#e0b896','#8a5e40']),shirt:L.shirt,pants:L.pants,boots:'#221d19',hat:L.hat,hair:'#1b1612',backpack:L.pack,armor:L.armor||false,armorStripe:'#d4641c'});
+    if(!r||!r.g||!r.handR||!r.head)return _mh.apply(this,arguments);
+    const w=new THREE.Mesh(rdGunGeo(kit),MAT.vc);w.castShadow=true;r.handR.add(w);const hd=new THREE.Mesh(rdHeadGeo(),MAT.vc);r.head.add(hd);
+    shadowAll(r.g);return{g:r.g,rig:r,weapon:w,lL:r.thighL,lR:r.thighR,aL:r.armL,aR:r.armR,torso:r.spine,head:r.head}}catch(e){console.error('raids: look',e);return _mh.apply(this,arguments)}}}
+// raider NPCs only come from the raid director (host) or the snapshot (client): the core's 90 s "respawn the role" is ignored
+{const _sn=spawnNpc;spawnNpc=function(x,z,role,kit){if(role!=='raider')return _sn.apply(this,arguments);if(NET.role!=='client'&&!RD.spawning)return null;
+  if(!RD_KIT[kit])kit='rd_rifle';const n=_sn.call(this,x,z,role,kit);if(n){n.name=kit==='rd_breach'?'Cinder Dog Breacher':'Cinder Dog';n.team='rd';n.rdc=1}return n}}
+// armour plates on rifle / breacher raiders soak torso hits
+if(typeof zoneDamage==='function'){const _zd=zoneDamage;zoneDamage=function(n){const r=_zd.apply(this,arguments);try{if(n&&n.role==='raider'&&KITS[n.kit]&&KITS[n.kit].armor&&r&&r.zone==='chest')r.dmg*=.72}catch(e){}return r}}
+
+/* ---- pooled tracers (no per-shot geometry/material) ---- */
+function rdTrInit(){if(RD.trs.length)return;for(let i=0;i<14;i++){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(6),3));const l=new THREE.Line(g,RD_MAT.tr);l.frustumCulled=false;l.visible=false;scene.add(l);RD.trs.push({l,g,t:0})}}
+function rdTracer(ax,ay,az,bx,by,bz){rdTrInit();const t=RD.trs[RD.trI++%RD.trs.length];const p=t.g.attributes.position;p.setXYZ(0,ax,ay,az);p.setXYZ(1,bx,by,bz);p.needsUpdate=true;t.t=.06;t.l.visible=true}
+
+/* ---- speech bubbles (pool of canvas sprites) ---- */
+function rdBubInit(){if(RD.bub.length)return;for(let i=0;i<4;i++){const c=document.createElement('canvas');c.width=512;c.height=80;const t=new THREE.CanvasTexture(c);
+  const m=new THREE.SpriteMaterial({map:t,transparent:true,depthWrite:false,fog:false});const s=new THREE.Sprite(m);s.scale.set(3.4,.53,1);s.visible=false;s.renderOrder=3;scene.add(s);RD.bub.push({c,t,s,m,n:null,life:0})}}
+function rdBubble(n,txt){if(!n||!P||dist2(n.x,n.z,P.x,P.z)>48)return;rdBubInit();let b=RD.bub.find(q=>q.n===n)||RD.bub.find(q=>q.life<=0)||RD.bub.reduce((a,q)=>q.life<a.life?q:a);
+  try{const g=b.c.getContext('2d');g.clearRect(0,0,512,80);g.font='bold 30px Roboto Condensed,Arial';const w=Math.min(500,g.measureText(txt).width+34);
+    g.fillStyle='rgba(18,14,10,.78)';g.fillRect(256-w/2,8,w,56);g.fillStyle='#d4641c';g.fillRect(256-w/2,8,6,56);g.fillStyle='#f2e6d2';g.textAlign='center';g.textBaseline='middle';g.fillText(txt,259,37);b.t.needsUpdate=true}catch(e){}
+  b.n=n;b.life=2.8;b.s.visible=true}
+function rdBark(n,key,force){if(!n||n.dead||NET.role==='client')return;if(!force&&((n.bkT||0)>S.time||RD.bkT>S.time))return;const L=RD_BARK[key];if(!L)return;
+  n.bkT=S.time+R(6,10);RD.bkT=S.time+1.4;const s=pick(L);rdBubble(n,s);if(NET.role==='host')netBroadcast({k:'rd_bk',i:n.id,s})}
+function rdBubTick(dt){for(const b of RD.bub){if(b.life<=0)continue;b.life-=dt;const n=b.n;if(b.life<=0||!n||n.dead||!n.obj||!n.obj.parent){b.life=0;b.s.visible=false;b.n=null;continue}
+  b.s.position.set(n.x,n.y+2.35,n.z);b.m.opacity=Math.min(1,b.life*2)}}
+
+/* ---- charges (raid breachers and player-planted) ---- */
+function rdAddCharge(o){const g=new THREE.Group();const body=new THREE.Mesh(rdChargeGeo(),MAT.vc);body.castShadow=true;g.add(body);const led=new THREE.Mesh(RD_LEDG,RD_MAT.ledOff);led.position.set(.07,.055,.14);g.add(led);
+  g.position.set(o.x,o.y,o.z);g.rotation.y=Math.atan2(o.nx,o.nz);g.scale.setScalar(1.2);world.add(g);const c=Object.assign({},o,{g,led,on:false,bpT:0});RD.cvis.push(c);return c}
+function rdRemoveCharge(c){if(c.g&&c.g.parent)world.remove(c.g);const i=RD.cvis.indexOf(c);if(i>=0)RD.cvis.splice(i,1)}
+function rdChargesTick(dt){for(let i=RD.cvis.length-1;i>=0;i--){const c=RD.cvis[i];const left=c.t0+c.fu-S.time;
+  if(left<=0){if(c.auth&&!c.done){c.done=true;try{rdBoom(c)}catch(e){console.error('raids: boom',e)}rdRemoveCharge(c)}else if(!c.auth&&left<-.6)rdRemoveCharge(c);continue}
+  const per=left>3.5?.9:left>1.5?.4:.14;c.bpT-=dt;if(c.bpT<=0){c.bpT=per;c.on=true;c.led.material=RD_MAT.ledOn;if(P&&dist2(c.x,c.z,P.x,P.z)<45)sfx('df_beep',left<1.5?.9:.6,c)}
+  else if(c.on&&c.bpT<per*.55){c.on=false;c.led.material=RD_MAT.ledOff}}}
+function rdPieceTarget(tg){if(!tg)return null;if(tg.p){return pieces.includes(tg.p)?tg:null}if(tg.ow&&typeof WL!=='undefined'&&WL.rb&&WL.rb[tg.ow]){const e=WL.rb[tg.ow].list.find(q=>q.pid===tg.pid);return e?Object.assign({},tg,{e}):null}return null}
+function rdBoom(c){const pos={x:c.x,y:c.y,z:c.z};explode(pos,RD_CFG.blastR,RD_CFG.blastDmg,c.src||'player',{wname:'Breach Charge'});
+  const t=rdPieceTarget(c.tg);
+  if(t&&t.p&&typeof wallsDamage==='function'){if(!t.door||t.p.door)wallsDamage(t.p,RD_CFG.raw,'explosive',{door:!!t.door})}
+  else if(t&&t.e&&typeof wlSendDmg==='function'&&typeof wlMul==='function'){const pd=t.e.pd;if(!t.door||(pd.door&&!pd.door.open)){const dt=t.door?pd.door.type:null;wlSendDmg(t.ow,t.e,RD_CFG.raw*wlMul('explosive',pd.tier,dt),!!dt,'explosive')}}
+  const R_=RD.raid;if(c.rid&&R_&&R_.id===c.rid){R_.live=Math.max(0,R_.live-1);R_.chkAt=S.time+1.6;rdSendState()}}
+function rdUseCharge(id){if(!P||!P.alive||!has(id)||P.cd>0)return;const a=aim(3.2);
+  if(!a||!a.kind||!a.point||a.kind==='water'){feedMsg('Get close and look at a wall, door or growth pod');return}
+  const d=a.d||{x:-Math.sin(P.yaw),z:-Math.cos(P.yaw)};let nx=-d.x,nz=-d.z;let tg=null;
+  if(a.kind==='piece'||a.kind==='door')tg={p:a.e,door:a.kind==='door'};else if(a.kind==='rpiece'||a.kind==='rdoor')tg={ow:a.owner,pid:a.e.pid,door:a.kind==='rdoor'};
+  const key=tg?(tg.p?tg.p.key:a.e.pd&&a.e.pd.key):null;if(key&&key[0]==='x'){nx=nx<0?-1:1;nz=0}else if(key&&key[0]==='z'){nz=nz<0?-1:1;nx=0}
+  const l=Math.hypot(nx,nz)||1;nx/=l;nz/=l;take(id,1);P.cd=.9;try{startAnim('use',.5)}catch(e){}sfx('pick',.6);
+  const c=rdAddCharge({id:'p'+(NET.myId||'l')+':'+(++RD.pcN),x:a.point.x+nx*.04,y:a.point.y-.08,z:a.point.z+nz*.04,nx,nz,t0:S.time,fu:RD_CFG.fuse,auth:true,src:'player',tg});
+  if(NET.role)netSend({k:'rd_cv',id:c.id,x:+c.x.toFixed(2),y:+c.y.toFixed(2),z:+c.z.toFixed(2),nx:+nx.toFixed(3),nz:+nz.toFixed(3),t0:S.time,fu:c.fu});
+  tip('rd_charge','Breach Charge','It beeps faster and faster and blows after <b>7 seconds</b>. Get at least 6 m away, behind cover. It wrecks walls and doors and is the best way to kill a growth pod.')}
+
+/* ---- the Breach Charge item ---- */
+ITEMS.rd_charge={n:'Breach Charge',c:'#b59a62',cat:'Explosive',hot:1,d:'A brick of packed powder on a magnet plate with a crude timer. The Cinder Dogs blow through walls with these.',
+  f:'Looted from Cinder Dog breachers. Craft: 40 gunpowder, 1 duct tape, 1 electronics (Raiding).',u:'Get close to a wall, door or infected growth pod, look at it and left click to plant it. It blows after 7 seconds.',onUse:rdUseCharge};
+try{if(typeof VMB!=='undefined')VMB.rd_charge=[.27,-.3,-.3]}catch(e){}
+try{if(ITEMS.gunpowder&&ITEMS.duct_tape&&ITEMS.electronics&&!RECIPES.some(r=>r.id==='rd_charge')){const i=RECIPES.findIndex(r=>r.wb);RECIPES.splice(i<0?RECIPES.length:i,0,{id:'rd_charge',cost:{gunpowder:40,duct_tape:1,electronics:1},time:20,cat:'Raiding'})}}catch(e){}
+if(typeof vmFor==='function'){const _vf=vmFor;vmFor=function(id){if(id!=='rd_charge'||vmCache[id])return _vf.apply(this,arguments);
+  const root=new THREE.Group(),g=new THREE.Group();g.position.z=-.25;root.add(g);g.add(armMesh());const it=new THREE.Group();it.position.set(0,0,-.06);g.add(it);
+  const m=new THREE.Mesh(rdChargeGeo(),MAT.vc);m.scale.setScalar(.55);m.position.set(0,.02,-.06);m.rotation.set(-.9,.3,0);it.add(m);shadowAll(root,false,false);vmCache[id]=root;return root}}
+
+/* ---- target bases ---- */
+// candidate = {key,owner,bid,name,cx,cz,y,minx,maxx,minz,maxz,n,ti,w,boxes}
+function rdLocalBases(){const out=[];if(typeof bsBases!=='function')return out;let bl=[];try{bl=bsBases()}catch(e){return out}
+  for(const b of bl){if(!b||!b.pieces||b.pieces.length<RD_CFG.minPieces||!b.cells||!b.cells.size)continue;let ti=0;try{const c=baseCheck(b);const k=TIERS.indexOf(c&&c.minTier);if(k>0)ti=k}catch(e){}
+    let w=0,bx=0;try{for(const d of bsDepsOf(b)){if(!d||!d.store)continue;let s=0;for(const k in d.store)s+=+d.store[k]||0;if(d.type==='box'){bx++;w+=s}else if(d.type==='tc')w+=s*.4}}catch(e){}
+    out.push({key:'L'+b.id,owner:null,bid:b.id,name:b.name||'your base',cx:b.cx,cz:b.cz,y:b.y,minx:b.minx,maxx:b.maxx,minz:b.minz,maxz:b.maxz,n:b.pieces.length,ti,w,boxes:bx})}return out}
+function rdRemoteGroups(ow){const rb=typeof WL!=='undefined'&&WL.rb?WL.rb[ow]:null;if(!rb||!Array.isArray(rb.list))return null;const g={};
+  for(const e of rb.list){const pd=e.pd;if(!pd)continue;const k=pd.bid!=null?String(pd.bid):'0';const G=g[k]||(g[k]={es:[],cells:new Set(),edges:new Map(),minx:1e9,maxx:-1e9,minz:1e9,maxz:-1e9,y:null,ti:9,sx:0,sz:0,nf:0});G.es.push(e);
+    if(pd.kind==='foundation'){G.cells.add(pd.gx+','+pd.gz);G.minx=Math.min(G.minx,pd.gx*3);G.maxx=Math.max(G.maxx,pd.gx*3+3);G.minz=Math.min(G.minz,pd.gz*3);G.maxz=Math.max(G.maxz,pd.gz*3+3);G.sx+=pd.gx*3+1.5;G.sz+=pd.gz*3+1.5;G.nf++;if(G.y===null&&e.boxes&&e.boxes[0])G.y=e.boxes[0].maxy}
+    else if(pd.key)G.edges.set(pd.key,e);const t=TIERS.indexOf(pd.tier);if(t>=0&&t<G.ti)G.ti=t}return g}
+function rdRemoteBases(){const out=[];if(NET.role!=='host'||typeof WL==='undefined'||!WL.rb)return out;
+  for(const ow in WL.rb){if(String(ow).indexOf('off:')===0)continue;const c=NET.conns[ow];if(!c||!c.open)continue;const g=rdRemoteGroups(ow);if(!g)continue;
+    const bd=NET.builds[ow];const deps=bd&&Array.isArray(bd.deps)?bd.deps:[];
+    for(const k in g){const G=g[k];if(G.es.length<RD_CFG.minPieces||!G.nf||G.y===null)continue;const bx=deps.filter(d=>d&&d.type==='box'&&G.cells.has(Math.floor(d.x/3)+','+Math.floor(d.z/3))).length;
+      out.push({key:ow+'|'+k,owner:ow,bid:k,name:(NET.names[ow]||'Friend')+'\'s base',cx:G.sx/G.nf,cz:G.sz/G.nf,y:G.y,minx:G.minx,maxx:G.maxx,minz:G.minz,maxz:G.maxz,n:G.es.length,ti:G.ti===9?0:G.ti,w:bx*180,boxes:bx})}}return out}
+function rdReachable(T){const g=groundH(T.cx,T.cz);if(!(g>.3))return false;if(T.y-g>2.8)return false;if(rdSafe(T.cx,T.cz))return false;return true}
+function rdCandidates(){const L=rdLocalBases().concat(rdRemoteBases());return L.filter(rdReachable)}
+function rdFindTarget(key){return rdCandidates().find(t=>t.key===key)||null}
+// exterior edges of a target: open gaps, doors and walls with the explosive "cost" to break them
+function rdEdges(T){const res=[];const geo=(k,gx,gz,ox,oz)=>{const ix=gx*3+1.5,iz=gz*3+1.5,oxc=ox*3+1.5,ozc=oz*3+1.5,nx=ox-gx,nz=oz-gz,cx=(ix+oxc)/2,cz=(iz+ozc)/2;
+    return{k,cx,cz,nx,nz,ix,iz,ox:oxc,oz:ozc,sx:cx+nx*.85,sz:cz+nz*.85,px:cx+nx*.2,pz:cz+nz*.2,py:T.y+1.1,gy:groundH(oxc,ozc)}};
+  if(!T.owner){if(typeof BAS==='undefined')return res;try{bsBases()}catch(e){}const b=BAS.bases.get(T.bid);if(!b)return null;
+    for(const f of b.cells.values())for(const [k,nx,nz] of edgesOf(f.gx,f.gz)){if(b.cells.has(ck(nx,nz)))continue;const G=geo(k,f.gx,f.gz,nx,nz);if(cells.has(ck(nx,nz))||!(G.gy>.2))continue;const p=edges.get(k);
+      if(!p){G.open=1;G.cost=0;res.push(G);continue}
+      if(p.kind==='doorway'){if(!p.door||p.door.open){G.open=1;G.cost=0;G.p=p;res.push(G);continue}const m=wlMul('explosive',null,p.door.type)||.5;G.door=1;G.p=p;G.cost=wlDHp(p.door)/m;res.push(G);continue}
+      const m=wlMul('explosive',p.tier)||.5;G.p=p;G.cost=wlHp(p)/m;res.push(G)}return res}
+  const g=rdRemoteGroups(T.owner);const G0=g&&g[String(T.bid)];if(!G0)return null;
+  for(const c of G0.cells){const [gx,gz]=c.split(',').map(Number);for(const [k,nx,nz] of edgesOf(gx,gz)){if(G0.cells.has(nx+','+nz))continue;const G=geo(k,gx,gz,nx,nz);if(!(G.gy>.2))continue;const e=G0.edges.get(k);
+    if(!e){G.open=1;G.cost=0;res.push(G);continue}const pd=e.pd;
+    if(pd.kind==='doorway'){if(!pd.door||pd.door.open){G.open=1;G.cost=0;G.e=e;res.push(G);continue}const hp=typeof wlRHp==='function'?wlRHp(T.owner,e,true):(pd.door.hp||200);G.door=1;G.e=e;G.cost=hp/(wlMul('explosive',null,pd.door.type)||.5);res.push(G);continue}
+    const hp=typeof wlRHp==='function'?wlRHp(T.owner,e,false):(pd.hp||250);G.e=e;G.cost=hp/(wlMul('explosive',pd.tier)||.5);res.push(G)}}return res}
+function rdBoxes(T){const o=[];if(!T.owner){try{const b=BAS.bases.get(T.bid);if(b)for(const d of bsDepsOf(b))if(d&&d.type==='box')o.push({local:1,d,x:d.x,y:d.y,z:d.z})}catch(e){}return o}
+  const bd=NET.builds[T.owner];const g=rdRemoteGroups(T.owner);const G0=g&&g[String(T.bid)];if(!bd||!G0)return o;
+  for(const d of bd.deps||[])if(d&&d.type==='box'&&G0.cells.has(Math.floor(d.x/3)+','+Math.floor(d.z/3)))o.push({ow:T.owner,x:+d.x,y:+d.y,z:+d.z});return o}
+
+/* ---- schedule ---- */
+function rdEvery(){const d=rdDens();return RD_CFG.everyDays*(d==='low'?1.5:d==='high'?.7:1)}
+function rdFirstAt(){return Math.max(S.time+60,RD_CFG.firstDays*S.dayLen)+R(.15,.9)*S.dayLen}
+function rdStoryBusy(){try{if(typeof SY==='undefined'||!SY.rt)return false;const rt=SY.rt;if(rt.boss&&!rt.boss.dead)return true;if(Array.isArray(rt.wave)&&rt.wave.some(z=>z&&!z.dead&&!z.rm))return true;if(Array.isArray(rt.sq)&&rt.sq.some(n=>n&&!n.dead&&npcs.includes(n)))return true}catch(e){}return false}
+function rdTryStart(){if(!rdEnabled()){RD.next=S.time+S.dayLen;return}
+  try{if(typeof redMoon==='function'&&redMoon()){RD.next=S.time+90;return}}catch(e){}if(rdStoryBusy()){RD.next=S.time+90;return}
+  const L=rdCandidates();if(!L.length){RD.next=S.time+S.dayLen*.4;return}
+  let tot=0;const ws=L.map(t=>{const w=1+t.w/500+t.boxes*.4+t.ti*.3;tot+=w;return w});let r=Math.random()*tot,T=L[0];for(let i=0;i<L.length;i++){r-=ws[i];if(r<=0){T=L[i];break}}
+  rdWarn(T,RD_CFG.warnHours*S.dayLen/24)}
+function rdCrewFor(T){let n=3+(T.ti>=2?1:0)+(T.ti>=3?1:0)+(T.w>600?1:0)+(T.w>2400?1:0);const d=rdDens();if(d==='low')n--;if(d==='high')n++;
+  return{n:clamp(n,RD_CFG.crewMin,RD_CFG.crewMax),ch:(T.ti<=1?2:T.ti===2?3:5)+(T.w>1500?1:0)}}
+function rdWarn(T,secs,quiet){const c=rdCrewFor(T);RD.cnt++;
+  const R_=RD.raid={id:RD.cnt,ph:'warn',tgt:T,te:S.time+secs,crew:[],n0:c.n,size:c.n,charges:c.ch,charges0:c.ch,live:0,t:0,kills:0,stolen:0,recov:0,escaped:0,breach:null,chkAt:0,lootT:0,siegeT:0,noCh:0};
+  const dir=P&&!T.owner?rdDir(T.cx-P.x,T.cz-P.z):'';
+  if(!quiet){rdToast(`RADIO INTERCEPT: "...${RD_FAC}, saddle up. ${c.n} of us hit ${T.name} at ${rdClockAt(R_.te)}. Bring the bricks..."`,'bad');
+    rdToastTo(T.owner,`Raid incoming on ${T.owner?'your base':T.name}${dir?' ('+dir+')':''} in ${Math.ceil(secs)} s. Get ready to defend it!`,'warn');
+    if(!T.owner)tip('rd_warn','Raid warning','A <b>'+RD_FAC+'</b> crew is coming for <b>'+bsEscS(T.name)+'</b>. The red marker on the compass shows the base and the countdown. Close every gap, lock the doors, man the turrets, and move valuables you can\'t afford to lose. Kill a raider who looted your boxes and his backpack holds your stuff.',true);
+    sfx('df_beep',.6);setTimeout(()=>{try{sfx('df_beep',.6)}catch(e){}},180)}
+  rdApplyMarker();rdSendState();return R_}
+const bsEscS=s=>String(s==null?'':s).replace(/[<>&]/g,'');
+function rdTargetAlive(R_){if(R_.tgt.owner){const c=NET.conns[R_.tgt.owner];if(!c||!c.open)return false}const e=rdEdges(R_.tgt);return !!(e&&e.length)}
+function rdSpawnPoint(T){for(let k=0;k<44;k++){const a=R(0,6.283),r=R(RD_CFG.spawnMin,RD_CFG.spawnMax);const x=T.cx+Math.sin(a)*r,z=T.cz+Math.cos(a)*r;
+    if(x<20||z<20||x>WS-20||z>WS-20)continue;const g=groundH(x,z);if(!(g>1))continue;if(rdSafe(x,z))continue;try{if(typeof inMon==='function'&&inMon(x,z,15))continue}catch(e){}
+    if(k<36&&rdNearestPD(x,z)<70)continue;let wet=false;for(let i=1;i<8;i++){const t=i/8;if(groundH(lerp(x,T.cx,t),lerp(z,T.cz,t))<.25){wet=true;break}}if(wet&&k<40)continue;
+    try{if(typeof WX!=='undefined'&&WX.boxesNear&&WX.boxesNear(x-1,z-1,x+1,z+1).some(b=>b.maxy>g+.3&&b.miny<g+2))continue}catch(e){}
+    return{x,z,a}}return{x:T.cx+90,z:T.cz,a:RD_HP}}
+function rdLaunch(R_){const T=R_.tgt;const sp=rdSpawnPoint(T);R_.sp=sp;R_.rally={x:T.cx+Math.sin(sp.a)*24,z:T.cz+Math.cos(sp.a)*24};R_.exit={x:T.cx+Math.sin(sp.a)*160,z:T.cz+Math.cos(sp.a)*160};
+  R_.ph='travel';R_.t=0;S.npcOn=true;RD.spawning=true;
+  try{for(let i=0;i<R_.n0;i++){const kit=i===0?'rd_breach':(i%2?'rd_rifle':'rd_smg');const a=R(0,6.283),d=R(1,5);const x=sp.x+Math.sin(a)*d,z=sp.z+Math.cos(a)*d;
+      const n=spawnNpc(x,z,'raider',kit);if(!n)continue;const W=RD_W[kit];n.rd=R_.id;n.hp=W.hp;n.lhp=W.hp;n.ammo=W.mag;n.reload=0;n.cd=R(.2,1);n.extra={};n.rs='travel';n.rk=i===0?'breach':'gun';
+      n.ofs={x:R(-5,5),z:R(-5,5)};n.y=supportH(x,z,groundH(x,z)+1.5,.4);n.state='wander';n.aimT=.5;n.bstN=RI(4,7);R_.crew.push(n)}}finally{RD.spawning=false}
+  if(R_.crew.length)rdBark(R_.crew[0],'go',true);
+  rdToastTo(T.owner,`${R_.crew.length} ${RD_FAC} are moving in on ${T.owner?'your base':T.name} from the ${rdDir(sp.x-T.cx,sp.z-T.cz)||'wilds'}!`,'bad');rdSendState()}
+function rdRetreat(R_,why){if(R_.ph==='retreat')return;R_.ph='retreat';R_.retT=0;let lead=null;for(const n of R_.crew)if(!n.dead){n.rs='flee';n.cov=null;if(!lead)lead=n}
+  if(lead)rdBark(lead,'ret',true);rdToastTo(R_.tgt.owner,why==='broken'?`The ${RD_FAC} are breaking! They're falling back.`:why==='loot'?`The ${RD_FAC} grabbed what they could and are running. Hunt them down to get it back!`:`The ${RD_FAC} gave up and are pulling out.`,why==='broken'?'good':'warn');rdSendState()}
+function rdDespawn(n){npcs=npcs.filter(x=>x!==n);if(n.obj&&n.obj.parent)world.remove(n.obj);n.rmv=1;n.dead=true;try{if(n.m&&n.m.rig&&n.m.rig.dispose)n.m.rig.dispose()}catch(e){}}
+function rdEnd(R_){const T=R_.tgt;const lost=R_.stolen-R_.recov;const won=R_.kills>=Math.ceil(R_.n0*.6)||(R_.ph==='retreat'&&R_.why==='broken');
+  let msg=won?`Raid repelled! ${R_.kills}/${R_.n0} raiders down.`:`The raid is over. ${R_.kills}/${R_.n0} raiders down.`;
+  if(R_.escaped>0)msg+=` They escaped with ${R_.escaped} items.`;else if(R_.stolen>0)msg+=' Everything they stole was dropped.';
+  rdToastTo(T.owner,msg,won?'good':'info');if(won)rdXPNear(T.cx,T.cz,140,'survivor',120,'Raid repelled');
+  RD.raid=null;RD.next=S.time+rdEvery()*S.dayLen*R(1-RD_CFG.jitter,1+RD_CFG.jitter);rdApplyMarker();rdSendState()}
+function rdCancel(why){const R_=RD.raid;if(!R_)return;for(const n of R_.crew)if(!n.dead)rdDespawn(n);if(why)rdToastTo(R_.tgt.owner,why,'info');RD.raid=null;RD.next=S.time+S.dayLen*.5;rdApplyMarker();rdSendState()}
+
+/* ---- breach planning ---- */
+function rdEvalBreach(R_){const E=rdEdges(R_.tgt);if(!E||!E.length){R_.why='gone';rdRetreat(R_,'gone');return null}
+  const ref=R_.rally,open=E.filter(e=>e.open),L=open.length?open:E;let best=null,bs=1e9;
+  for(const e of L){const sc=(e.open?0:e.cost)+dist2(e.cx,e.cz,ref.x,ref.z)*(e.open?1:.5);if(sc<bs){bs=sc;best=e}}
+  R_.breach=best;R_.open=!!(best&&best.open);return best}
+// a breacher who can't reach the chosen spot settles for the closest closed edge
+function rdNearestEdge(R_,n){const E=rdEdges(R_.tgt);if(!E||!E.length)return null;let best=null,bs=1e9;for(const e of E){const d=dist2(e.sx,e.sz,n.x,n.z)+(e.open?0:e.cost*.05);if(d<bs){bs=d;best=e}}return best}
+function rdAssignBreacher(R_){let b=R_.crew.find(n=>!n.dead&&n.rk==='breach');if(!b){b=R_.crew.filter(n=>!n.dead&&n.rs!=='flee'&&n.rk!=='loot').sort((u,v)=>v.hp-u.hp)[0];if(b)b.rk='breach'}return b}
+function rdAssignLooters(R_){const L=R_.crew.filter(n=>!n.dead&&n.rk!=='breach'&&n.rs!=='flee').sort((u,v)=>(u.kit==='rd_smg'?0:1)-(v.kit==='rd_smg'?0:1));let k=L.slice(0,2);
+  if(!k.length){const b=R_.crew.find(n=>!n.dead&&n.rs!=='flee');if(b)k=[b]}R_.boxes=rdBoxes(R_.tgt);for(const n of k){n.rk='loot';n.rs='in1';n.lb=0;n.stT=0}R_.lootT=0;if(k[0])rdBark(k[0],'loot',true)}
+function rdPlant(n,R_){const b=R_.breach;if(!b||R_.charges<=0)return;R_.charges--;R_.live++;
+  const tg=b.p?{p:b.p,door:!!b.door}:b.e?{ow:R_.tgt.owner,pid:b.e.pid,door:!!b.door}:null;const y=Math.max(b.py,(b.gy||0)+.9);
+  rdAddCharge({id:'r'+R_.id+':'+(R_.charges0-R_.charges),rid:R_.id,x:b.px,y,z:b.pz,nx:b.nx,nz:b.nz,t0:S.time,fu:RD_CFG.fuse,auth:true,src:n,tg});rdBark(n,'plant',true);sfx('pick',.8,n);rdSendState();
+  if(rdNearestPD(b.px,b.pz)<60&&!R_.tgt.owner)tip('rd_charge_seen','Breach charge!','A raider stuck a <b>beeping charge</b> on your wall. It will blow in a few seconds and can break even stone. Stay clear of it, then hold the gap: looters come through next.',true)}
+
+/* ---- raider AI (host/solo, inside updateNpcs) ---- */
+function rdMove(n,tx,tz,spd,dt,feet){if(feet==null)return moveCreature(n,tx,tz,spd,dt,.4);
+  const dx=tx-n.x,dz=tz-n.z,d=Math.hypot(dx,dz);if(d<.25){n.speed=0;return d}let ang=Math.atan2(dx,dz);if(n.avoidT>0){n.avoidT-=dt;ang+=n.avoidDir*1.1}
+  const st=Math.min(spd*dt,d);const o=RD.mo;o.x=n.x+Math.sin(ang)*st;o.z=n.z+Math.cos(ang)*st;o.blocked=0;const fy=Math.max(n.y,feet);collide(o,.33,fy,1.6);
+  const mv=Math.hypot(o.x-n.x,o.z-n.z);if(o.blocked&&mv<st*.4){n.stuckT=(n.stuckT||0)+dt;if(n.stuckT>.4){n.avoidT=R(.5,1.1);n.avoidDir=Math.random()<.5?1:-1;n.stuckT=0}}else n.stuckT=0;
+  n.x=clamp(o.x,8,WS-8);n.z=clamp(o.z,8,WS-8);n.y=supportH(n.x,n.z,fy+.5,.33);n.speed=spd;const dy=((ang-n.yaw+Math.PI*3)%(Math.PI*2))-Math.PI;n.yaw+=dy*Math.min(1,dt*8);return d}
+function rdCover(n,th,R_){const T=R_.tgt;let best=null,bs=1e9;
+  for(const e of nearEnts(n.x,n.z,18)){if(!e.solid||!(e.r>.25)||e.t==='rd_pod')continue;const ax=e.x-th.x,az=e.z-th.z,al=Math.hypot(ax,az)||1;const cx=e.x+ax/al*(e.r+.7),cz=e.z+az/al*(e.r+.7);
+    if(!(groundH(cx,cz)>.3))continue;const dT=dist2(cx,cz,T.cx,T.cz);if(dT>34||dT<9)continue;
+    let sc=dist2(n.x,n.z,cx,cz)+Math.abs(dT-20)*.4;for(const o of R_.crew)if(o!==n&&!o.dead&&o.cov&&dist2(o.cov.x,o.cov.z,cx,cz)<2.5)sc+=12;if(sc<bs){bs=sc;best={x:cx,z:cz,c:1}}}
+  if(best)return best;const a=Math.atan2(n.x-T.cx,n.z-T.cz)+R(-.6,.6),r=R(14,22);return{x:T.cx+Math.sin(a)*r,z:T.cz+Math.cos(a)*r,c:0}}
+function rdShoot(n,t,d){const W=RD_W[n.kit]||RD_W.rd_rifle;if(n.ammo<=0){if(n.reload<=0){n.reload=W.rel;sfx('reload',.5,n)}return}
+  n.ammo--;n.atkT=1;if(W.burst){n.bst=(n.bst||0)+1;if(n.bst>=(n.bstN||5)){n.bst=0;n.bstN=RI(W.burst[0],W.burst[1]);n.cd=R(W.bcd[0],W.bcd[1])}else n.cd=R(W.cd[0],W.cd[1])}else n.cd=R(W.cd[0],W.cd[1]);
+  sfx('shot',n.kit==='rd_smg'?.75:1,n);noise(n.x,n.z,85);const v=velOf(t),pv=Math.hypot(v.x,v.z);
+  const ch=clamp(W.acc-d/W.fall-pv*.03-(isNight()?.12:0)-(t===P&&P.crouch?.08:0)-(n.inCov?0:.05)-((n.speed||0)>.5?.15:0),.06,.8);const hit=Math.random()<ch;
+  const fx=n.x+Math.sin(n.yaw)*.5,fy=n.y+1.45,fz=n.z+Math.cos(n.yaw)*.5;const ty=eyeY(t)-.35;const tx=t.x+(hit?0:R(-1.3,1.3)),tyy=ty+(hit?0:R(-.6,.9)),tz=t.z+(hit?0:R(-1.3,1.3));
+  rdTracer(fx,fy,fz,tx,tyy,tz);try{npcMuzzle(new V3(fx,fy,fz))}catch(e){}if(NET.role==='host')netBroadcast({k:'rd_tr',a:[+fx.toFixed(2),+fy.toFixed(2),+fz.toFixed(2)],b:[+tx.toFixed(2),+tyy.toFixed(2),+tz.toFixed(2)],v:n.kit==='rd_smg'?.75:1});
+  if(hit){const dmg=(W.sg?W.dmg*clamp(1.25-d/16,.35,1.1):W.dmg)*rdDmgMul();dealDamage(t,dmg,n,W.n)}else if(t===P&&d<30)sfx('whiz',.7,{x:tx,y:tyy,z:tz})}
+// gunners keep the defenders' heads down: a few rounds into the base walls when nobody is in sight
+function rdSuppress(n,R_){if(rdNearestPD(n.x,n.z)>110||n.ammo<=0)return;const b=R_.breach;const T=R_.tgt;const x=b?b.cx:T.cx,z=b?b.cz:T.cz;n.yaw=Math.atan2(x-n.x,z-n.z);
+  const fx=n.x+Math.sin(n.yaw)*.5,fy=n.y+1.45,fz=n.z+Math.cos(n.yaw)*.5,tx=x+R(-1.4,1.4),ty=T.y+R(.5,2.6),tz=z+R(-1.4,1.4);n.ammo--;n.atkT=1;n.cd=R(.6,1);
+  sfx('shot',.8,n);noise(n.x,n.z,85);rdTracer(fx,fy,fz,tx,ty,tz);try{npcMuzzle(new V3(fx,fy,fz))}catch(e){}if(NET.role==='host')netBroadcast({k:'rd_tr',a:[+fx.toFixed(2),+fy.toFixed(2),+fz.toFixed(2)],b:[+tx.toFixed(2),+ty.toFixed(2),+tz.toFixed(2)],v:.8});
+  try{burst({x:tx,y:ty,z:tz},CHIP.build||CHIP.dirt,4,1.4,1)}catch(e){}}
+function rdAway(b,dist){const a=Math.atan2(b.nx,b.nz)+R(-.7,.7);return{x:b.cx+Math.sin(a)*dist,z:b.cz+Math.cos(a)*dist}}
+function rdRaiderTick(n,dt,R_){const W=RD_W[n.kit]||RD_W.rd_rifle,T=R_.tgt;n.cd-=dt;if(n.reload>0){n.reload-=dt;if(n.reload<=0)n.ammo=W.mag}
+  n.scanT=(n.scanT||0)-dt;if(n.scanT<=0){n.scanT=R(.35,.6);const f=pickFoe(n);n.sees=!!f;if(f){if(n.foe!==f){n.aimT=R(.6,1.1);if(f.t==='z')rdBark(n,'inf')}n.foe=f;n.mem={x:f.x,z:f.z,t:S.time}}}
+  let foe=n.foe&&alive(n.foe)&&!n.foe.rd?n.foe:null;if(foe&&!n.sees&&S.time-((n.mem&&n.mem.t)||0)>4){foe=null;n.foe=null}
+  const d=foe?dist2(n.x,n.z,foe.x,foe.z):1e9;let tx=n.x,tz=n.z,spd=0,feet=null,face=null,shoot=!!(foe&&n.sees&&d<W.range);const fl=T.y-.5;n.inCov=false;
+  if(n.hp<(n.lhp||n.hp)-14){rdBark(n,'hurt')}n.lhp=n.hp;
+  switch(n.rs){
+   case 'travel':{tx=R_.rally.x+n.ofs.x;tz=R_.rally.z+n.ofs.z;const dd=dist2(n.x,n.z,tx,tz);if(dd>3)spd=shoot?3.2:5.4;else n.arr=1;break}
+   case 'hold':{n.covT=(n.covT||0)-dt;if(!n.cov||n.covT<=0){n.cov=rdCover(n,foe||{x:T.cx,z:T.cz},R_);n.covT=R(5,9)}tx=n.cov.x;tz=n.cov.z;const dd=dist2(n.x,n.z,tx,tz);
+     if(dd>1.2)spd=shoot?3.4:5.6;else n.inCov=true;if(!foe){face=Math.atan2(T.cx-n.x,T.cz-n.z);n.supT=(n.supT===undefined?R(2,5):n.supT)-dt;if(n.supT<=0&&n.inCov&&n.cd<=0){n.supT=R(3.5,7);rdSuppress(n,R_)}}break}
+   case 'plant':{const b=R_.breach;if(!b||R_.charges<=0){n.rs='hold';break}tx=b.sx;tz=b.sz;const dd=dist2(n.x,n.z,tx,tz);if(dd>.6)spd=5.6;else{n.rs='planting';n.plT=2.2;n.plW=0;rdBark(n,'plant0',true)}shoot=shoot&&d<9;
+     n.plW=(n.plW||0)+dt;if(n.plW>28){n.plW=0;const e=rdNearestEdge(R_,n);if(e){R_.breach=e;R_.open=!!e.open}}break}
+   case 'planting':{const b=R_.breach;if(!b){n.rs='hold';break}shoot=false;face=Math.atan2(-b.nx,-b.nz);n.plT-=dt;if(n.plT<=0){rdPlant(n,R_);n.rs='clear';n.clr=rdAway(b,R(10,13))}break}
+   case 'clear':{tx=n.clr.x;tz=n.clr.z;if(dist2(n.x,n.z,tx,tz)>1)spd=6;else{n.inCov=true;if(R_.live<=0&&S.time>R_.chkAt){n.rs='hold';n.cov=null}}break}
+   case 'in1':{const b=R_.breach;if(!b){n.rs='hold';break}tx=b.ox;tz=b.oz;feet=dist2(n.x,n.z,b.cx,b.cz)<4?fl:null;if(dist2(n.x,n.z,tx,tz)>.8)spd=5.4;else n.rs='in2';shoot=shoot&&d<14;break}
+   case 'in2':{const b=R_.breach;if(!b){n.rs='hold';break}tx=b.ix;tz=b.iz;feet=fl;if(dist2(n.x,n.z,tx,tz)>.7)spd=4.2;else n.rs='pick';shoot=shoot&&d<14;n.stT=(n.stT||0)+dt;if(n.stT>14){n.rs='out2';n.stT=0}break}
+   case 'pick':{const L=(R_.boxes||[]).filter(bx=>!bx.done&&(!bx.cl||bx.cl===n.id));const bx=L.sort((u,v)=>dist2(u.x,u.z,n.x,n.z)-dist2(v.x,v.z,n.x,n.z))[0];
+     if(!bx||n.lb>=2){n.rs='out1';break}bx.cl=n.id;n.box=bx;n.rs='tobox';n.stT=0;break}
+   case 'tobox':{const bx=n.box;if(!bx){n.rs='pick';break}tx=bx.x;tz=bx.z;feet=fl;n.stT+=dt;if(dist2(n.x,n.z,tx,tz)>1.45&&n.stT<11)spd=3.8;else if(n.stT>=11){bx.done=1;n.rs='pick'}else{n.rs='grab';n.grT=2.4}shoot=shoot&&d<12;break}
+   case 'grab':{shoot=shoot&&d<6;n.grT-=dt;if(n.box)face=Math.atan2(n.box.x-n.x,n.box.z-n.z);if(n.grT<=0){const bx=n.box;if(bx){bx.done=1;rdTakeBox(n,bx,R_)}n.lb++;n.box=null;n.rs='pick'}break}
+   case 'out1':{const b=R_.breach;if(!b){n.rs='flee';break}tx=b.ix;tz=b.iz;feet=fl;if(dist2(n.x,n.z,tx,tz)>.8)spd=4.6;else{n.rs='out2';n.stT=0}break}
+   case 'out2':{const b=R_.breach;if(!b){n.rs='flee';break}tx=b.ox;tz=b.oz;feet=fl;n.stT=(n.stT||0)+dt;if(dist2(n.x,n.z,tx,tz)>.8&&n.stT<10)spd=5;else{n.rs='flee';n.done=1}break}
+   case 'flee':{tx=R_.exit.x+(n.ofs?n.ofs.x:0);tz=R_.exit.z+(n.ofs?n.ofs.z:0);if(dist2(n.x,n.z,tx,tz)>2)spd=6.2;shoot=shoot&&d<16&&Math.random()<.6;break}
+  }
+  if(foe&&n.sees)n.aimT-=dt;
+  if(spd>0)rdMove(n,tx,tz,spd,dt,feet);else{n.speed=0;if(feet!=null)n.y=supportH(n.x,n.z,Math.max(n.y,feet)+.5,.33)}
+  if(foe&&n.sees&&(shoot||d<W.range*1.4)){n.yaw=Math.atan2(foe.x-n.x,foe.z-n.z);if(shoot&&n.aimT<=0&&n.cd<=0)rdShoot(n,foe,d)}else if(face!==null&&n.speed===0){const dy=((face-n.yaw+Math.PI*3)%(Math.PI*2))-Math.PI;n.yaw+=dy*Math.min(1,dt*6)}
+  n.state=foe&&n.sees?(n.inCov?'camp':'chase'):'wander';animateNpc(n,dt)}
+function rdRaidersTick(dt){const R_=RD.raid;for(const n of [...npcs]){if(!n.rd||n.dead)continue;
+  if(!R_||R_.id!==n.rd||!R_.rally){if(rdNearestPD(n.x,n.z)>80){rdDespawn(n);continue}if(!n.oex){const a=R(0,6.283);n.oex={x:clamp(n.x+Math.sin(a)*150,30,WS-30),z:clamp(n.z+Math.cos(a)*150,30,WS-30)}}
+    moveCreature(n,n.oex.x,n.oex.z,6,dt,.4);n.state='wander';animateNpc(n,dt);continue}
+  try{rdRaiderTick(n,dt,R_)}catch(e){console.error('raids: ai',e);n.rs='flee'}}}
+{const _un=updateNpcs;updateNpcs=function(dt){let rs=null;for(const n of npcs)if(n.rd)(rs||(rs=[])).push(n);if(!rs)return _un.apply(this,arguments);
+  npcs=npcs.filter(n=>!n.rd);RD.core=rs;try{_un.apply(this,arguments)}finally{RD.core=null;for(const n of rs)if(!n.dead&&!n.rmv&&!npcs.includes(n))npcs.push(n)}
+  rdRaidersTick(dt)}}
+// raiders also shoot turrets in reach; while the core AI runs (raiders hidden from npcs) other NPCs still see them as foes
+FOE_EXT.push(n=>{const L=RD.foeT;L.length=0;if(!n)return L;if(n.rd){if(typeof DF!=='undefined'&&DF&&Array.isArray(DF.list))for(const st of DF.list)if(st&&st.type==='auto_turret'&&!st.broken&&st.src&&dist2(st.x,st.z,n.x,n.z)<38)L.push(st.src);return L}
+  if(RD.core)for(const r of RD.core)if(!r.dead)L.push(r);return L});
+
+/* ---- looting ---- */
+function rdCleanItems(it){const o={};let n=0;if(it&&typeof it==='object')for(const k in it){const v=Math.floor(+it[k]);if(ITEMS[k]&&v>0&&isFinite(v)){o[k]=Math.min(v,5000);n+=o[k]}}return[o,n]}
+function rdAddLoot(n,it,R_){const [o,cnt]=rdCleanItems(it);if(!cnt)return 0;n.extra=n.extra||{};for(const k in o)n.extra[k]=(n.extra[k]||0)+o[k];if(R_)R_.stolen+=cnt;
+  rdToastTo(R_?R_.tgt.owner:null,`A ${RD_FAC} raider is stealing from your storage (${cnt} items). Kill him to get it back!`,'bad');return cnt}
+function rdTakeBox(n,bx,R_){if(bx.local){const d=bx.d;if(!deps.includes(d)||!d.store)return;const ks=Object.keys(d.store).filter(k=>d.store[k]>0).sort((a,b)=>d.store[b]-d.store[a]).slice(0,RD_CFG.stacks);const it={};
+    for(const k of ks){it[k]=d.store[k];delete d.store[k]}try{if(typeof curDep!=='undefined'&&curDep===d&&!$('#panel').classList.contains('hidden'))renderDepPanel()}catch(e){}
+    if(ks.length){rdAddLoot(n,it,R_);sfx('pick',.7,n)}return}
+  if(bx.ow&&NET.role==='host')sendTo(bx.ow,{k:'rd_lt',x:bx.x,y:bx.y,z:bx.z,rid:n.id,mx:RD_CFG.stacks})}
+// the base owner (a client) empties its own box and reports what was taken
+function rdOwnerLoot(m){if(!S||!rdOK())return;let best=null,bd=2.2;for(const d of deps)if(d&&d.type==='box'){const q=dist2(d.x,d.z,+m.x,+m.z);if(q<bd&&Math.abs(d.y-(+m.y||d.y))<1.5){bd=q;best=d}}const it={};
+  if(best&&best.store){const ks=Object.keys(best.store).filter(k=>best.store[k]>0).sort((a,b)=>best.store[b]-best.store[a]).slice(0,clamp(m.mx|0,1,6));for(const k of ks){it[k]=best.store[k];delete best.store[k]}
+    try{if(curDep===best&&!$('#panel').classList.contains('hidden'))renderDepPanel()}catch(e){}}
+  hostSend({k:'rd_ltr',rid:m.rid,it,x:+m.x,z:+m.z})}
+function rdLootReply(m){const [o,cnt]=rdCleanItems(m.it);if(!cnt)return;const n=npcs.find(q=>q.id===m.rid);const R_=RD.raid;
+  if(n&&!n.dead){if(R_&&n.rd===R_.id)rdAddLoot(n,o,R_);else{n.extra=n.extra||{};for(const k in o)n.extra[k]=(n.extra[k]||0)+o[k]}}else dropBag(isFinite(+m.x)?+m.x:0,isFinite(+m.z)?+m.z:0,o,false)}
+// death: core damageNpc builds the backpack; we swap the fake kit item for raider loot (the stolen goods ride in n.extra)
+function rdRaiderLoot(n,inv){delete inv[n.kit];const add=(k,v)=>{if(ITEMS[k]&&v>0)inv[k]=(inv[k]||0)+v};
+  add('pistol_ammo',RI(8,22));add('gunpowder',RI(10,30));add('scrap',RI(10,30));add('metal_frag',RI(15,45));if(Math.random()<.4)add('pipe_bomb',RI(1,2));
+  if(Math.random()<.3)add('bpx_note',1);if(Math.random()<.3)add('duct_tape',1);if(n.kit==='rd_breach'||Math.random()<.12)add('rd_charge',n.kit==='rd_breach'?RI(1,2):1);if(Math.random()<.25)add('medical_syringe',1)}
+{const _db=dropBag;dropBag=function(x,z,inv,hadKey){const n=RD.dying;if(n&&n.rd&&inv&&typeof inv==='object'){try{rdRaiderLoot(n,inv)}catch(e){}}return _db.apply(this,arguments)}}
+{const _dn=damageNpc;damageNpc=function(n,dmg,att){if(!n||!n.rd||n.dead||NET.role==='client')return _dn.apply(this,arguments);RD.dying=n;let r;try{r=_dn.apply(this,arguments)}finally{RD.dying=null}
+  if(n.dead){try{rdOnRaiderDeath(n,att)}catch(e){console.error('raids: death',e)}}return r}}
+function rdOnRaiderDeath(n,att){const R_=RD.raid;if(R_&&R_.id===n.rd){R_.kills++;let cnt=0;for(const k in n.extra||{})cnt+=n.extra[k];if(cnt){R_.recov=(R_.recov||0)+cnt;rdToastTo(R_.tgt.owner,`Stolen loot dropped: ${cnt} items in the raider's backpack.`,'good')}
+    const mate=R_.crew.find(o=>!o.dead&&o!==n&&dist2(o.x,o.z,n.x,n.z)<40);if(mate)rdBark(mate,'down',true)}
+  if(att==='player'||(att&&att.t==='rplayer'))rdXPTo(att,'power',35,'Raider')}
+
+/* ---- director (host/solo) ---- */
+function rdCrewTick(R_,dt){R_.t+=dt;const live=R_.crew.filter(n=>!n.dead);
+  if(!live.length){rdEnd(R_);return}
+  if(R_.t>RD_CFG.maxRaid){for(const n of live)rdDespawn(n);rdEnd(R_);return}
+  if(R_.ph!=='retreat'&&live.length<=Math.max(1,Math.floor(R_.n0*.4))&&R_.n0>=3){R_.why='broken';rdRetreat(R_,'broken');return}
+  if(R_.ph!=='retreat'&&R_.tgt.owner){const c=NET.conns[R_.tgt.owner];if(!c||!c.open){rdCancel(null);return}}
+  if(R_.ph==='travel'){if(live.every(n=>n.arr)||R_.t>45){R_.ph='siege';R_.siegeT=0;rdEvalBreach(R_);if(R_.ph!=='siege')return;
+      for(const n of live){n.rs='hold';n.cov=null}if(!R_.open){const b=rdAssignBreacher(R_);if(b&&R_.charges>0){b.rs='plant'}}rdBark(live[Math.min(1,live.length-1)],'siege',true);rdSendState()}return}
+  if(R_.ph==='siege'){R_.siegeT+=dt;if(S.time>=R_.chkAt&&R_.live<=0){R_.chkAt=S.time+1;rdEvalBreach(R_);if(R_.ph!=='siege')return;
+      if(R_.open){R_.ph='loot';rdAssignLooters(R_);rdToastTo(R_.tgt.owner,`The ${RD_FAC} breached ${R_.tgt.owner?'your base':R_.tgt.name}! Looters are going in.`,'bad');rdSendState();return}
+      const b=rdAssignBreacher(R_);if(b&&R_.charges>0){if(b.rs==='hold'||b.rs==='travel')b.rs='plant'}else if(R_.charges<=0){R_.noCh+=1;if(R_.noCh>25){R_.why='spent';rdRetreat(R_,'spent');return}}}
+    if(R_.siegeT>RD_CFG.maxSiege){R_.why='time';rdRetreat(R_,'time')}return}
+  if(R_.ph==='loot'){R_.lootT+=dt;const L=R_.crew.filter(n=>!n.dead&&n.rk==='loot');if(!L.length||L.every(n=>n.rs==='flee')||R_.lootT>75){R_.why='loot';rdRetreat(R_,'loot')}return}
+  if(R_.ph==='retreat'){R_.retT=(R_.retT||0)+dt;for(const n of live){const far=rdNearestPD(n.x,n.z);if(far>95||(far>60&&dist2(n.x,n.z,R_.exit.x,R_.exit.z)<6)||(R_.retT>150&&far>40)){let c=0;for(const k in n.extra||{})c+=n.extra[k];R_.escaped+=c;rdDespawn(n)}}}}
+function rdDirector(dt){if(!rdOK()||NET.role==='client')return;if(RD.next==null)RD.next=rdFirstAt();
+  if(RD.pend){const p=RD.pend;RD.pend=null;try{rdResume(p)}catch(e){console.error('raids: resume',e)}}
+  const R_=RD.raid;
+  if(!R_){if(S.time>=RD.next)rdTryStart()}
+  else if(R_.ph==='warn'){R_.wchk=(R_.wchk||0)-dt;if(R_.wchk<=0){R_.wchk=1;if(!rdTargetAlive(R_)){rdCancel('The radio chatter stops. The crew called it off.');return}}if(S.time>=R_.te)rdLaunch(R_)}
+  else rdCrewTick(R_,dt);
+  RD.netT-=dt;if(RD.netT<=0){RD.netT=RD.raid?1.5:5;rdSendState()}}
+function rdResume(p){if(!p||!p.key)return;const T=rdFindTarget(p.key);
+  if(p.st){const [o,cnt]=rdCleanItems(p.st);if(cnt){const x=+p.cx||(T&&T.cx)||P.x,z=+p.cz||(T&&T.cz)||P.z;dropBag(x+6,z+6,o,false);rdToastLocal(`The raiders fled when you left and dropped a sack with ${cnt} of your items near the base.`,'good')}}
+  if(T)rdWarn(T,p.ph==='warn'?Math.max(20,+p.left||20):35,false)}
+
+/* ---- network state ---- */
+function rdStateObj(){const R_=RD.raid;if(!R_)return null;const T=R_.tgt;let al=0;for(const n of R_.crew)if(!n.dead)al++;
+  return{ph:R_.ph,x:+T.cx.toFixed(1),z:+T.cz.toFixed(1),y:+T.y.toFixed(2),nm:T.name,ow:T.owner||NET.myId||null,te:R_.te,al,n0:R_.n0,ch:R_.charges}}
+function rdSendState(){if(NET.role!=='host')return;const st=rdStateObj();const ch=RD.cvis.filter(c=>c.rid).map(c=>[c.id,+c.x.toFixed(2),+c.y.toFixed(2),+c.z.toFixed(2),+c.nx.toFixed(3),+c.nz.toFixed(3),c.t0,c.fu]);
+  netBroadcast({k:'rd_st',s:st,ch})}
+function rdApplyMarker(){RD.mkT=0;rdMarkerTick(0)}
+function rdMarkerTick(dt){RD.mkT-=dt;if(RD.mkT>0)return;RD.mkT=.5;const st=NET.role==='client'?RD.cst:rdStateObj();
+  if(!st){if(RD.mkKey){RD.mkKey='';try{if(typeof hudMarkerRemove==='function')hudMarkerRemove('rd_raid')}catch(e){}}return}let lab;
+  if(st.ph==='warn'){const s=Math.max(0,Math.ceil(st.te-S.time));lab=`RAID ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`}else lab=st.ph==='retreat'?'RAIDERS FLEEING':`RAID · ${st.al} raider${st.al===1?'':'s'}`;
+  if(lab===RD.mkKey)return;RD.mkKey=lab;try{if(typeof hudMarker==='function')hudMarker('rd_raid',{x:st.x,z:st.z,label:lab,color:'#ff5a3a',icon:'base'})}catch(e){}}
+
+/* ================= infected nests ================= */
+function rdRng(seed){let a=seed>>>0;return()=>{a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function rdBN(x0,z0,x1,z1){try{return typeof WX!=='undefined'&&WX.boxesNear?WX.boxesNear(x0,z0,x1,z1)||[]:[]}catch(e){return[]}}
+function rdClearAt(x,z,y,r){for(const b of rdBN(x-r,z-r,x+r,z+r))if(b.maxy>y+.25&&b.miny<y+2.1)return false;return true}
+function rdRoofed(x,z,y){for(const b of rdBN(x-.05,z-.05,x+.05,z+.05))if(x>=b.minx&&x<=b.maxx&&z>=b.minz&&z<=b.maxz&&b.miny>y+2.1&&b.miny<y+16)return true;return false}
+function rdFloorOK(x,z,y){let ok=Math.abs(groundH(x,z)-y)<.4;if(!ok)for(const b of rdBN(x-.05,z-.05,x+.05,z+.05))if(x>=b.minx&&x<=b.maxx&&z>=b.minz&&z<=b.maxz&&Math.abs(b.maxy-y)<.35){ok=true;break}return ok}
+function rdAvoid(x,z){try{if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready&&dist2(x,z,CAMP.x,CAMP.z)<CAMP.r+40)return true}catch(e){}
+  try{if(typeof SY_ZONES!=='undefined')for(const Z of SY_ZONES)if(Z&&isFinite(Z.x)&&dist2(x,z,Z.x,Z.z)<(Z.r||20)+35)return true}catch(e){}
+  try{if(typeof SY!=='undefined'&&SY.L)for(const k in SY.L){const v=SY.L[k];if(v&&typeof v==='object'&&isFinite(v.x)&&isFinite(v.z)&&dist2(x,z,v.x,v.z)<45)return true}}catch(e){}return false}
+function rdSiteIn(r,tag,rng){const y=r.y;if(!isFinite(y)||r.x1-r.x0<4||r.z1-r.z0<4)return null;const cx0=(r.x0+r.x1)/2,cz0=(r.z0+r.z1)/2;if(rdAvoid(cx0,cz0))return null;
+  const pts=[];for(let x=r.x0+1.5;x<=r.x1-1.5;x+=1.4)for(let z=r.z0+1.5;z<=r.z1-1.5;z+=1.4)pts.push([x,z]);pts.sort((a,b)=>dist2(a[0],a[1],cx0,cz0)-dist2(b[0],b[1],cx0,cz0));
+  for(const [x,z] of pts.slice(0,40)){if(!rdClearAt(x,z,y,1.1)||!rdRoofed(x,z,y)||!rdFloorOK(x,z,y))continue;const pods=[];const a0=rng()*6.283;
+    for(let i=0;i<7&&pods.length<4;i++){const a=a0+i*1.3,rr=2+(i%2)*.9;const px=x+Math.sin(a)*rr,pz=z+Math.cos(a)*rr;if(px<r.x0||px>r.x1||pz<r.z0||pz>r.z1)continue;
+      if(!rdClearAt(px,pz,y,.95)||!rdRoofed(px,pz,y)||!rdFloorOK(px,pz,y)||pods.some(q=>dist2(q.x,q.z,px,pz)<1.5))continue;pods.push({x:px,z:pz,y,s:.85+rng()*.3,rot:rng()*6.283})}
+    if(pods.length>=3)return{x,z,y,tag,pods}}return null}
+function rdFindSites(){const rng=rdRng(0x5EED7A1D),out=[];const far=s=>out.every(o=>dist2(o.x,o.z,s.x,s.z)>55);
+  const bl=(L,pred)=>(Array.isArray(L)?L:[]).filter(b=>b&&b.ent&&isFinite(b.x0)&&isFinite(b.y0)&&pred(b));
+  const rect=(b,i)=>({x0:b.x0+i,x1:b.x1-i,z0:b.z0+i,z1:b.z1-i,y:b.y0});
+  const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));const t=a[i];a[i]=a[j];a[j]=t}return a};
+  const take=(list,tag,n)=>{let k=0;for(const r of list){if(k>=n)break;const s=rdSiteIn(r,tag,rng);if(s&&far(s)){out.push(s);k++}}};
+  try{const C=typeof CITY!=='undefined'?CITY.blds:null;take(shuffle(bl(C,b=>b.dist==='ind').map(b=>rect(b,2))),'Saltreach warehouse',3);take(shuffle(bl(C,b=>b.dist==='dt'||b.dist==='dtc').map(b=>rect(b,1.8))),'Ironvale ground floor',1)}catch(e){}
+  try{const C2b=typeof CITY2!=='undefined'?CITY2.blds:null;take(shuffle(bl(C2b,b=>b.dist==='bw'||b.dist==='vm'||b.dist==='ts')).map(b=>rect(b,1.8)),'derelict warehouse',1)}catch(e){}
+  try{if(typeof WX!=='undefined'&&Array.isArray(WX.indoor))take(shuffle(WX.indoor.filter(r=>r&&isFinite(r.x0)&&isFinite(r.y)).map(r=>({x0:r.x0,x1:r.x1,z0:r.z0,z1:r.z1,y:r.y}))),'Marrow Creek cellar',1)}catch(e){}
+  return out}
+function rdNestsInit(){if(!RD.sites){try{RD.sites=rdFindSites()}catch(e){console.error('raids: nest sites',e);RD.sites=[]}}
+  if(!RD.built){RD.built=true;const geo=rdPodGeo();RD.nests=RD.sites.map((s,i)=>{const rng=rdRng(0xA11CE+i*977);let g=null;try{g=new THREE.Mesh(rdNestGeo(rng),RD_MAT.flesh);g.position.set(s.x,s.y+.01,s.z);g.receiveShadow=true}catch(e){g=null}
+      const pods=s.pods.map((q,j)=>{const m=new THREE.Mesh(geo,RD_MAT.flesh);m.position.set(q.x,q.y,q.z);m.rotation.y=q.rot;m.scale.setScalar(q.s);m.castShadow=true;m.receiveShadow=true;
+        return{i:j,x:q.x,y:q.y,z:q.z,s:q.s,hp:RD_CFG.podHp,max:RD_CFG.podHp,obj:m,e:null,ph:rng()*6.283,hitT:-9}});
+      return{i,x:s.x,y:s.y,z:s.z,tag:s.tag,pods,st:'live',rg:0,disc:false,g,spT:R(5,15),defT:-99}})}
+  for(const N of RD.nests){if(N.g)world.add(N.g);N.st='live';N.rg=0;N.disc=false;N.spT=R(5,15);for(const p of N.pods){p.hp=p.max;world.add(p.obj);rdPodVis(N,p,false);rdPodEnt(N,p,true)}}}
+function rdPodEnt(N,p,on){if(on){if(!p.e)p.e={id:'rdp'+N.i+'_'+p.i,t:'rd_pod',x:p.x,z:p.z,y:p.y,r:.62*p.s,ph:1.55*p.s,solid:1,rdN:N.i,rdP:p.i,obj:p.obj};if(!ents.includes(p.e))ents.push(p.e)}
+  else if(p.e){const k=ents.indexOf(p.e);if(k>=0)ents.splice(k,1)}}
+function rdPodVis(N,p,fx){const dead=p.hp<=0;p.obj.userData.dead=dead;if(dead){p.obj.scale.set(p.s*1.1,p.s*.22,p.s*1.1);if(fx){try{burst({x:p.x,y:p.y+.9,z:p.z},CHIP.flesh,26,4,3.2);burst({x:p.x,y:p.y+.9,z:p.z},['#e0c860','#b8d050'],10,3,2.5);sfx('flesh',1.2,p);sfx('crumble',.5,p)}catch(e){}}}
+  else p.obj.scale.setScalar(p.s)}
+function rdNestOf(e){return e&&RD.nests[e.rdN]}
+// authoritative pod damage (host/solo); clients forward their hits
+function rdPodHurt(ni,pi,dmg,src,kind){const N=RD.nests[ni];if(!N||N.st!=='live'||!(dmg>0))return;const p=N.pods[pi];if(!p||p.hp<=0)return;
+  if(NET.role==='client'){hostSend({k:'rd_ph',i:ni,p:pi,d:+dmg.toFixed(1),ty:kind||''});return}
+  p.hp=Math.max(0,p.hp-dmg);p.hitT=S.time;RD.nsDirty=true;if(kind!=='fire'&&Math.random()<.22&&S.time-N.defT>6){N.defT=S.time;rdNestSpawn(N,true)}
+  if(p.hp<=0)rdPodDie(N,p,src)}
+function rdPodDie(N,p,src){rdPodEnt(N,p,false);rdPodVis(N,p,true);const inv={};const add=(k,v)=>{if(ITEMS[k]&&v>0)inv[k]=(inv[k]||0)+v};
+  add('scrap',RI(15,35));add('metal_frag',RI(25,60));add('chemicals',RI(1,3));add('cloth',RI(8,20));if(Math.random()<.4)add('bpx_note',1);if(Math.random()<.3)add('toxin_vial',1);
+  if(Math.random()<.25)add('pipe_bomb',1);if(Math.random()<.35)add('medical_syringe',1);if(Math.random()<.3)add('gunpowder',RI(10,25));if(Math.random()<.2)add('painkillers',1);
+  try{dropBag(p.x+R(-.4,.4),p.z+R(-.4,.4),inv,false)}catch(e){}rdXPTo(src,'power',40,'Growth pod');
+  if(N.pods.every(q=>q.hp<=0)){N.st='dead';N.rg=S.time+RD_CFG.regrowDays*S.dayLen;N.disc=true;rdXPNear(N.x,N.z,60,'survivor',150,'Nest cleared');
+    rdToast(`Infected nest destroyed (${N.tag}). It will regrow in about ${RD_CFG.regrowDays} days.`,'good')}
+  RD.nsDirty=true;rdSendNests()}
+ENT_HIT.rd_pod=(e,dmg,src,pt,o)=>{o=o||{};const N=rdNestOf(e);if(!N)return;const p=N.pods[e.rdP];if(!p||p.hp<=0)return;
+  let k=1;if(o.melee){const id=o.id||'';k=/sledge|fire_axe|machete|katana/.test(id)?.75:.55}else if(o.proj){k=o.proj.kind==='bullet'?.3:.45}else if(o.vehicle)k=.4;
+  try{burst(pt||{x:p.x,y:p.y+1,z:p.z},CHIP.flesh,8,2,1.6);sfx('flesh',.8,p)}catch(e2){}if(src==='player')try{hitmark(false)}catch(e2){}p.hitT=S.time;
+  rdPodHurt(N.i,p.i,(+dmg||0)*k,src,o.melee?'melee':'hit');if(src==='player')tip('rd_podhit','Growth pods','Bullets and blades barely hurt these. <b>Fire</b> (molotovs, flame traps) and <b>explosives</b> (pipe bombs, Breach Charges) tear them apart.')};
+function rdBlastPods(x,y,z,rr,dd,src){for(const N of RD.nests){if(N.st!=='live'||dist2(N.x,N.z,x,z)>rr+8)continue;for(const p of N.pods){if(p.hp<=0)continue;const d=Math.hypot(p.x-x,p.y+.8-y,p.z-z);if(d>rr+.7)continue;
+    const k=1-Math.min(1,d/(rr+.7));rdPodHurt(N.i,p.i,dd*(.35+.65*k)*2.5,src,'blast')}}}
+function rdFireTick(){const F=typeof IX!=='undefined'&&IX&&Array.isArray(IX.fires)?IX.fires:null;if(!F||!F.length)return;
+  for(const f of F){if(!f.auth||!(f.t<f.life))continue;for(const N of RD.nests){if(N.st!=='live'||dist2(N.x,N.z,f.x,f.z)>(f.r||4)+6)continue;
+    for(const p of N.pods)if(p.hp>0&&dist2(p.x,p.z,f.x,f.z)<(f.r||4)+.7&&Math.abs(p.y-f.y)<2.2)rdPodHurt(N.i,p.i,16,f.src||'player','fire')}}}
+if(typeof explode==='function'){const _ex=explode;explode=function(pos,radius,dmg,src,opts){const r=_ex.apply(this,arguments);try{const o=opts||{};
+  if(pos&&S&&!o.remote&&o.auth!==false&&RD.nests.length)rdBlastPods(+pos.x||0,+pos.y||0,+pos.z||0,radius>0?radius:6,dmg>0?dmg:100,src||'player')}catch(e){console.error('raids: blast',e)}return r}}
+function rdNestSpawn(N,def){const live=zombies.filter(z=>z&&z.rdNest===N.i&&!z.dead&&!z.rm).length;if(live>=(def?RD_CFG.nestCap+2:RD_CFG.nestCap))return;
+  const a=R(0,6.283),r=R(.6,1.6);const x=N.x+Math.sin(a)*r,z=N.z+Math.cos(a)*r;let zb=null;
+  try{zb=spawnZombie(def?pick(['runner','shambler']):pick(['shambler','shambler','runner','burster']),x,z,{y:N.y,indoor:true,night:!def,home:{x:N.x,z:N.z},state:def?'investigate':'idle'})}catch(e){zb=null}
+  if(zb){zb.rdNest=N.i;if(def){zb.gx=P.x;zb.gz=P.z;zb.wT=10}try{burst({x,y:N.y+.4,z},CHIP.flesh,12,2,2)}catch(e){}}}
+function rdNestTick(dt){if(!RD.nests.length)return;RD.nestT-=dt;if(RD.nestT>0)return;RD.nestT=1;const night=isNight();const pl=rdPlayers();
+  for(const N of RD.nests){let near=1e9,nearP=null;for(const p of pl){const d=Math.hypot(p.x-N.x,p.z-N.z);if(d<near){near=d;nearP=p}}
+    if(N.st==='live'){if(!N.disc&&nearP&&near<RD_CFG.discoverR&&Math.abs((nearP.y||0)-N.y)<5){N.disc=true;RD.nsDirty=true;rdToast(`Infected nest discovered: ${N.tag}. Burn or blow up its growth pods.`,'warn');
+        if(nearP===P)tip('rd_nest','Infected nest','Pulsing <b>growth pods</b> breed the infected here, and more crawl out every night. Fire and explosives destroy pods fast; bullets and melee barely scratch them. Each pod drops good loot. The nest is now on your map.',true)}
+      N.spT-=1;if(night&&near<90&&N.spT<=0){N.spT=RD_CFG.nestEvery*R(.8,1.2);rdNestSpawn(N,false)}}
+    else if(N.st==='dead'&&S.time>=N.rg&&near>60){N.st='live';for(const p of N.pods){p.hp=p.max;rdPodVis(N,p,false);rdPodEnt(N,p,true)}RD.nsDirty=true;if(N.disc)rdToast(`The infected nest in the ${N.tag} has grown back.`,'warn')}}
+}
+function rdNestState(){return RD.nests.map(N=>[N.st==='live'?1:0,N.disc?1:0,Math.round(N.rg||0)].concat(N.pods.map(p=>Math.round(p.hp))))}
+function rdSendNests(){if(NET.role!=='host')return;RD.nsDirty=false;RD.nsT=.3;netBroadcast({k:'rd_ns',n:rdNestState()})}
+function rdApplyNests(L,fx){if(!Array.isArray(L))return;L.forEach((a,i)=>{const N=RD.nests[i];if(!N||!Array.isArray(a))return;N.st=a[0]?'live':'dead';N.disc=!!a[1];N.rg=+a[2]||0;
+  N.pods.forEach((p,j)=>{const hp=+a[3+j];if(!isFinite(hp))return;const was=p.hp>0;p.hp=hp;if(was&&hp<=0){rdPodEnt(N,p,false);rdPodVis(N,p,!!fx)}else if(!was&&hp>0){rdPodVis(N,p,false);rdPodEnt(N,p,true)}})})}
+// pulse + spores near the camera; HUD markers for discovered live nests close by
+function rdNestVisTick(dt){if(!RD.nests.length||!P)return;RD.pulse+=dt;const t=RD.pulse;RD_MAT.flesh.emissiveIntensity=.3+.18*Math.sin(t*2.2);
+  for(const N of RD.nests){const d=dist2(N.x,N.z,P.x,P.z);
+    if(d<90)for(const p of N.pods){if(p.hp<=0)continue;const hit=Math.max(0,1-(S.time-p.hitT)*2);const k=1+.05*Math.sin(t*2.4+p.ph)+hit*.08*Math.sin(t*30);p.obj.scale.set(p.s*k,p.s*(1+.07*Math.sin(t*2.4+p.ph+.6)+hit*.05),p.s*k);
+      if(d<30&&Math.random()<dt*.6)try{burst({x:p.x+R(-.3,.3),y:p.y+1.3*p.s,z:p.z+R(-.3,.3)},['#c8d060','#e0a050','#a8c040'],2,.4,.8,-.3,1.6)}catch(e){}}
+    const want=N.disc&&N.st==='live'&&d<170;const id='rd_nest'+N.i;if(want!==!!RD.nmk[id]){RD.nmk[id]=want;try{if(want)hudMarker(id,{x:N.x,z:N.z,label:'Infected nest',color:'#d04050',icon:'blood'});else hudMarkerRemove(id)}catch(e){}}}}
+
+/* ---- per-tick hooks ---- */
+onHook('worldTick',dt=>{if(!rdOK())return;try{rdDirector(dt)}catch(e){console.error('raids: director',e)}try{rdNestTick(dt)}catch(e){console.error('raids: nests',e)}
+  RD.fireT2=(RD.fireT2||0)-dt;if(RD.fireT2<=0){RD.fireT2=.5;try{rdFireTick()}catch(e){}}
+  if(NET.role==='host'){RD.nsT-=dt;RD.nsFull-=dt;if((RD.nsDirty&&RD.nsT<=0)||RD.nsFull<=0){RD.nsFull=5;rdSendNests()}}});
+onHook('clientTick',dt=>{if(!rdOK())return;if(RD.reqT>0){RD.reqT-=dt;if(RD.reqT<=0)hostSend({k:'rd_req'})}
+  RD.fireT2=(RD.fireT2||0)-dt;if(RD.fireT2<=0){RD.fireT2=.5;try{rdFireTick()}catch(e){}}});
+onHook('anyTick',dt=>{if(!rdOK())return;try{rdChargesTick(dt);rdBubTick(dt);rdNestVisTick(dt);rdMarkerTick(dt)}catch(e){console.error('raids: tick',e)}
+  for(const t of RD.trs)if(t.t>0){t.t-=dt;if(t.t<=0)t.l.visible=false}});
+onHook('newGame',()=>{for(const c of RD.cvis.slice())rdRemoveCharge(c);RD.raid=null;RD.next=null;RD.cnt=0;RD.pend=null;RD.cst=null;RD.mkKey='';try{if(typeof hudMarkerRemove==='function')hudMarkerRemove('rd_raid')}catch(e){}RD.nsDirty=false;RD.nsFull=2;RD.reqT=NET.role==='client'?2.5:0;
+  for(const k in RD.nmk)RD.nmk[k]=false;for(const b of RD.bub){b.life=0;b.s.visible=false;b.n=null}try{rdNestsInit()}catch(e){console.error('raids: nests init',e)}});
+
+/* ---- network ---- */
+if(typeof RELAY!=='undefined')RELAY.add('rd_cv');
+function rdOnMsg(m){switch(m.k){
+  case 'rd_st':if(NET.role==='client'){RD.cst=m.s||null;rdApplyMarker();const ids=new Set();for(const a of Array.isArray(m.ch)?m.ch:[]){if(!Array.isArray(a))continue;ids.add(a[0]);
+      if(!RD.cvis.some(c=>c.id===a[0]))rdAddCharge({id:a[0],rid:1,x:+a[1],y:+a[2],z:+a[3],nx:+a[4],nz:+a[5],t0:+a[6],fu:+a[7]||RD_CFG.fuse,auth:false})}
+    for(const c of RD.cvis.slice())if(c.rid&&!c.auth&&!ids.has(c.id)&&c.t0+c.fu-S.time>.8)rdRemoveCharge(c)}break;
+  case 'rd_msg':if(NET.role==='client'&&m.t)rdToastLocal(String(m.t).slice(0,240),m.c);break;
+  case 'rd_bk':if(NET.role==='client'){const n=npcs.find(q=>q.id===m.i);if(n&&m.s)rdBubble(n,String(m.s).slice(0,60))}break;
+  case 'rd_tr':if(NET.role==='client'&&Array.isArray(m.a)&&Array.isArray(m.b)){rdTracer(+m.a[0],+m.a[1],+m.a[2],+m.b[0],+m.b[1],+m.b[2]);const p={x:+m.a[0],y:+m.a[1],z:+m.a[2]};sfx('shot',+m.v||1,p);try{npcMuzzle(new V3(p.x,p.y,p.z))}catch(e){}}break;
+  case 'rd_ns':if(NET.role==='client')rdApplyNests(m.n,true);break;
+  case 'rd_xp':if(NET.role==='client')rdXP(String(m.tr||'power'),clamp(+m.a||0,0,500),String(m.w||'Raids'));break;
+  case 'rd_ph':if(NET.role==='host')rdPodHurt(m.i|0,m.p|0,clamp(+m.d||0,0,900),remotes[m.from]||'player',String(m.ty||''));break;
+  case 'rd_lt':if(NET.role==='client')rdOwnerLoot(m);break;
+  case 'rd_ltr':if(NET.role==='host')rdLootReply(m);break;
+  case 'rd_cv':if(m.from!==NET.myId&&!RD.cvis.some(c=>c.id===m.id)&&isFinite(+m.x))rdAddCharge({id:m.id,x:+m.x,y:+m.y,z:+m.z,nx:+m.nx||0,nz:+m.nz||1,t0:+m.t0||S.time,fu:clamp(+m.fu||7,1,15),auth:false});break;
+  case 'rd_req':if(NET.role==='host'&&m.from){const st=rdStateObj();const ch=RD.cvis.filter(c=>c.rid).map(c=>[c.id,+c.x.toFixed(2),+c.y.toFixed(2),+c.z.toFixed(2),+c.nx.toFixed(3),+c.nz.toFixed(3),c.t0,c.fu]);
+      sendTo(m.from,{k:'rd_st',s:st,ch});sendTo(m.from,{k:'rd_ns',n:rdNestState()})}break}}
+onHook('netMsg',m=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='rd_')return;try{rdOnMsg(m)}catch(e){console.error('raids: net',e)}});
+
+/* ---- saves (host/solo: world.ext.raids) ---- */
+onHook('saveState',w=>{if(!w||NET.role==='client')return;try{w.ext=w.ext||{};const R_=RD.raid;let pend=null;
+  if(R_&&R_.tgt){const st={};if(R_.ph!=='warn')for(const n of R_.crew)if(!n.dead&&n.extra)for(const k in n.extra)st[k]=(st[k]||0)+n.extra[k];const T=R_.tgt;
+    pend={ph:R_.ph,key:T.key,cx:+T.cx.toFixed(1),cz:+T.cz.toFixed(1),left:R_.ph==='warn'?Math.max(0,+(R_.te-S.time).toFixed(1)):0,st}}
+  w.ext.raids={v:1,next:RD.next==null?null:+RD.next.toFixed(1),cnt:RD.cnt,pend,nests:RD.nests.map(N=>({l:N.st==='live'?1:0,rg:+(N.rg||0).toFixed(1),d:N.disc?1:0,hp:N.pods.map(p=>Math.round(p.hp))}))}}catch(e){console.error('raids: save',e)}});
+onHook('loadState',w=>{const x=w&&w.ext&&w.ext.raids;if(!x||typeof x!=='object')return;try{if(x.next!=null&&isFinite(+x.next))RD.next=+x.next;RD.cnt=x.cnt|0;
+  if(Array.isArray(x.nests))x.nests.forEach((o,i)=>{const N=RD.nests[i];if(!N||!o)return;N.disc=!!o.d;N.rg=+o.rg||0;N.st=o.l?'live':'dead';
+    N.pods.forEach((p,j)=>{const hp=Array.isArray(o.hp)&&isFinite(+o.hp[j])?clamp(+o.hp[j],0,p.max):(o.l?p.max:0);p.hp=hp;rdPodVis(N,p,false);rdPodEnt(N,p,hp>0)});if(N.st==='live'&&N.pods.every(p=>p.hp<=0))N.st='dead'});
+  if(x.pend&&typeof x.pend==='object'&&x.pend.key)RD.pend=x.pend}catch(e){console.error('raids: load',e)}});
+
+/* ---- map, HUD, INFO, guide ---- */
+onHook('bigmap',(g,s)=>{if(!S)return;try{g.save();g.font='bold 12px Roboto Condensed,Arial';
+  for(const N of RD.nests){if(!N.disc)continue;const x=N.x*s,z=N.z*s;g.fillStyle=N.st==='live'?'#c0303c':'#6a6260';g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.arc(x,z,5,0,7);g.fill();g.stroke();
+    if(N.st==='live'){g.strokeStyle='rgba(220,60,70,.6)';g.beginPath();g.arc(x,z,9,0,7);g.stroke()}const t=N.st==='live'?'Infected nest':'Nest (cleared, regrows day '+(Math.floor((N.rg||0)/S.dayLen)+1)+')';
+    g.fillStyle='rgba(0,0,0,.65)';g.fillText(t,x+9,z+4);g.fillStyle=N.st==='live'?'#ff8a90':'#b8b0a8';g.fillText(t,x+8,z+3)}
+  const st=NET.role==='client'?RD.cst:rdStateObj();if(st){const x=st.x*s,z=st.z*s;g.strokeStyle='#ff5a3a';g.lineWidth=2.5;g.beginPath();g.arc(x,z,12+3*Math.sin(performance.now()/200),0,7);g.stroke();
+    const t=st.ph==='warn'?'RAID INCOMING':'RAID IN PROGRESS';g.fillStyle='rgba(0,0,0,.7)';g.fillText(t,x+15,z-9);g.fillStyle='#ff8a6a';g.fillText(t,x+14,z-10)}
+  g.restore()}catch(e){console.error('raids: map',e)}});
+const RD_INFO_R={k:'Raider',t:'Cinder Dog',d:'A scavenger raider crew that hits player bases for loot. They shoot from cover, blow walls with breach charges and run with whatever they can carry.',
+  rows:[['Loot','Explosives, ammo, blueprint schematics, and anything they stole from you'],['Fight','Turrets, traps and closed doors. Kill the looters before they get away']],g:'rdraids'};
+{const N0=INFO.npc;try{Object.defineProperty(INFO,'npc',{get(){return RD.lookR?RD_INFO_R:N0},set(v){},configurable:true,enumerable:true})}catch(e){}}
+INFO.rd_pod={k:'Infected nest',t:'Growth Pod',d:'A pulsing sac of infected flesh rooted in the floor. It breeds the infected that crawl out of here at night.',
+  rows:[['Destroy','Fire and explosives work best; bullets and blades barely hurt it'],['Reward','Every pod drops loot; clearing the nest gives Survivor XP'],['Regrow','Cleared nests grow back after about 3 days']],g:'rdraids'};
+onHook('hud',()=>{if(!S||!P)return;RD.hudN++;if(RD.hudN%4)return;let look=false;
+  try{let any=false;for(const n of npcs)if(n.role==='raider'&&!n.dead&&Math.abs(n.x-P.x)<40&&Math.abs(n.z-P.z)<40){any=true;break}
+    if(any){const {o,d}=aimRay();let bt=41;let br=false;for(const n of npcs){if(n.dead||Math.abs(n.x-o.x)>42||Math.abs(n.z-o.z)>42)continue;const t=rayCyl(o,d,n.x,n.z,.42,n.y,n.y+1.9,40);if(t!==null&&t<bt){bt=t;br=n.role==='raider'}}
+      if(bt>40){for(const n of npcs)if(n.role==='raider'&&!n.dead&&n.state==='chase'&&dist2(n.x,n.z,P.x,P.z)<35){br=true;break}}look=br}}catch(e){}
+  if(look!==RD.lookR){RD.lookR=look;try{lastInfo=''}catch(e){}}});
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='rdraids'))GUIDE.push({id:'rdraids',t:'Raids & Infected Nests',h:`<h2>Raids &amp; Infected Nests</h2>
+<p class="lead">Your base is worth something now, and someone has noticed.</p>
+<h3>The Cinder Dogs</h3><p>A scavenger crew in rust-orange bandanas and welding goggles. Every few days (never in your first two) they pick one of your bases and hit it. Bigger, better-built and better-stocked bases draw bigger crews: 3 to 6 raiders, with more charges for stone and metal.</p>
+<ul><li><b>Warning:</b> you hear them first. A <b>radio intercept</b> names the base and the time, a red marker shows it on the compass, and a countdown of about three in-game hours starts.</li>
+<li><b>The attack:</b> they walk in from 110-150 m away. Gunners take cover behind rocks and trees and shoot anything that defends the base: you, your friends, turrets, your dog, even the infected.</li>
+<li><b>The breacher</b> sticks a beeping <b>Breach Charge</b> on your weakest wall or door. It blows a few seconds later. A sheet metal door or a stone wall can take one or two; metal walls take several.</li>
+<li><b>Looters</b> go through the gap and empty your storage boxes. What they take is really gone from the box, but it rides in their backpack: <b>kill them and you get it back</b>.</li>
+<li>When the crew is broken, out of charges or done looting, they run. Anything they carry when they escape is lost.</li></ul>
+<h3>How to defend</h3><table><tr><th>Do</th><th>Why</th></tr>
+<tr><td>Close every gap and keep doors shut</td><td>An open doorway or missing wall skips the breach entirely.</td></tr>
+<tr><td>Upgrade the weakest piece</td><td>The breacher always goes for the cheapest wall or door to blow. A sheet metal door beats a wooden one.</td></tr>
+<tr><td>Auto turrets, spikes, shock fences, flame traps</td><td>They fire on raiders like any hostile. Put a turret where it can see the outside of your walls.</td></tr>
+<tr><td>Fight from inside</td><td>Raiders cannot see you inside a closed base. Wait for the breach, then hold the gap.</td></tr>
+<tr><td>Split your loot</td><td>Several boxes in several bases means one raid never takes everything.</td></tr></table>
+<div class="box">Raiders only come while you (or, in co-op, the base's owner) are in the game. The host runs them; offline players' bases are never hit. They skip Red Moon nights and story fights. Their bodies drop explosives, ammo, blueprint schematics and the odd Breach Charge.</div>
+<h3>Breach Charge</h3><p>Loot them from breachers or craft them under <b>Raiding</b> (40 gunpowder, 1 duct tape, 1 electronics). Look at a wall, door or growth pod up close and left click. It beeps faster and faster and blows after 7 seconds.</p>
+<h3>Infected nests</h3><p>Dark interiors around the map (Saltreach warehouses, city ground floors, a Marrow Creek cellar) hide <b>nests</b>: a carpet of infected flesh with 3-4 pulsing <b>growth pods</b>.</p>
+<ul><li>At night they breed: infected crawl out while anyone is nearby. Hitting a pod can wake its guards.</li>
+<li><b>Fire</b> (molotovs) and <b>explosives</b> (pipe bombs, Breach Charges) destroy pods quickly. Bullets do very little, and melee takes a lot of swings.</li>
+<li>Every pod drops good loot. Clearing a whole nest gives Survivor XP.</li>
+<li>Once found, a nest stays on your map. A cleared nest grows back after about three days.</li></ul>`});
+
+/* ---- console helpers & public API ---- */
+function rdDebug(cmd,arg){if(!S||NET.role==='client')return'host/solo only';cmd=cmd||'state';
+  if(cmd==='raid'){if(RD.raid)rdCancel(null);let L=rdCandidates();if(arg&&arg.any)L=rdLocalBases();if(!L.length)return'no eligible base (needs '+RD_CFG.minPieces+'+ pieces on reachable ground)';
+    L.sort((a,b)=>dist2(a.cx,a.cz,P.x,P.z)-dist2(b.cx,b.cz,P.x,P.z));rdWarn(L[0],typeof arg==='number'?arg:10);return'raid warned on '+L[0].name}
+  if(cmd==='now'){if(RD.raid&&RD.raid.ph==='warn')RD.raid.te=S.time;return'launching'}
+  if(cmd==='arrive'){const R_=RD.raid;if(!R_||!R_.rally)return'no crew';for(const n of R_.crew)if(!n.dead){n.x=R_.rally.x+n.ofs.x;n.z=R_.rally.z+n.ofs.z;n.y=supportH(n.x,n.z,groundH(n.x,n.z)+1.5,.4);n.arr=1}return'crew at the rally point'}
+  if(cmd==='end'){rdCancel('Debug: raid cancelled.');return'cancelled'}
+  if(cmd==='nest'){const N=RD.nests.slice().sort((a,b)=>dist2(a.x,a.z,P.x,P.z)-dist2(b.x,b.z,P.x,P.z))[typeof arg==='number'?arg:0];if(!N)return'no nests';
+    P.x=N.x+3.2;P.z=N.z+3.2;P.y=supportH(P.x,P.z,N.y+.6);P.vy=0;return'at nest '+N.i+' ('+N.tag+')'}
+  if(cmd==='state')return RAIDS.state();return'cmds: raid [secs] · now · arrive · end · nest [i] · state'}
+var RAIDS={cfg:RD_CFG,force:secs=>rdDebug('raid',secs),
+  state:()=>{const R_=RD.raid;return{next:RD.next,inDays:RD.next!=null&&S?+((RD.next-S.time)/S.dayLen).toFixed(2):null,raid:R_?{ph:R_.ph,target:R_.tgt.name,alive:R_.crew.filter(n=>!n.dead).length,n0:R_.n0,charges:R_.charges,live:R_.live,stolen:R_.stolen,kills:R_.kills,breach:R_.breach?{open:!!R_.breach.open,door:!!R_.breach.door,cost:Math.round(R_.breach.cost)}:null,roles:R_.crew.map(n=>n.dead?'dead':n.rk+':'+n.rs)}:null,
+    nests:RD.nests.map(N=>({i:N.i,tag:N.tag,x:Math.round(N.x),z:Math.round(N.z),y:+N.y.toFixed(1),st:N.st,disc:N.disc,hp:N.pods.map(p=>Math.round(p.hp))}))}},
+  nests:()=>RD.nests,setOn:b=>{RD_CFG.on=!!b;return RD_CFG.on}};
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
