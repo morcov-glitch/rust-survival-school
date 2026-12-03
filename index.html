@@ -25369,13 +25369,16 @@ try{window.SURV=SURV}catch(e){}
 //   stitched leather fingers and palm, padded knuckles and finger bases, a gauntlet cuff with a strap pulled over the sleeve.
 //   Wearing armour (any Armour item or protection ≥ 20%) swaps them for dark tactical gloves. Only materials change and the
 //   bare forearm becomes the cuff: the hands module's groups, pivots and grip points are untouched.
-// · Body: your own legs, hips and belly (the shared character rig, in your multiplayer palette with the colours of the shirt /
-//   trousers you wear) rendered in the world scene, offset behind the camera so it never blocks the view. Its legs walk / run
-//   / strafe / back-pedal in step with your real speed and direction, crouch, slide, tuck when jumping and dangle when
-//   falling, sit in vehicles and sit astride a horse. Head, neck and arms are collapsed (the viewmodel owns the arms); the
-//   chest folds away when you look steeply down. Hidden while swimming, climbing, on ledges or wall-running, in third-person
-//   vehicle / horse cameras, in photo mode, in the cinema intro and when dead. A second, invisible full-body copy casts your
-//   shadow. Toggle with FPB.setBody(false|true) (saved).
+// · Body: your own body (the shared character rig, in your multiplayer palette with the colours of the shirt / trousers you
+//   wear, backpack straps over the chest) rendered in the world scene. The neck sits just behind and below the eye, so looking
+//   down shows the shirt front, straps and belt, then the legs and boots (the legs lean slightly forward from the hips so the
+//   boots end up just ahead). Its legs walk / run / strafe / back-pedal in step with your real speed and direction, crouch,
+//   slide, tuck when jumping and dangle when falling, sit in vehicles and sit astride a horse. Head, neck, forearms and hands
+//   are never shown (camera / viewmodel). Climbing, ledge hangs, wall-runs, vaults and the slide hand: the upper arms are
+//   shown and point from the body's shoulders along the parkour arm viewmodels (PKV) to the grab points; while hanging or
+//   pulling up the shoulders sit under the eye, so they and the upper chest show at the bottom of the view. Hidden while
+//   swimming, in third-person vehicle / horse cameras, in photo mode, in the cinema intro and when dead. A second, invisible
+//   full-body copy casts your shadow. Toggle with FPB.setBody(false|true) (saved). Group names fpBody / fpBodyShadow.
 // API: FPB.setBody(on) · FPB.body() → {on,shown,mode} · FPB.bowClearance() → min gaps (m) between the arrow and each hand
 const FPB=(()=>{
 const HP=Math.PI/2,TAU=Math.PI*2;
@@ -25573,7 +25576,7 @@ function lhExtra(dt){if(typeof HANDS==='undefined'||!HANDS||!HANDS.left)return;c
   place(L.A,true,tp,th,LX.e,o,bend);fingers(L.A,f.f,f.t,Math.min(1,dt*16))}
 
 /* =============================== body =============================== */
-const BD={r:null,sh:null,on:false,yaw:0,ph:0,cw:0,sw:0,aw:0,sit:0,ast:0,hang:0,chest:1,dirF:1,dirS:0,key:'',pitch:0,fwd:new V3(),p:new V3(),mode:'stand',hidT:0};
+const BD={r:null,sh:null,on:false,clb:0,yaw:0,ph:0,cw:0,sw:0,aw:0,sit:0,ast:0,hang:0,chest:1,dirF:1,dirS:0,key:'',pitch:0,fwd:new V3(),p:new V3(),mode:'stand',hidT:0};
 const BSH=['#4d6a8a','#7a4a3a','#5d6b3f','#8a7a5a','#3f5f5a','#6b4f6f','#9a6a3a'],BPA=['#3e4a5a','#4a3f33','#3d3d3d','#5a5040'];
 function myHash(){const key=String((typeof NET!=='undefined'&&NET&&(NET.myId||NET.name))||'me');let h=2166136261;for(let i=0;i<key.length;i++){h^=key.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
 function bodyCols(){const h=myHash();let shirt=BSH[h%BSH.length],pants=BPA[(h>>4)%BPA.length];
@@ -25581,12 +25584,18 @@ function bodyCols(){const h=myHash();let shirt=BSH[h%BSH.length],pants=BPA[(h>>4
 const _bc=new THREE.Color();
 function slot(r,i,hex,mul){if(!r||!r.pal)return;_bc.copy(col(hex));r.pal[i*3]=_bc.r*mul;r.pal[i*3+1]=_bc.g*mul;r.pal[i*3+2]=_bc.b*mul}
 function recolour(){const c=bodyCols();if(c.key===BD.key)return;BD.key=c.key;for(const r of[BD.r,BD.sh]){if(!r)continue;slot(r,1,c.shirt,1);slot(r,2,c.shirt,.7);slot(r,3,c.pants,1);slot(r,4,c.pants,.78)}}
+function fpClothMat(pal){const m=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.93,metalness:0,flatShading:false});m.skinning=true;
+  m.userData.g2skip=1;m.userData.g2rig=1;m.userData.fpCloth=1;m.defines={G4_NOAO:''};const u={value:pal};
+  m.onBeforeCompile=sh=>{sh.uniforms.fpPal=u;sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nattribute float aSlot;\nuniform vec3 fpPal[14];').replace('#include <color_vertex>','#include <color_vertex>\nvColor.xyz*=fpPal[int(aSlot+.5)];')};
+  m.customProgramCacheKey=()=>'fpcloth1';return m}
 function bodyBuild(){if(BD.r||BD.fail)return !!BD.r;if(typeof makeRig!=='function'||typeof scene==='undefined')return false;
-  try{const c=bodyCols(),o={shirt:c.shirt,pants:c.pants,hair:'#3a2a1c',hat:null,backpack:false,build:{h:.95,w:1}};
-    const r=makeRig(o);if(!r||!r.g||!r.bones)throw new Error('no rig');r.mesh.castShadow=false;r.mesh.receiveShadow=true;r.mesh.frustumCulled=false;r.g.visible=false;r.g.name='fpBody';
+  try{const c=bodyCols(),o={shirt:c.shirt,pants:c.pants,hair:'#3a2a1c',hat:null,backpack:true,build:{h:.95,w:1}};
+    const r=makeRig(o);if(!r||!r.g||!r.bones)throw new Error('no rig');r.mesh.castShadow=false;r.mesh.receiveShadow=false;
+    // own matte cloth material: same palette slots, but no shared-rig cloth grain (gfx2), no contact-shading pass (gfx4), smooth shading
+    try{const pal=r.pal,old=r.mesh.material;r.mesh.material=fpClothMat(pal);r.mat=r.mesh.material;if(old&&old.dispose)old.dispose()}catch(e){warn('cloth',e)}r.mesh.frustumCulled=false;r.g.visible=false;r.g.name='fpBody';
     // collapse what first person must not show: head + neck (camera inside it) and both arms (the viewmodel owns the arms)
-    for(const b of[r.neck,r.armL,r.armR])b.scale.setScalar(.001);BD.th0=[r.thighL.position.clone(),r.thighR.position.clone()];scene.add(r.g);BD.r=r;
-    try{const s2=makeRig(Object.assign({},o,{backpack:true}));if(s2&&s2.mesh&&s2.mesh.material){const m=s2.mesh.material;m.colorWrite=false;m.depthWrite=false;s2.mesh.castShadow=true;s2.mesh.receiveShadow=false;s2.mesh.frustumCulled=false;
+    for(const b of[r.neck,r.armL,r.armR])b.scale.setScalar(.001);BD.th0=[r.thighL.position.clone(),r.thighR.position.clone()];r.foreL.scale.setScalar(.001);r.foreR.scale.setScalar(.001);scene.add(r.g);BD.r=r;
+    try{const s2=makeRig(o);if(s2&&s2.mesh&&s2.mesh.material){const m=s2.mesh.material;m.colorWrite=false;m.depthWrite=false;s2.mesh.castShadow=true;s2.mesh.receiveShadow=false;s2.mesh.frustumCulled=false;
       s2.g.visible=false;s2.g.name='fpBodyShadow';scene.add(s2.g);BD.sh=s2}}catch(e){warn('shadow body',e)}
     BD.key='';recolour();return true}catch(e){BD.fail=1;warn('body build',e);return false}}
 function bodyHide(){ST.shown=false;if(BD.r)BD.r.g.visible=false;if(BD.sh)BD.sh.g.visible=false}
@@ -25596,24 +25605,38 @@ function bodyWhy(){// '' = show; otherwise the reason it is hidden
   if(typeof PHM!=='undefined'&&PHM&&PHM.on)return'photo';if(typeof CINE!=='undefined'&&CINE&&CINE.C&&CINE.C.on)return'cinema';
   if(P.vehicle){if(typeof vhCam!=='undefined'&&vhCam&&vhCam.mode)return'chase';return''}
   const hr=riding();if(hr){if(typeof HRS!=='undefined'&&HRS&&HRS.cam&&HRS.cam.mode)return'chase';return''}
-  if(P.swim)return'swim';const a=typeof PK!=='undefined'&&PK?PK.act:null;if(a&&(a.type==='climb'||a.type==='ledge'||a.type==='wallrun'))return'climb';
-  if(P.grabbed)return'grab';return''}
+  if(P.swim)return'swim';if(P.grabbed)return'grab';return''}
 // pose channels (radians / body units), filled then applied to the bones
 const Q={pPX:0,pPY:0,pPZ:0,pRX:0,pRY:0,pRZ:0,sRX:0,sRY:0,cRX:0,tLX:0,tLZ:0,kL:0,fL:0,tRX:0,tRZ:0,kR:0,fR:0};
+const BV={a:new V3(),b:new V3(),c:new V3(),d:new V3(),q:new THREE.Quaternion(),q2:new THREE.Quaternion(),dn:new V3(0,-1,0)};
+// the parkour / movement arm viewmodels (PKV.armL / armR) run from the grab point back toward a camera-space shoulder at
+// (±.2, -.3, .14); while hanging the body's shoulders sit just under the eye (so they show at the bottom of the view) and its
+// upper arms point from them to the grab points, along the parkour arms
+const PK_SH={y:-.27,z:-.02};
+function pkArmOn(k){return typeof PKV!=='undefined'&&PKV&&PKV[k]&&PKV[k].visible}
+function aimUpper(r,arm,fore,k){const on=pkArmOn(k);if(!on){arm.scale.setScalar(.001);return false}
+  arm.scale.setScalar(1);fore.scale.setScalar(.001);arm.rotation.set(0,0,0);r.g.updateMatrixWorld(true);
+  const sh=arm.getWorldPosition(BV.a),gp=PKV[k].getWorldPosition(BV.b),d=BV.c.subVectors(gp,sh);if(d.lengthSq()<1e-6)return true;d.normalize();
+  r.chest.getWorldQuaternion(BV.q).invert();BV.q2.setFromUnitVectors(BV.dn,d);arm.quaternion.copy(BV.q).multiply(BV.q2);return true}
 function bodyTick(dt){const why=bodyWhy();ST.mode=why||BD.mode;if(why){bodyHide();return}if(!bodyBuild())return;const r=BD.r,H=r.H||.95;dt=clamp(+dt||0,0,.1);
   recolour();const v=P.vehicle,hr=riding(),tv=!!(P.gliding||P.onZip),pk=typeof PK!=='undefined'&&PK?PK.act:null;
+  const pkT=pk&&pk.type,wall=pkT==='wallrun',climbing=!v&&!hr&&(pkT==='climb'||pkT==='ledge'||wall);
   // --- body yaw / mode ---
-  let mode='stand',yawT=+P.yaw||0;if(v){mode=v.kind==='bike'?'astride':'seat';yawT=(+v.yaw||0)+Math.PI}else if(hr){mode='astride';yawT=(+hr.h.yaw||0)+Math.PI}else if(tv)mode='hang';BD.mode=mode;
+  let mode='stand',yawT=+P.yaw||0;if(v){mode=v.kind==='bike'?'astride':'seat';yawT=(+v.yaw||0)+Math.PI}else if(hr){mode='astride';yawT=(+hr.h.yaw||0)+Math.PI}else if(climbing)mode='climb';else if(tv)mode='hang';
+  if(mode==='climb'&&pk&&fin(pk.fx)&&fin(pk.fz)&&pkT!=='wallrun')yawT=Math.atan2(-pk.fx,-pk.fz);// face the wall
+  BD.mode=mode;
   const dy=wrapA(yawT-BD.yaw);if(!ST.shown)BD.yaw=yawT;else BD.yaw=wrapA(BD.yaw+dy*Math.min(1,dt*(mode==='stand'?14:20)));
   const Y=BD.yaw,fx=-Math.sin(Y),fz=-Math.cos(Y),rx=Math.cos(Y),rz=-Math.sin(Y);
   // --- weights ---
-  const k6=Math.min(1,dt*9),k12=Math.min(1,dt*12);const slide=!!(pk&&pk.type==='slide')&&mode==='stand';const vault=!!(pk&&pk.type==='vault');
+  const k6=Math.min(1,dt*9),k12=Math.min(1,dt*12);const slide=pkT==='slide'&&mode==='stand';const vault=pkT==='vault';
   const eye=fin(P.eye)?P.eye:1.62;const cwT=mode==='stand'&&!slide?ss(1.58,1.08,eye):0;BD.cw+=(cwT-BD.cw)*k12;BD.sw+=((slide?1:0)-BD.sw)*Math.min(1,dt*14);
-  const air=mode==='stand'&&(!P.onGround||vault)&&!slide;BD.aw+=((air?1:0)-BD.aw)*Math.min(1,dt*(air?10:16));BD.hang+=((mode==='hang'?1:0)-BD.hang)*k6;
-  BD.sit+=((mode==='seat'?1:0)-BD.sit)*k12;BD.ast+=((mode==='astride'?1:0)-BD.ast)*k12;if(!ST.shown){BD.sit=mode==='seat'?1:0;BD.ast=mode==='astride'?1:0;BD.hang=mode==='hang'?1:0}
-  const cw=BD.cw,sw=BD.sw,aw=Math.max(BD.aw,BD.hang),sit=BD.sit,ast=BD.ast,ground=Math.max(0,1-Math.max(sit,ast,aw*.85,sw));
-  // --- locomotion (ground only): direction-aware gait in step with the real speed ---
-  const vx=+P.vx||0,vz=+P.vz||0,spd=mode==='stand'?Math.hypot(vx,vz):0,f=vx*fx+vz*fz,sd=vx*rx+vz*rz;
+  const air=mode==='stand'&&(!P.onGround||vault)&&!slide;BD.aw+=((air?1:0)-BD.aw)*Math.min(1,dt*(air?10:16));BD.hang+=((mode==='hang'||(mode==='climb'&&!wall)?1:0)-BD.hang)*k6;
+  BD.sit+=((mode==='seat'?1:0)-BD.sit)*k12;BD.ast+=((mode==='astride'?1:0)-BD.ast)*k12;BD.clb+=((mode==='climb'?1:0)-(BD.clb||0))*k12;
+  if(!ST.shown){BD.sit=mode==='seat'?1:0;BD.ast=mode==='astride'?1:0;BD.hang=mode==='hang'||mode==='climb'&&!wall?1:0;BD.clb=mode==='climb'?1:0}
+  const cw=BD.cw,sw=BD.sw,aw=Math.max(BD.aw,BD.hang),sit=BD.sit,ast=BD.ast,clb=BD.clb||0;
+  const ground=wall?1:Math.max(0,1-Math.max(sit,ast,aw*.85,sw));
+  // --- locomotion: direction-aware gait in step with the real speed (also running along a wall) ---
+  const vx=+P.vx||0,vz=+P.vz||0,spd=mode==='stand'||wall?Math.hypot(vx,vz):0,f=vx*fx+vz*fz,sd=vx*rx+vz*rz;
   if(spd>.15){BD.dirF+=(f/spd-BD.dirF)*k12;BD.dirS+=(sd/spd-BD.dirS)*k12}else{BD.dirF+=(1-BD.dirF)*k6;BD.dirS+=(0-BD.dirS)*k6}
   const run=ss(3.4,6.4,spd),mv=ss(.25,1.1,spd)*ground,stride=lp(1.45,2.5,run)*(1-.25*cw)*H/.95;
   if(P.onGround||mode!=='stand')BD.ph=(BD.ph+dt*TAU*spd/stride)%TAU;
@@ -25630,35 +25653,48 @@ function bodyTick(dt){const why=bodyWhy();ST.mode=why||BD.mode;if(why){bodyHide(
   // slide: hips near the ground, legs out in front (lead leg straight, trail leg bent), torso leaning back
   if(sw>.001){const k=sw;Q.pPY=lp(Q.pPY,-.66,k);Q.pPZ=lp(Q.pPZ,.06,k);Q.pRX=lp(Q.pRX,.42,k);Q.sRX=lp(Q.sRX,.2,k);Q.pRY=lp(Q.pRY,0,k);
     Q.tLX=lp(Q.tLX,1.2,k);Q.kL=lp(Q.kL,-.12,k);Q.tRX=lp(Q.tRX,.85,k);Q.kR=lp(Q.kR,-1.05,k);Q.tLZ=lp(Q.tLZ,-.06,k);Q.tRZ=lp(Q.tRZ,.12,k)}
-  // jump / fall: legs tuck on the way up, reach down and splay on the way down; hanging (zipline / glider): dangle
-  if(aw>.001){const up=ss(-2,2.5,+P.vy||0)*(1-BD.hang),k=aw;const tl=lp(.18,.62,up),tr=lp(.36,.3,up),kl=lp(-.32,-1.15,up),kr=lp(-.62,-.7,up);
+  // jump / fall: legs tuck on the way up, reach down and splay on the way down; hanging (zipline / glider / ledge): dangle;
+  // pulling up over a ledge: the knees come up as the climb progresses
+  if(aw>.001){let up=ss(-2,2.5,+P.vy||0)*(1-BD.hang);if(pkT==='climb'&&pk.dur>0)up=Math.max(up,.55*ss(.55,.95,(pk.t||0)/pk.dur));const k=aw;const tl=lp(.18,.95,up),tr=lp(.36,.5,up),kl=lp(-.32,-1.5,up),kr=lp(-.62,-1.0,up);
     const sway=BD.hang*.08*Math.sin(t*2.1);Q.tLX=lp(Q.tLX,tl+sway,k);Q.tRX=lp(Q.tRX,tr-sway,k);Q.kL=lp(Q.kL,kl,k);Q.kR=lp(Q.kR,kr,k);Q.tLZ=lp(Q.tLZ,-.09,k);Q.tRZ=lp(Q.tRZ,.09,k);Q.pPY=lp(Q.pPY,0,k);Q.sRX=lp(Q.sRX,-.05,k)}
-  // seated in a vehicle / astride a bike or horse
-  if(sit>.001){const k=sit;Q.pPY=lp(Q.pPY,0,k);Q.pRX=lp(Q.pRX,.06,k);Q.tLX=lp(Q.tLX,1.5,k);Q.tRX=lp(Q.tRX,1.5,k);Q.kL=lp(Q.kL,-1.42,k);Q.kR=lp(Q.kR,-1.38,k);Q.tLZ=lp(Q.tLZ,-.13,k);Q.tRZ=lp(Q.tRZ,.13,k);Q.sRX=lp(Q.sRX,.05,k)}
+  // seated in a vehicle (knees raised above the seat) / astride a bike or horse
+  if(sit>.001){const k=sit;Q.pPY=lp(Q.pPY,0,k);Q.pRX=lp(Q.pRX,.06,k);Q.tLX=lp(Q.tLX,1.62,k);Q.tRX=lp(Q.tRX,1.62,k);Q.kL=lp(Q.kL,-1.52,k);Q.kR=lp(Q.kR,-1.48,k);Q.tLZ=lp(Q.tLZ,-.13,k);Q.tRZ=lp(Q.tRZ,.13,k);Q.sRX=lp(Q.sRX,-.04,k)}
   if(ast>.001){const k=ast,bob=hr?Math.sin(t*(4+Math.abs(+hr.spd||0)*.8))*.05*ss(.5,3,Math.abs(+hr.spd||0)):0;Q.pPY=lp(Q.pPY,0,k);Q.pRX=lp(Q.pRX,0,k);
     Q.tLX=lp(Q.tLX,.95+bob,k);Q.tRX=lp(Q.tRX,.95-bob,k);Q.tLZ=lp(Q.tLZ,-.5,k);Q.tRZ=lp(Q.tRZ,.5,k);Q.kL=lp(Q.kL,-1.25,k);Q.kR=lp(Q.kR,-1.25,k);Q.sRX=lp(Q.sRX,0,k)}
   // feet stay roughly level with the ground
   Q.fL=-(Q.tLX+Q.kL)*(.75*ground+.35*(1-ground))+.1*sw;Q.fR=-(Q.tRX+Q.kR)*(.75*ground+.35*(1-ground))+.1*sw;
-  // --- body awareness: when looking down the legs lean forward from the hips (hips behind the eye, feet in view)
-  const lean=(.3*ss(-.15,-.85,+P.pitch||0)+.14*ss(-1,-1.45,+P.pitch||0))*Math.max(0,ground-cw)*(1-mv*.2);Q.pRX+=lean;Q.sRX-=lean;Q.fL-=lean;Q.fR-=lean;
-  // --- chest: folds away when looking steeply down or when the camera is low (crouch / slide) ---
-  const pit=+P.pitch||0;const chT=1-Math.max(ss(-.3,-.62,pit),cw,sw,ss(.2,.9,sit+ast)*ss(-.2,-.5,pit));BD.chest+=(chT-BD.chest)*Math.min(1,dt*10);
-  // --- apply to the visible rig ---
+  // --- body awareness: looking down, the spine curls forward with the view (chest, then belly and belt, then the legs);
+  //     the legs lean a little forward from the hips so the boots end up just ahead
+  const pit=+P.pitch||0,gs=mode==='stand'?Math.max(0,1-sw):0;
+  const bend=.14*ss(-.3,-1.3,pit)*(1-clb)*(mode==='stand'||mode==='hang'?1:.5);Q.sRX+=bend*.5;Q.cRX+=bend*.5;// a slight lean back opens the shirt front to the eye
+  const lean=.36*ss(-.2,-1.0,pit)*Math.max(0,ground-cw)*gs*(1-mv*.3);Q.pRX+=lean;Q.sRX-=lean;Q.fL-=lean;Q.fR-=lean;
+  // --- apply to the visible rig (whole torso shown; head, neck, forearms and hands never: those are the camera / viewmodel) ---
   const B=r.bones;B[1].position.set(Q.pPX*H,r.hipY+Q.pPY*H,Q.pPZ*H);B[1].rotation.set(Q.pRX,Q.pRY,Q.pRZ);B[2].rotation.set(Q.sRX,Q.sRY,0);B[3].rotation.set(Q.cRX,0,0);
-  const cs=Math.max(.001,BD.chest);B[2].scale.set(1,Math.max(.001,ss(0,.5,BD.chest)),1);B[3].scale.set(cs,ss(.5,1,BD.chest)||.001,cs);
-  // hips: the belt / seat block would fill the view from above, so it collapses with the torso; the thighs are counter-scaled
-  // (and re-spaced) so the legs keep their real size and hip width
-  const hs=Math.max(.02,ss(0,.5,BD.chest)),ih=1/hs;B[1].scale.setScalar(hs);B[12].scale.setScalar(ih);B[15].scale.setScalar(ih);B[12].position.copy(BD.th0[0]).multiplyScalar(ih);B[15].position.copy(BD.th0[1]).multiplyScalar(ih);
+  B[1].scale.setScalar(1);B[2].scale.setScalar(1);B[3].scale.setScalar(1);B[12].scale.setScalar(1);B[15].scale.setScalar(1);B[12].position.copy(BD.th0[0]);B[15].position.copy(BD.th0[1]);
   B[12].rotation.set(Q.tLX,0,Q.tLZ);B[13].rotation.set(Math.min(0,Q.kL),0,0);B[14].rotation.set(Q.fL,0,0);B[15].rotation.set(Q.tRX,0,Q.tRZ);B[16].rotation.set(Math.min(0,Q.kR),0,0);B[17].rotation.set(Q.fR,0,0);
-  // --- place: standing = feet on the ground, offset behind the eye; seated / astride = hips under the camera ---
-  const cam=camera.position;let px,py,pz;const back=.16+.05*cw+.1*sw+.16*ss(-.85,-1.45,pit)*ground;
-  if(mode==='stand'||mode==='hang'){px=P.x-fx*back;pz=P.z-fz*back;py=P.y;if(mode==='hang')py=cam.y-1.6}
-  else{const drop=mode==='seat'?.58:.74,bk=mode==='seat'?.1:.12;px=cam.x-fx*bk;pz=cam.z-fz*bk;py=cam.y-drop-r.hipY}
-  r.g.position.set(px,py,pz);r.g.rotation.set(0,Y,0);r.g.visible=true;
+  r.armL.scale.setScalar(.001);r.armR.scale.setScalar(.001);
+  // --- place ---
+  // standing: feet on the ground, the torso just behind the eye (the eye is where the face would be, in front of the neck)
+  // seated / astride: hips under the camera; climbing: shoulders where the parkour arms meet them
+  const cam=camera.position;let px,py,pz;
+  if(mode==='stand'||mode==='hang'){px=P.x;pz=P.z;py=P.y;if(mode==='hang')py=cam.y-1.62}
+  else if(mode==='climb'){px=wall?P.x:cam.x;py=wall?P.y:cam.y;pz=wall?P.z:cam.z}
+  else{const drop=mode==='seat'?.68:.74,bk=mode==='seat'?.17:.15;px=cam.x-fx*bk;pz=cam.z-fz*bk;py=cam.y-drop-r.hipY}
+  r.g.position.set(px,py,pz);r.g.rotation.set(0,Y,0);r.g.scale.set(mode==='climb'?1:.9,1,mode==='climb'?1:.94);// a touch slimmer in view
+  // standing: the neck (top of the chest) sits just behind and below the eye, wherever the pose put it, so looking down shows the
+  // shirt front, straps and belt at the bottom of the view and never the shoulder tops
+  if(mode==='stand'||mode==='hang'||wall){r.g.updateMatrixWorld(true);const n=r.neck.getWorldPosition(BV.a),nb=.3+.04*cw+.05*sw;r.g.position.x+=cam.x-fx*nb-n.x;r.g.position.z+=cam.z-fz*nb-n.z;px=r.g.position.x;pz=r.g.position.z}
+  if(mode==='climb'&&!wall){r.g.updateMatrixWorld(true);const a=r.armL.getWorldPosition(BV.a),b=r.armR.getWorldPosition(BV.b);const mx=(a.x+b.x)/2,my=(a.y+b.y)/2,mz=(a.z+b.z)/2;
+    const pu=pkT==='climb'?ss(.05,.35,(pk.t||0)/(pk.dur||1)):0,shz=lp(PK_SH.z,.13,pu),shy=lp(PK_SH.y,-.34,pu);// pulling up: the shoulders drop back behind the hands
+    const tx=cam.x-fx*shz,ty=cam.y+shy,tz=cam.z-fz*shz;r.g.position.set(px+tx-mx,py+ty-my,pz+tz-mz);px=r.g.position.x;py=r.g.position.y;pz=r.g.position.z}
+  // upper arms join the parkour arms (climb, ledge, wall-run, vault, slide hand); otherwise collapsed
+  const uL=aimUpper(r,r.armL,r.foreL,'armL'),uR=aimUpper(r,r.armR,r.foreR,'armR');ST.upper=(uL?1:0)+(uR?2:0);
+  r.g.visible=true;
   // --- shadow copy: full body (head, arms, backpack) at the player's real position, same leg pose ---
   const s2=BD.sh;if(s2){const C=s2.bones;for(let i=0;i<18;i++){if(i===3||(i>=6&&i<=11)||i===4||i===5)continue;C[i].position.copy(B[i].position);C[i].quaternion.copy(B[i].quaternion)}C[12].position.copy(BD.th0[0]);C[15].position.copy(BD.th0[1]);
     C[3].rotation.set(Q.cRX,0,0);C[4].rotation.set(-.15*pit,0,0);C[5].rotation.set(-.5*pit,0,0);
     const hold=vmCur?1:0;C[6].rotation.set(.35+.5*hold,0,-.12);C[7].rotation.set(.6+.5*hold,0,0);C[9].rotation.set(.35+.75*hold,0,.12);C[10].rotation.set(.6+.6*hold,0,0);
+    if(uL)C[6].quaternion.copy(r.armL.quaternion);if(uR)C[9].quaternion.copy(r.armR.quaternion);
     s2.g.position.set(mode==='stand'?P.x:px,py,mode==='stand'?P.z:pz);s2.g.rotation.set(0,Y,0);s2.g.visible=true}
   ST.shown=true}
 
@@ -27427,7 +27463,7 @@ function updateHud(){hudT++;runHook('hud');{const fc=freeCursor()&&S.active&&mou
     if(id==='building_plan'&&S.plan&&!S.plan.ok){prompt=S.plan.reason;bad=true}
     else if(id&&ITEMS[id].dep&&!['door','lock'].includes(ITEMS[id].dep)&&S.dplan&&!S.dplan.ok&&S.dplan.reason){prompt=S.dplan.reason;bad=true}
     else if(id&&ITEMS[id].dep==='door')prompt=prompt||'Look at a doorway · LMB to hang';else if(id&&ITEMS[id].dep==='lock')prompt=prompt||'Look at a door · LMB to lock';
-    if(!infoKey){const near=npcs.find(n=>dist2(n.x,n.z,P.x,P.z)<35&&n.state==='chase'&&!n.friendly);if(near)infoKey='npc';else if(inMon(P.x,P.z))infoKey='rad'}}
+    if(!infoKey){const near=npcs.find(n=>dist2(n.x,n.z,P.x,P.z)<35&&n.state==='chase'&&!n.friendly&&!(typeof n.role==='string'&&n.role.indexOf('sv:')===0&&!n.hostile&&n.foe!==P&&n.foe!=='player'));if(near)infoKey='npc';else if(inMon(P.x,P.z))infoKey='rad'}}
   const pe=$('#prompt');if(prompt){pe.innerHTML=prompt;pe.className=bad?'bad':'';}else pe.className='hidden';
   const ik=infoKey+extra;if(ik!==lastInfo){lastInfo=ik;const el=$('#info');
     if(!infoKey||!INFO[infoKey]||el.dataset.off)el.classList.add('hidden');else{const I=INFO[infoKey];el.innerHTML=`<div class="k">${I.k.toUpperCase()}</div><div class="t">${I.t}</div><div class="d">${extra||I.d}</div>${I.rows.map(r=>`<div class="row"><span>${r[0]}</span>${r[1]}</div>`).join('')}<div class="row" style="margin-top:6px;color:var(--yellow)">G — Field Guide: ${(GUIDE.find(g=>g.id===I.g)||{t:''}).t}</div>`;el.classList.remove('hidden');el.dataset.g=I.g}}
