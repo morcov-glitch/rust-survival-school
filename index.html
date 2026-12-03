@@ -24609,7 +24609,7 @@ function suTalkTo(n,pid,pl,it,opt,primary){const s=n.sv;s.lastTalkT=SU.t;s.talkP
     if(m&&!['friendly','hi','hey','hello','yes','no','nobody'].includes(m[1])){it.pname=m[1].charAt(0).toUpperCase()+m[1].slice(1);it.has.intro=1;it.main='intro';s.pend=null;s.pname=it.pname;d+=3}}
   s.mem.ask[it.main]=(s.mem.ask[it.main]|0)+1;suTrust(n,d,pid);
   let giftKey=null;if(primary&&opt.gift)giftKey=suTakeGift(n,pid,opt.gift);
-  let act=opt.ai?suValidate(n,pid,it,opt.ai.action,opt):suOfflineAction(n,pid,it,opt);if(giftKey&&act.a==='none'){act.gift=giftKey}
+  let act=opt.ai&&!opt.ai.plain?suValidate(n,pid,it,opt.ai.action,opt):suOfflineAction(n,pid,it,opt); // words-only replies: the offline brain decides the actionif(giftKey&&act.a==='none'){act.gift=giftKey}
   // non-primary listeners only obey their owner's commands; they do not each answer social lines
   if(!primary){if(s.owner!==pid||!(it.cmd||it.main==='join'))return;if(act.a==='refuse')return}
   suDo(n,pid,pl,act,opt);
@@ -24688,9 +24688,12 @@ function suaiParams(model,system,messages){const p={model,max_tokens:1024,output
   if(model==='claude-opus-5-5'){p.betas=['server-side-fallback-2026-07-01'];p.fallbacks='default'}return p}
 // guarded JSON: plain JSON, ```json fences, or the first {...} inside chatter (small local models)
 function suJson(t){if(t&&typeof t==='object')return t;t=String(t==null?'':t).trim();if(!t)return null;try{return JSON.parse(t)}catch(e){}
-  const f=/```(?:json)?\s*([\s\S]*?)```/i.exec(t);if(f)try{return JSON.parse(f[1])}catch(e){}const a=t.indexOf('{'),b=t.lastIndexOf('}');if(a>=0&&b>a)try{return JSON.parse(t.slice(a,b+1))}catch(e){}return null}
+  const f=/```(?:json)?\s*([\s\S]*?)```/i.exec(t);if(f)try{return JSON.parse(f[1])}catch(e){}const a=t.indexOf('{'),b=t.lastIndexOf('}');if(a>=0&&b>a)try{return JSON.parse(t.slice(a,b+1))}catch(e){}
+  // salvage a reply cut off by max_tokens: keep the "say" text up to its last full sentence
+  const m=/"say"\s*:\s*"((?:[^"\\]|\\.){4,})/.exec(t);if(!m)return null;let say=m[1].replace(/\\n/g,' ').replace(/\\"/g,'"');const cut=Math.max(say.lastIndexOf('. '),say.lastIndexOf('! '),say.lastIndexOf('? '));if(!/[.!?]$/.test(say)&&cut>15)say=say.slice(0,cut+1);
+  const ac=/"action"\s*:\s*"(\w+)"/.exec(t),mo=/"mood"\s*:\s*"(\w+)"/.exec(t);return{say,action:ac?ac[1]:'none',mood:mo?mo[1]:'calm',salvaged:1}}
 function suaiClean(o){o=suJson(o);if(!o||typeof o!=='object')return null;let say=suClip(typeof o.say==='string'?o.say:'').replace(/^["']|["']$/g,'');if(!say)return null;
-  const action=SU_ACTIONS.includes(o.action)?o.action:'none',mood=SU_MOODS.includes(o.mood)?o.mood:'calm';return{say,action,mood}}
+  const action=SU_ACTIONS.includes(o.action)?o.action:'none',mood=SU_MOODS.includes(o.mood)?o.mood:'calm';const r={say,action,mood};if(o.plain)r.plain=1;return r}
 const SU_JSON_RULE=`\nAnswer with ONLY one JSON object and nothing else, exactly like {"say":"...","action":"none","mood":"calm"}. "action" must be one of: ${SU_ACTIONS.join(', ')}. "mood" must be one of: ${SU_MOODS.join(', ')}.`;
 function suHttpErr(st,prov){const e=new Error('http '+st);e.status=st;e.prov=prov;return e}
 
@@ -24723,9 +24726,10 @@ async function suaiOpenAI(prov,system,messages){const ol=prov==='ollama';const b
 /* ---- provider: free in-browser model (WebLLM in a Web Worker, WebGPU) ---- */
 const SU_WL_VER='0.2.89',SU_WL_URL='https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@'+SU_WL_VER+'/+esm';
 // exact ids from web-llm 0.2.89's prebuiltAppConfig; MB = weight download (ndarray-cache), cached by the browser afterwards
-const SU_WL_MODELS=[['Llama-3.2-1B-Instruct-q4f16_1-MLC','Llama 3.2 1B (recommended)',663],['Qwen2.5-0.5B-Instruct-q4f16_1-MLC','Qwen2.5 0.5B (fastest)',265],['SmolLM2-360M-Instruct-q4f16_1-MLC','SmolLM2 360M (tiny, simple)',194],
+const SU_WL_MODELS=[['Llama-3.2-1B-Instruct-q4f16_1-MLC','Llama 3.2 1B (recommended)',663],['Qwen2.5-0.5B-Instruct-q4f16_1-MLC','Qwen2.5 0.5B (smallest, simple)',265],
   ['Qwen2.5-1.5B-Instruct-q4f16_1-MLC','Qwen2.5 1.5B (smarter)',828],['Phi-3.5-mini-instruct-q4f16_1-MLC-1k','Phi-3.5 mini (best, big)',2050]];
-const SUWL={lib:null,engine:null,model:'',loading:null,worker:null,progress:0,text:'',state:'idle',gpu:null,gpuWhy:'',loadMs:0,lastMs:0,pending:0,queue:Promise.resolve(),busy:false,
+const SU_WL_SCHEMA=JSON.stringify({type:'object',properties:{say:{type:'string',maxLength:160},action:{type:'string',enum:SU_ACTIONS},mood:{type:'string',enum:SU_MOODS}},required:['say','action','mood'],additionalProperties:false}); // short lines: small models ramble
+const SUWL={lib:null,engine:null,model:'',loading:null,worker:null,progress:0,text:'',state:'idle',gpu:null,gpuWhy:'',loadMs:0,lastMs:0,pending:0,noGrammar:{},queue:Promise.resolve(),busy:false,
   fr:{idle:{n:0,sum:0,max:0},busy:{n:0,sum:0,max:0}},lastFrame:0};
 async function suwlGpu(){if(SUWL.gpu!==null)return SUWL.gpu;try{if(typeof navigator==='undefined'||!navigator.gpu){SUWL.gpuWhy='no navigator.gpu';return SUWL.gpu=false}
     const a=await navigator.gpu.requestAdapter();SUWL.gpuWhy=a?'':'no WebGPU adapter';return SUWL.gpu=!!a}catch(e){SUWL.gpuWhy='WebGPU error';return SUWL.gpu=false}}
@@ -24735,16 +24739,25 @@ function suwlWorker(){if(SUWL.worker)return SUWL.worker;const src=`import {WebWo
 function suwlLoad(){const want=SU_WL_MODELS.some(m=>m[0]===SU_CFG.wlModel)?SU_CFG.wlModel:SU_WL_MODELS[0][0];if(SUWL.engine&&SUWL.model===want)return Promise.resolve(SUWL.engine);if(SUWL.loading)return SUWL.loading;
   SUWL.loading=(async()=>{if(!(await suwlGpu()))throw suErr('nogpu');const lib=await suwlLib();SUWL.state='loading';SUWL.progress=0;SUWL.text='Starting…';suSetProgress();const t0=performance.now();
     const cb=r=>{SUWL.progress=+(r&&r.progress)||0;SUWL.text=String(r&&r.text||'').slice(0,140);suSetProgress()};
-    try{if(SUWL.engine){if(typeof SUWL.engine.setInitProgressCallback==='function')SUWL.engine.setInitProgressCallback(cb);await SUWL.engine.reload(want)}
-      else SUWL.engine=await lib.CreateWebWorkerMLCEngine(suwlWorker(),want,{initProgressCallback:cb})}catch(e){SUWL.state='error';SUWL.text=String(e&&e.message||e).slice(0,160);suSetProgress();throw suErr('wlload')}
+    try{if(SUWL.engine){try{await SUWL.engine.unload()}catch(e){}try{SUWL.worker&&SUWL.worker.terminate()}catch(e){}SUWL.engine=null;SUWL.worker=null;SUWL.model=''} // a fresh worker per model
+      SUWL.engine=await lib.CreateWebWorkerMLCEngine(suwlWorker(),want,{initProgressCallback:cb})}catch(e){SUWL.state='error';SUWL.text=String(e&&e.message||e).slice(0,160);suSetProgress();throw suErr('wlload')}
+    SUWL.text='Warming up…';suSetProgress();try{await SUWL.engine.chat.completions.create({messages:[{role:'user',content:'Say hi as JSON.'}],max_tokens:8,response_format:{type:'json_object',schema:SU_WL_SCHEMA}})}catch(e){} // first run compiles GPU kernels: do it now, not mid-conversation
     SUWL.model=want;SUWL.loadMs=performance.now()-t0;SUWL.state='ready';SUWL.progress=1;SUWL.text='Ready';suSetProgress();return SUWL.engine})();
   SUWL.loading.then(()=>{SUWL.loading=null},()=>{SUWL.loading=null});return SUWL.loading}
 async function suaiWebllm(system,messages){if(!(await suwlGpu()))throw suErr('nogpu');
   if(!(SUWL.engine&&SUWL.model===SU_CFG.wlModel)){suwlLoad().catch(()=>{});throw suErr('loading')}   // never stall a conversation on a download: offline line now, model later
   if(SUWL.pending>=3)throw suErr('busy');SUWL.pending++;
-  const run=async()=>{SUWL.busy=true;const t0=performance.now();try{const small=/-1k$/.test(SUWL.model);const msgs=[{role:'system',content:system+SU_JSON_RULE}].concat(messages.slice(small?-1:-5));
-      const req={messages:msgs,max_tokens:110,temperature:.8,response_format:{type:'json_object',schema:JSON.stringify(SU_SCHEMA)}};SUAI.lastReq={prov:'webllm',model:SUWL.model,keys:Object.keys(req)};
-      const r=await SUWL.engine.chat.completions.create(req);const c=r&&r.choices&&r.choices[0]&&r.choices[0].message?r.choices[0].message.content:'';if(suJson(c)===null)throw suErr('parse');return c}
+  const run=async()=>{SUWL.busy=true;const t0=performance.now();try{const small=/-1k$/.test(SUWL.model);const hist=messages.slice(small?-1:-5);const eng=SUWL.engine,mid=SUWL.model;
+      const pick=r=>r&&r.choices&&r.choices[0]&&r.choices[0].message?String(r.choices[0].message.content||''):'';
+      if(!SUWL.noGrammar[mid]){const req={messages:[{role:'system',content:system+SU_JSON_RULE}].concat(hist),max_tokens:120,temperature:.6,response_format:{type:'json_object',schema:SU_WL_SCHEMA}};
+        SUAI.lastReq={prov:'webllm',model:mid,mode:'json',keys:Object.keys(req)};
+        try{const c=pick(await eng.chat.completions.create(req));if(suJson(c)===null)throw suErr('parse');return c}
+        catch(e){if(!/grammar/i.test(String(e&&e.message||e)))throw e.suCode?e:suErr('wlgen');SUWL.noGrammar[mid]=1}}   // some model/version pairs reject JSON mode: words only from now on
+      // words-only mode: the model writes the spoken line, the offline brain picks the game action
+      const req={messages:[{role:'system',content:system+'\nReply with ONLY the words you say out loud: one or two short sentences, no quotes, no narration, no names.'}].concat(hist),max_tokens:60,temperature:.6};
+      SUAI.lastReq={prov:'webllm',model:mid,mode:'words',keys:Object.keys(req)};let c;try{c=pick(await eng.chat.completions.create(req))}catch(e){throw e.suCode?e:suErr('wlgen')}
+      let say=c.replace(/^\s*[\w .'-]{1,24}:\s*/,'').replace(/\*[^*]*\*/g,' ').replace(/\([^)]*\)/g,' ').split(/\n/)[0].replace(/["“”]/g,'').trim();
+      const ss=say.match(/[^.!?]+[.!?]+/g);if(ss)say=ss.slice(0,2).join(' ').trim();if(say.length<2)throw suErr('parse');return JSON.stringify({say,action:'none',mood:'calm',plain:1})}
     finally{SUWL.busy=false;SUWL.pending--;SUWL.lastMs=performance.now()-t0}};
   const p=SUWL.queue.then(run,run);SUWL.queue=p.catch(()=>{});return p}                                      // one generation at a time, globally
 onHook('hud',()=>{const now=performance.now();if(SUWL.lastFrame){const d=now-SUWL.lastFrame;if(d<1000){const b=SUWL.busy?SUWL.fr.busy:SUWL.fr.idle;b.n++;b.sum+=d;if(d>b.max)b.max=d}}SUWL.lastFrame=now});
@@ -24764,7 +24777,7 @@ function suaiKind(e){if(!e)return'other';if(e.suCode)return e.suCode;const A=SUA
     if(A&&A.APIConnectionError&&e instanceof A.APIConnectionError)return'net'}catch(x){}const st=+e.status||0;if(st===401)return'auth';if(st===403)return'perm';if(st===404)return e.prov==='ollama'?'nomodel':'notfound';if(st===429)return'rate';if(st===400||st===422)return'bad';if(st>=500)return'server';return'net'}
 const SU_ERRTXT={auth:'The API key was rejected (401).',perm:'Permission denied (403).',rate:'Rate limited (429): too many requests or no credit left.',nokey:'No API key saved.',nomodel:'Model not found. Check the model name (for Ollama: run "ollama pull <model>").',notfound:'Not found (404): check the base URL and model name.',
   refusal:'The reply was declined.',parse:'The reply was not valid JSON.',empty:'The reply was empty.',net:'Network error: could not reach the API.',sdk:'Could not load the Claude SDK.',server:'Server error (5xx).',bad:'The request was rejected (400).',badurl:'The base URL is not valid.',
-  ollama:'Could not connect to Ollama. Is it running, and does OLLAMA_ORIGINS allow this site?',nogpu:'This browser has no WebGPU, so the in-browser model cannot run.',loading:'The in-browser model is still downloading or loading.',wlsdk:'Could not load WebLLM.',wlload:'The in-browser model failed to load.',busy:'Busy.',cooldown:'Cooling down.',off:'Live AI is off.',other:'Request failed.'};
+  ollama:'Could not connect to Ollama. Is it running, and does OLLAMA_ORIGINS allow this site?',nogpu:'This browser has no WebGPU, so the in-browser model cannot run.',loading:'The in-browser model is still downloading or loading.',wlsdk:'Could not load WebLLM.',wlload:'The in-browser model failed to load.',wlgen:'The in-browser model failed to answer.',busy:'Busy.',cooldown:'Cooling down.',off:'Live AI is off.',other:'Request failed.'};
 function suaiFail(e){const k=suaiKind(e);if(k!=='busy'&&k!=='cooldown'&&k!=='loading')SUAI.lastErr=k;SU.stats.aiFail++;const P0=SU_PROVS[suProv()]||'Live AI';
   if(k==='auth'&&!SUAI.hintBad){SUAI.hintBad=true;tip('su_aikey',P0+': key rejected','The API key was rejected (401). Check it in Pause &rarr; <b>AI survivors</b>. Survivors use their offline replies meanwhile.',true)}
   else if(k==='nokey'&&!SUAI.hintNoKey){SUAI.hintNoKey=true;tip('su_ainokey',P0+': no key','No API key is saved for '+suEsc(P0)+'. Add yours in Pause &rarr; <b>AI survivors</b>, or pick another provider. Using offline replies.',true)}
@@ -25011,7 +25024,7 @@ const SU_CSS=`
 #suSet .row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}#suSet select,#suSet input[type=password]{background:#111;color:#e8e2d4;border:1px solid #555;padding:6px 8px;font:14px 'Roboto Condensed',Arial}#suSet input[type=password]{flex:1;min-width:200px}
 #suSet button{all:unset;cursor:pointer;padding:6px 12px;background:rgba(255,255,255,.08);font-size:13px;letter-spacing:.06em}#suSet button.p{background:#9fe08a;color:#1b1a17;font-weight:700}#suSet button.d{background:rgba(224,98,77,.25)}
 #suSet .note{font-size:12.5px;line-height:1.45;color:#c8c0b0;background:rgba(255,255,255,.04);border-left:3px solid #d8b24a;padding:8px 10px;margin:8px 0}
-#suSet .st{font-size:12px;color:#9fc6e8;margin-top:4px}#suSet .ft{display:flex;justify-content:flex-end;margin-top:12px}`;
+#suSet .st{font-size:12px;color:#9fc6e8;margin-top:4px}#suSet .st.bad{color:#ff8a6a}#suSet .lb{width:70px;flex:0 0 70px}#suSet input[type=text]{flex:1;min-width:200px;background:#111;color:#e8e2d4;border:1px solid #555;padding:6px 8px;font:14px 'Roboto Condensed',Arial}#suSet .note.g{border-left-color:#9fe08a}#suSet code{background:#111;padding:1px 4px;font-size:12px}#suSet .pb{height:6px;background:rgba(255,255,255,.1);margin:6px 0 2px}#suSet .pb i{display:block;height:100%;background:#9fe08a;transition:width .2s}#suSet button[disabled]{opacity:.5;cursor:default}#suSet select{max-width:100%}#suSet .ft{display:flex;justify-content:flex-end;margin-top:12px}`;
 function suMkUI(){if(SU.el.built)return;SU.el.built=1;try{const st=document.createElement('style');st.textContent=SU_CSS;document.head.appendChild(st);const hud=$('#hud')||document.body;
   const mk=(id,html,par)=>{const e=document.createElement('div');e.id=id;e.innerHTML=html;(par||hud).appendChild(e);return e};
   SU.el.dlg=mk('suDlg','<div class="pt"><img alt=""></div><div class="bd"><div class="hd"><span class="nm"></span><span class="rl"></span><span class="tr">TRUST <em></em><i><b></b></i></span></div><div class="tx"></div><div class="op"></div><div class="ht">1–9 choose · 0 give the item in your hand · Enter type · Esc close</div></div>');
@@ -25084,20 +25097,59 @@ onHook('bigmap',(g,s)=>{for(const n of suCompsOf(suMe())){g.fillStyle=n.sv.downe
 /* ---------- settings panel (Pause → AI survivors) ---------- */
 function suOpenSettings(){suMkUI();SU.el.set.classList.add('on');suSetRender();try{if(document.pointerLockElement)document.exitPointerLock()}catch(e){}}
 function suCloseSettings(){if(SU.el.set)SU.el.set.classList.remove('on')}
-function suSetRender(){const w=SU.el.set&&SU.el.set.querySelector('.w');if(!w)return;const key=suKey();const sr=typeof suSR()==='function',ss=!!(window.speechSynthesis&&typeof window.SpeechSynthesisUtterance==='function');
-  const st=SUAI.lastErr?({auth:'Last request: key rejected (401).',rate:'Last request: rate limited (429).',nokey:'No key saved.',refusal:'Last reply was declined; used an offline line.',parse:'Last reply could not be read; used an offline line.',net:'Last request: network error.',sdk:'Could not load the Claude SDK.',server:'Last request: server error.',perm:'Last request: permission denied (403).',bad:'Last request was rejected (400).',busy:'Busy.',cooldown:'Cooling down.'}[SUAI.lastErr]||'Last request failed.'):(SUAI.calls?'Last request OK.':'');
+function suSetRender(){const w=SU.el.set&&SU.el.set.querySelector('.w');if(!w)return;const pv=suProv();const sr=typeof suSR()==='function',ss=!!(window.speechSynthesis&&typeof window.SpeechSynthesisUtterance==='function');
+  const st=SUAI.lastErr?'Last request: '+(SU_ERRTXT[SUAI.lastErr]||'failed.')+' An offline line was used.':(SUAI.lastOk?'Last request OK ('+(SU_PROVS[SUAI.lastOk]||'')+', '+Math.round(SUAI.lastMs)+' ms).':'');
+  const keyRow=(id,saved,ph)=>`<div class="row"><span class="lb">API key</span><input type="password" id="${id}" autocomplete="off" spellcheck="false" placeholder="${saved?'Saved (…'+suEsc(saved.slice(-4))+') — paste to replace':ph}"><button class="p" id="${id}Save">Save key</button><button class="d" id="${id}Forget">Forget key</button></div>`;
+  const keyNote=who=>`<div class="note">Your key is stored <b>only in this browser's local storage</b> on this device. It is never put in saves, chat, network messages, logs or links. Anyone who uses this browser can read it. ${who}</div>`;
+  let body='';
+  if(pv==='offline')body=`<div class="note g">The built-in dialogue brain: instant, free, works everywhere and offline. Pick another provider for survivors that improvise.</div>`;
+  else if(pv==='webllm'){const g=SUWL.gpu;const m=SU_WL_MODELS.find(x=>x[0]===SU_CFG.wlModel)||SU_WL_MODELS[0];const ready=SUWL.engine&&SUWL.model===m[0]&&SUWL.state==='ready';const stt=suwlStats();
+    body=`<div class="st ${g===false?'bad':''}">${g===null?'Checking WebGPU…':g?'WebGPU available: this browser can run the model.':'WebGPU is not available here ('+suEsc(SUWL.gpuWhy)+'). Use desktop Chrome or Edge, or pick another provider. Survivors keep their offline replies.'}</div>
+    <div class="row"><span class="lb">Model</span><select id="suWlM">${SU_WL_MODELS.map(x=>`<option value="${x[0]}" ${x[0]===m[0]?'selected':''}>${suEsc(x[1])} · ${x[2]>=1000?(x[2]/1024).toFixed(1)+' GB':x[2]+' MB'} download</option>`).join('')}</select>
+      <button class="p" id="suWlLoad" ${g===false||SUWL.loading?'disabled':''}>${ready?'Loaded':SUWL.loading?'Loading…':'Download &amp; load'}</button></div>
+    <div class="pb"><i id="suWlBar" style="width:${Math.round((ready?1:SUWL.progress)*100)}%"></i></div><small id="suWlTxt">${suEsc(ready?'Ready · loaded in '+(stt.loadMs/1000).toFixed(1)+' s'+(stt.lastReplyMs?' · last reply '+stt.lastReplyMs+' ms':''):SUWL.text||'Not loaded yet.')}</small>
+    <div class="note g"><b>Free and private.</b> The model runs on your own graphics card inside this tab (WebLLM in a background worker); nothing is sent anywhere. It downloads once (size above) and the browser keeps it cached. Replies take a second or two; while it downloads, survivors use their offline replies.</div>`}
+  else if(pv==='openai'){body=`<div class="row"><span class="lb">Preset</span><button id="suOaP1">OpenAI (ChatGPT)</button><button id="suOaP2">OpenRouter</button><button id="suOaP3">Groq</button></div>
+    <div class="row"><span class="lb">Base URL</span><input type="text" id="suOaB" value="${suEsc(SU_CFG.oaBase)}" spellcheck="false"></div>
+    <div class="row"><span class="lb">Model</span><input type="text" id="suOaM" list="suOaML" value="${suEsc(SU_CFG.oaModel)}" spellcheck="false" placeholder="model name"><datalist id="suOaML"><option value="gpt-6-luna"><option value="gpt-6.1-terra"></datalist></div>
+    ${keyRow('suOaK',suOaKey(),'Paste your API key (OpenAI, OpenRouter, Groq…)')}
+    ${keyNote('<b>ChatGPT usage is billed by OpenAI</b> to your account: each line a survivor speaks is a small paid request. OpenRouter and Groq offer free models with their own free keys; any OpenAI-compatible server works (type its base URL and model name).')}`}
+  else if(pv==='ollama'){const org=(location&&location.origin&&/^https?:/.test(location.origin))?location.origin:'https://morcov-glitch.github.io';
+    body=`<div class="row"><span class="lb">Base URL</span><input type="text" id="suOlB" value="${suEsc(SU_CFG.olBase)}" spellcheck="false"></div>
+    <div class="row"><span class="lb">Model</span><input type="text" id="suOlM" value="${suEsc(SU_CFG.olModel)}" spellcheck="false" placeholder="llama3.2"></div>
+    <div class="note g"><b>Free, runs on your own computer.</b> 1. Install Ollama from ollama.com. 2. In a terminal run <code>ollama pull ${suEsc(SU_CFG.olModel||'llama3.2')}</code>. 3. Let this site talk to it: start it with <code>OLLAMA_ORIGINS=${suEsc(org)} ollama serve</code> (on Windows set <code>OLLAMA_ORIGINS</code> as a user environment variable, then restart Ollama). If the browser asks to allow access to devices on your local network, allow it.</div>`}
+  else if(pv==='claude'){body=`<div class="row"><span class="lb">Model</span><select id="suCMd">${Object.keys(SU_MODELS).map(k=>`<option value="${k}" ${SU_CFG.model===k?'selected':''}>${SU_MODELS[k]}${k==='claude-opus-5-5'?' (default)':' (faster, cheaper)'}</option>`).join('')}</select></div>
+    ${keyRow('suCKey',suKey(),'Paste your Anthropic API key')}${keyNote('Each line a survivor speaks through Claude is a paid request on your Anthropic account (a small fee per line).')}`}
   w.innerHTML=`<h2>AI SURVIVORS</h2><small>Talk to the survivors you meet: type with <b>Enter</b>, hold <b>Y</b> to speak, or press <b>E</b> up close.</small>
   <h3>VOICES</h3><label class="c"><input type="checkbox" id="suCSp" ${SU_CFG.speech?'checked':''}><span>Survivors speak their lines out loud<small>${ss?'Uses your browser\'s speech synthesis, a different voice per survivor.':'Not supported in this browser.'}</small></span></label>
   <label class="c"><input type="checkbox" id="suCSt" ${SU_CFG.stt?'checked':''}><span>Talk with your voice (hold Y)<small>${sr?'Uses your browser\'s speech recognition. In online games it shares Y with voice chat push-to-talk.':'Not supported in this browser — type with Enter instead.'}</small></span></label>
-  <h3>LIVE AI (OPTIONAL)</h3><label class="c"><input type="checkbox" id="suCAi" ${SU_CFG.ai?'checked':''}><span>Survivor replies come from Claude<small>Off: the built-in offline dialogue brain (free, works without a key).</small></span></label>
-  <div class="row"><span style="width:70px">Model</span><select id="suCMd">${Object.keys(SU_MODELS).map(k=>`<option value="${k}" ${SU_CFG.model===k?'selected':''}>${SU_MODELS[k]}${k==='claude-opus-5-5'?' (default)':' (faster, cheaper)'}</option>`).join('')}</select></div>
-  <div class="row"><span style="width:70px">API key</span><input type="password" id="suCKey" autocomplete="off" spellcheck="false" placeholder="${key?'Saved (…'+suEsc(key.slice(-4))+') — paste to replace':'Paste your Anthropic API key'}"><button class="p" id="suCSave">Save key</button><button class="d" id="suCForget">Forget key</button></div>
-  <div class="note">Your key is stored <b>only in this browser's local storage</b> on this device. It is never put in saves, chat, network messages, logs or links. Anyone who uses this browser can read it. Each line a survivor speaks through Live AI is a paid request on your Anthropic account (a small fee per line). If anything fails, survivors fall back to their offline replies.</div>
+  <h3>WHO WRITES THE SURVIVORS' LINES</h3><div class="row"><span class="lb">Provider</span><select id="suCPv">${Object.keys(SU_PROVS).map(k=>`<option value="${k}" ${pv===k?'selected':''}>${SU_PROVS[k]}${k==='webllm'?' — free, recommended':k==='ollama'?' — free':k==='offline'?' — default':k==='openai'||k==='claude'?' — your own key':''}</option>`).join('')}</select></div>
+  <div class="pbody">${body}</div>
+  ${pv!=='offline'?`<div class="row"><button class="p" id="suCTest">Test</button><span class="st" id="suCTestR">${suEsc(SU.testRes||'Asks one survivor line and shows the reply or the error.')}</span></div>`:''}
   <div class="st">${suEsc(st)}</div><div class="ft"><button id="suCClose">Close</button></div>`;
-  const q=s=>w.querySelector(s);q('#suCSp').onchange=e=>{SU_CFG.speech=!!e.target.checked;suSaveCfg();if(!SU_CFG.speech)try{window.speechSynthesis&&window.speechSynthesis.cancel()}catch(x){}};
-  q('#suCSt').onchange=e=>{SU_CFG.stt=!!e.target.checked;suSaveCfg()};q('#suCAi').onchange=e=>{SU_CFG.ai=!!e.target.checked;suSaveCfg();SUAI.hintNoKey=false};
-  q('#suCMd').onchange=e=>{SU_CFG.model=SU_MODELS[e.target.value]?e.target.value:'claude-opus-5-5';suSaveCfg()};
-  q('#suCSave').onclick=()=>{const v=q('#suCKey').value.trim();if(v){suSetKey(v);q('#suCKey').value='';suSetRender()}};q('#suCForget').onclick=()=>{suSetKey('');SUAI.hist={};suSetRender()};q('#suCClose').onclick=suCloseSettings}
+  const q=s=>w.querySelector(s),on=(s,ev,f)=>{const e=q(s);if(e)e[ev]=f};
+  on('#suCSp','onchange',e=>{SU_CFG.speech=!!e.target.checked;suSaveCfg();if(!SU_CFG.speech)try{window.speechSynthesis&&window.speechSynthesis.cancel()}catch(x){}});
+  on('#suCSt','onchange',e=>{SU_CFG.stt=!!e.target.checked;suSaveCfg()});
+  on('#suCPv','onchange',e=>{SU_CFG.provider=SU_PROVS[e.target.value]?e.target.value:'offline';SU_CFG.ai=SU_CFG.provider!=='offline';suSaveCfg();SUAI.hist={};SUAI.lastErr='';SUAI.lastOk='';SU.testRes='';SUAI.hintNoKey=false;SUAI.hintBad=false;suSetRender();if(SU_CFG.provider==='webllm'&&SUWL.gpu===null)suwlGpu().then(()=>suSetRender())});
+  on('#suCMd','onchange',e=>{SU_CFG.model=SU_MODELS[e.target.value]?e.target.value:'claude-opus-5-5';suSaveCfg()});
+  on('#suCKeySave','onclick',()=>{const v=q('#suCKey').value.trim();if(v){suSetKey(v);suSetRender()}});on('#suCKeyForget','onclick',()=>{suSetKey('');SUAI.hist={};suSetRender()});
+  on('#suOaKSave','onclick',()=>{const v=q('#suOaK').value.trim();if(v){suSetOaKey(v);suSetRender()}});on('#suOaKForget','onclick',()=>{suSetOaKey('');SUAI.hist={};suSetRender()});
+  const pre=(b,m)=>()=>{SU_CFG.oaBase=b;if(m!==null)SU_CFG.oaModel=m;suSaveCfg();suSetRender()};on('#suOaP1','onclick',pre('https://api.openai.com/v1','gpt-6-luna'));on('#suOaP2','onclick',pre('https://openrouter.ai/api/v1',''));on('#suOaP3','onclick',pre('https://api.groq.com/openai/v1',''));
+  on('#suOaB','onchange',e=>{SU_CFG.oaBase=e.target.value.trim();suSaveCfg()});on('#suOaM','onchange',e=>{SU_CFG.oaModel=e.target.value.trim();suSaveCfg()});
+  on('#suOlB','onchange',e=>{SU_CFG.olBase=e.target.value.trim()||'http://localhost:11434/v1';suSaveCfg();SUAI.hintOl=false});on('#suOlM','onchange',e=>{SU_CFG.olModel=e.target.value.trim()||'llama3.2';suSaveCfg()});
+  on('#suWlM','onchange',e=>{SU_CFG.wlModel=SU_WL_MODELS.some(x=>x[0]===e.target.value)?e.target.value:SU_WL_MODELS[0][0];suSaveCfg();suSetRender()});
+  on('#suWlLoad','onclick',()=>{suwlLoad().then(()=>suSetRender(),err=>{SUAI.lastErr=suaiKind(err);suSetRender()});suSetRender()});
+  on('#suCTest','onclick',()=>suTestLine());on('#suCClose','onclick',suCloseSettings);
+  if(pv==='webllm'&&SUWL.gpu===null)suwlGpu().then(()=>{if(SU.el.set.classList.contains('on'))suSetRender()})}
+function suSetProgress(){try{const b=document.getElementById('suWlBar'),t=document.getElementById('suWlTxt');if(b)b.style.width=Math.round(SUWL.progress*100)+'%';if(t)t.textContent=SUWL.text||''}catch(e){}}
+// "Test": one survivor line from the chosen provider, shown in the panel (never applied to the game)
+async function suTestLine(){const out=m=>{SU.testRes=m;const e=document.getElementById('suCTestR');if(e)e.textContent=m};if(!S||!P){out('Start or load a game first.');return SU.testRes}
+  let n=null,bd=80;for(const q of suAll()){const d=dist2(q.x,q.z,P.x,P.z);if(d<bd){bd=d;n=q}}
+  if(!n){const pf=suProfile(9001);n={id:'su_test',x:P.x,y:P.y,z:P.z,hp:100,kit:'spear',sv:suNewState(9001,pf)}}
+  out('Asking '+(n.sv.met?n.sv.pf.first:'a survivor')+'…');const t0=performance.now();
+  try{if(suProv()==='webllm'){out('Loading the model… (see the progress bar)');await suwlLoad()}const r=await suaiAsk(n,'Hello! Friendly friendly. Who are you?',suMe(),{test:true});
+    out(`"${r.say}" · action: ${r.action} · mood: ${r.mood} · ${Math.round(performance.now()-t0)} ms`)}
+  catch(e){const k=suaiKind(e);SUAI.lastErr=k;out('Failed: '+(SU_ERRTXT[k]||k))}if(SU.el.set&&SU.el.set.classList.contains('on'))setTimeout(()=>{const keep=SU.testRes;suSetRender();SU.testRes=keep},0);return SU.testRes}
 function suPauseButton(){try{if($('#suPBtn'))return;const pv=$('#pVoice');const b=document.createElement('button');b.id='suPBtn';b.textContent='AI survivors';
   if(pv&&pv.parentNode){b.className=pv.className||'uiPB uiSetB';pv.parentNode.insertBefore(b,pv.nextSibling)}else{const c=document.querySelector('#pause .card');if(!c)return;b.className='btn';c.appendChild(b)}
   b.addEventListener('click',e=>{e.stopPropagation();suOpenSettings()});
@@ -25111,7 +25163,7 @@ try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id=
 <h3>Companions</h3><p>Ask a survivor to team up ("want to team up?", "join me") once they trust you enough. Wary people need more, greedy people want a gift first. Up to <b>3</b> companions travel with you, fight the infected with their own weapons, patch themselves up and comment on what happens.</p>
 <table><tr><td>follow / come on</td><td>Stay with you; they take stairs and roofs or catch up when out of sight</td></tr><tr><td>wait / stay here</td><td>Hold this spot</td></tr><tr><td>guard the base</td><td>Patrol your base</td></tr><tr><td>attack that</td><td>Attack what you aim at (or the nearest threat)</td></tr><tr><td>fall back / retreat</td><td>Stop fighting and run to you</td></tr><tr><td>grab the loot</td><td>Fetch the nearest backpack and hand it to you</td></tr><tr><td>patch me up</td><td>Use one of their bandages on you</td></tr><tr><td>go home</td><td>Leave your group</td></tr></table>
 <p>A companion who takes too much damage is <b>downed</b>: look at them and hold <b>E</b> to revive them within 60 seconds. Companions are saved with your character.</p>
-<h3>Live AI (optional)</h3><p>In Pause &rarr; <b>AI survivors</b> you can paste your own Anthropic API key and choose Claude Opus 5.5 (default) or Claude Haiku 5.5. Survivor replies then come from Claude, in character and aware of the time, the weather, threats and the trust between you. The key stays only in this browser and each reply costs a small fee on your account. Without a key, the offline dialogue brain answers.</p>`})}catch(e){}
+<h3>AI providers (optional)</h3><p>In Pause &rarr; <b>AI survivors</b> you choose who writes the survivors' lines. Whatever you pick, survivors stay in character, know the time, weather, threats and how much they trust you, and the game still decides what they actually do. If anything fails, the offline brain answers.</p><table><tr><td>Offline (built-in)</td><td>Default. Instant, free, works everywhere.</td></tr><tr><td>Free in-browser model</td><td><b>Recommended, free.</b> A small open model (Llama 3.2 1B, Qwen2.5, Phi-3.5 mini) runs on your own graphics card inside the game tab. Needs WebGPU (desktop Chrome or Edge). It downloads once (0.3&ndash;2 GB, size shown) and is cached by the browser.</td></tr><tr><td>ChatGPT / OpenAI-compatible</td><td>Your own key and model name. ChatGPT usage is billed by OpenAI. The same fields work for OpenRouter and Groq (both have free models) and local servers.</td></tr><tr><td>Ollama (local)</td><td>Free and private on your own computer: install Ollama, run <code>ollama pull llama3.2</code> and allow this site with <code>OLLAMA_ORIGINS</code>.</td></tr><tr><td>Claude</td><td>Your own Anthropic key: Claude Opus 5.5 (default) or Claude Haiku 5.5. A small fee per line.</td></tr></table><p>API keys stay only in this browser (never in saves, chat or network messages) and have a <b>Forget key</b> button. <b>Test</b> asks one line so you can check your setup.</p>`})}catch(e){}
 try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)){for(const g of H2_GROUPS)if(Array.isArray(g[2]))for(const r of g[2])if(r[0]==='Enter'&&/chat/i.test(r[1]))r[1]='Chat · talk to survivors within ~25 m (also solo)';
   if(!H2_GROUPS.some(g=>g[0]==='Survivors'))H2_GROUPS.push(['Survivors','story',[['Enter','Say something to nearby survivors'],['E','Talk panel · orders for your companions'],['Y','Hold: speak to survivors (speech recognition)'],['1 2 3 4 5 6 7 8 9 0','Talk panel: pick a line · 0 give item'],['E_(hold)','Revive a downed companion']]])}}catch(e){}
 try{const tb=document.querySelector('#pause table');if(tb){const tr=document.createElement('tr');tr.innerHTML='<td>Enter · E · Y</td><td>Talk to survivors (type · talk panel · hold to speak)</td>';(tb.tBodies&&tb.tBodies[0]||tb).appendChild(tr)}}catch(e){}
@@ -25150,7 +25202,8 @@ const SURVIVORS={cfg:SU_CFG,state:SU,list:()=>suAll(),say:suSay,handle:suHandle,
   spawn:suSpawn,spawnNear(o){o=o||{};if(!P)return null;const a=P.yaw,dx=-Math.sin(a),dz=-Math.cos(a);const n=suSpawn(SU.nextIdx,P.x+dx*(o.d||6),P.z+dz*(o.d||6),{bandit:!!o.bandit,trust:o.trust,kit:o.kit});if(n)n.yaw=Math.atan2(P.x-n.x,P.z-n.z);return n},
   openTalk:suOpenTalk,closeTalk:suCloseTalk,openSettings:suOpenSettings,tts:suTTS,sttStart:suSttStart,sttStop:suSttStop,
   ai:{state:SUAI,schema:SU_SCHEMA,params:suaiParams,system:suaiSystem,ask:suaiAsk,clean:suaiClean,kind:suaiKind,sdkUrl:SU_SDK_URL,
-    inject(A){SUAI.stub=A||null;SUAI.client=null;SUAI.cA=null},load:()=>suaiLib(),setKey:suSetKey,hasKey:()=>!!suKey()},HU:SU_HU};
+    inject(A){SUAI.stub=A||null;SUAI.client=null;SUAI.cA=null},load:()=>suaiLib(),setKey:suSetKey,hasKey:()=>!!suKey(),setOaKey:suSetOaKey,hasOaKey:()=>!!suOaKey(),prov:suProv,providers:SU_PROVS,test:suTestLine,errText:SU_ERRTXT,
+    webllm:{state:SUWL,stats:suwlStats,load:suwlLoad,gpu:suwlGpu,url:SU_WL_URL,version:SU_WL_VER,models:SU_WL_MODELS}},HU:SU_HU};
 try{window.SURVIVORS=SURVIVORS}catch(e){}
 // Small stable API for other modules (story2): SURV.list() and onHook('survivorEvent',fn).
 const SURV={
@@ -26792,6 +26845,391 @@ return{play(id){try{id=id||(P&&P.hot[P.sel]);if(id&&vmId===id)fxStart(id)}catch(
   debug:{fx(kind,u){const id=P.hot[P.sel];fxStart(id);if(kind)FX.kind=kind;FX.freeze=u;FX.dur=DUR[FX.kind]||1},off(){FX.freeze=-1;SR.freeze=null;fxEnd();P.equipT=1},
     search(mode,prog){SR.freeze=mode?{mode,prog:prog||0,label:'DEBUG',src:'hold',dur:1.2}:null}},
   KAT,POSE,SR,FX,RP,RIG,_O:O,_X:X,_I:I,mats,upgrade}})();
+
+/* ================= GFX5: ROUNDED CHARACTERS, CLEAR-COAT PAINT, FOLIAGE LIGHT, FACADES, CLOUDS AND GRADE ================= */
+// gfx5 module (wraps only, no patches). The second pass on top of gfx4, aimed at what still read as "boxy" or "flat":
+// · Characters: every human rig from the shared builder (NPCs, raiders, remote players, traders, story NPCs, survivors)
+//   gets a smooth, rounded body: the anim module's box parts are re-tessellated as curved PN triangles (each triangle split
+//   into 4 or 9) around averaged corner normals, plus cargo pockets and a collar. Bones, pivots, skin indices and palette
+//   slots are untouched, so every animation, recolour and hit flash still works. Geometry is shared per body shape and
+//   swapped by distance (rounded inside ~26 m, smooth-shaded original beyond). Infected and the first-person body are skipped.
+//   Shading: gfx2's cloth grain is calmed (no more sandpaper), cloth gets fold creases at elbows / knees / waist, side
+//   seams and crevice darkening, skin gets soft wrap lighting with a warm terminator, cheeks and smoother pores.
+// · Paint: car bodies (vehicles and parked / city wrecks) get a clean clear coat with a sharp sky / ground horizon
+//   reflection; rust only in patches (low on the body and in noise blotches), chrome bumpers; car windows (the parked-car
+//   glass colour) turn into dark reflective glass.
+// · Foliage: the white "frost" on sunlit pine and leaf cards seen against the sun was GGX specular blowing up on cards
+//   that face away from the camera; it is cut there and the leaf translucency becomes a capped warm yellow-green.
+// · Facades (town and city atlases): floor-slab bands with a lit top and a shadowed underside, rain streaks, a grimy
+//   ground band. Pavements and plazas: lower, richer albedo with dirt patches, stains and wet puddles in rain.
+// · Sky: the cumulus layer gets detail erosion, self-shadowing toward the sun (Beer + powder), darker bases and warm
+//   sunset undersides; it still drifts with time and keeps the same coverage (stars still hide behind it).
+// · Grade: a gentle filmic S-curve, a little less cobalt in the sky, slightly lower bloom threshold for sunlit edges.
+// Quality: Graphics panel "Detail" section rows (saved in 'rss_gfx5'); presets reset them (Low: no rounded characters,
+//   no facade detail, no cloud lighting). Public: G5 {st, set(key,bool), get(), stats()}
+const G5=(()=>{
+const KEY='rss_gfx5';
+const DEFS={high:{chars:true,paint:true,foliage:true,facade:true,street:true,clouds:true,grade:true},
+  medium:{chars:true,paint:true,foliage:true,facade:true,street:true,clouds:true,grade:true},
+  low:{chars:false,paint:true,foliage:true,facade:false,street:true,clouds:false,grade:true}};
+const st={s:Object.assign({},DEFS.high),tier:'high',preset:null,presetT:0,ok:{},err:{},ui:null,built:0,scanT:0,scanN:0};
+const num=(v,d)=>{v=+v;return isFinite(v)?v:d};
+function load(){try{const v=localStorage.getItem(KEY);if(v){const o=JSON.parse(v);if(o&&typeof o==='object'){for(const k in DEFS.high)if(typeof o[k]==='boolean')st.s[k]=o[k];if(typeof o.preset==='string')st.preset=o.preset;if(typeof o.tier==='string'&&DEFS[o.tier])st.tier=o.tier}}}catch(e){}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(Object.assign({preset:st.preset,tier:st.tier},st.s)))}catch(e){}}
+function g3(){try{return typeof GFXS!=='undefined'&&GFXS&&typeof GFXS.get==='function'?GFXS.get():null}catch(e){return null}}
+load();
+function noiseTex(){try{return typeof G2!=='undefined'&&G2&&G2.U&&G2.U.noise&&G2.U.noise.value||null}catch(e){return null}}
+function g4u(k,d){try{if(typeof G4!=='undefined'&&G4&&G4.WU&&G4.WU[k])return G4.WU[k]}catch(e){}return d}
+
+/* ---------------- shared uniforms (feature switches are uniforms: toggling never recompiles) ---------------- */
+const U={g5N:{value:null},g5Hor:{value:new THREE.Color(.5,.6,.7)},g5Zen:{value:new THREE.Color(.15,.25,.45)},g5Day:{value:1},
+  g5Char:{value:1},g5Paint:{value:1},g5Fol:{value:1},g5Fac:{value:1},g5Walk:{value:1},g5Wet:{value:0}};
+function chain(m,tag,fn){if(!m||!m.isMaterial||(m.userData&&m.userData['g5'+tag]))return false;m.userData['g5'+tag]=1;const prev=m.onBeforeCompile,pk=m.customProgramCacheKey;
+  m.onBeforeCompile=function(sh,r){if(typeof prev==='function')prev.call(this,sh,r);try{fn(sh,this)}catch(e){st.err[tag]=String(e&&e.message||e)}};
+  m.customProgramCacheKey=function(){let b='';try{b=typeof pk==='function'?String(pk.call(m)):''}catch(e){}return 'g5'+tag+'1|'+b};m.needsUpdate=true;return true}
+function uni(sh,keys){for(const k of keys)sh.uniforms[k]=U[k];if(keys.indexOf('g5Hor')>=0){sh.uniforms.g5Hor=g4u('g4Hor',U.g5Hor);sh.uniforms.g5Zen=g4u('g4Zen',U.g5Zen);sh.uniforms.g5Day=g4u('g4Day',U.g5Day)}}
+const DERIV='(__VERSION__>=300||defined(GL_OES_standard_derivatives))';
+// world-space env reflection used by paint and glass: sky gradient above the horizon, dark ground below, sharp horizon line
+const ENV=`vec3 g5Env(vec3 rw){return rw.y>0.?mix(g5Hor,g5Zen,smoothstep(0.,.55,rw.y)):mix(g5Hor*.55,vec3(.055,.05,.045)*g5Day,smoothstep(0.,.04,-rw.y));}`;
+
+/* =====================================================================================================================
+   CHARACTERS: rounded PN-triangle tessellation of the shared rig geometry
+   ===================================================================================================================== */
+const RG={bulge:.45,soft:.62,bad:new WeakSet(),pend:[],list:[],cache:new Map(),near:26,far:30,lv:3,builtMs:0,nGeo:0,pruneT:0};
+// rig geometry signature: aSlot palette + rigid skin weights (the zombies module builds blended-weight meshes: skipped)
+function rigOK(g){const a=g&&g.attributes;if(!a||!a.aSlot||!a.skinIndex||!a.skinWeight||!a.position||!a.color||g.index)return false;
+  const sw=a.skinWeight,si=a.skinIndex,sl=a.aSlot,n=a.position.count;for(let i=0;i<n;i+=7)if(sw.getX(i)!==1)return false;
+  for(let i=0;i<n;i++)if((sl.getX(i)|0)===11&&(si.getX(i)|0)===5)return false; // infected face blood: leave the infected look alone
+  return true}
+// joint rest positions from the bind (the rig group sits at the origin while binding)
+const _m4=new THREE.Matrix4(),_v3=new THREE.Vector3();
+function jointsOf(mesh){const bi=mesh.skeleton&&mesh.skeleton.boneInverses;if(!bi||bi.length<18)return null;const J=new Float32Array(54);
+  for(let i=0;i<18;i++){_m4.copy(bi[i]).invert();_v3.setFromMatrixPosition(_m4);J[i*3]=_v3.x;J[i*3+1]=_v3.y;J[i*3+2]=_v3.z}return J}
+// extra garment parts (same triangle format: outward winding, slot, bone)
+function addBox(T,sl,bn,cx,cy,cz,w,h,d,ry){const P=[];for(let i=0;i<8;i++){let x=(i&1?w:-w)/2,y=(i&2?h:-h)/2,z=(i&4?d:-d)/2;if(ry){const c=Math.cos(ry),s=Math.sin(ry),t=x*c+z*s;z=-x*s+z*c;x=t}P.push([x+cx,y+cy,z+cz])}
+  const Q=[[0,1,3,2],[4,6,7,5],[0,4,5,1],[2,3,7,6],[0,2,6,4],[1,5,7,3]];for(const q of Q){addTri(T,P[q[0]],P[q[1]],P[q[2]],[cx,cy,cz],sl,bn);addTri(T,P[q[0]],P[q[2]],P[q[3]],[cx,cy,cz],sl,bn)}}
+function addRing(T,sl,bn,cx,cy,cz,r0,r1,h,seg){const P=[];for(let i=0;i<seg;i++){const a=i/seg*6.2832;P.push([cx+Math.cos(a)*r0,cy-h/2,cz+Math.sin(a)*r0*.92],[cx+Math.cos(a)*r1,cy+h/2,cz+Math.sin(a)*r1*.92])}
+  for(let i=0;i<seg;i++){const j=(i+1)%seg,a=P[i*2],b=P[i*2+1],c=P[j*2],d=P[j*2+1];addTri(T,a,b,d,[cx,cy,cz],sl,bn);addTri(T,a,d,c,[cx,cy,cz],sl,bn)}}
+function addTri(T,a,b,c,o,sl,bn){const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2],nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+  const mx=(a[0]+b[0]+c[0])/3-o[0],my=(a[1]+b[1]+c[1])/3-o[1],mz=(a[2]+b[2]+c[2])/3-o[2];if(nx*mx+ny*my+nz*mz<0){const t=b;b=c;c=t}
+  T.p.push(a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]);for(let k=0;k<3;k++){T.c.push(.97,.97,.97);T.s.push(sl);T.b.push(bn)}}
+function garments(T,J){const H=J[5*3+1]/1.565,W=Math.max(.6,-J[6*3]/.205),D=(W+1)/2,y=k=>k*H,X=k=>k*W,Z=k=>k*D;if(!(H>.4&&H<2))return;
+  for(const s of[-1,1]){const t=s<0?12:15,hx=Math.abs(J[t*3]);
+    addBox(T,4,t,s*(hx+X(.066)),y(.655),Z(.012),X(.03),y(.12),Z(.1));addBox(T,4,t,s*(hx+X(.07)),y(.722),Z(.012),X(.026),y(.025),Z(.108))}
+  addRing(T,2,3,0,y(1.475),Z(.004),X(.095),X(.075),y(.05),10)}
+function buildRig(src,J,lv){const t0=performance.now(),A=src.attributes,PA=A.position.array,CA=A.color.array,SL=A.aSlot.array,SI=A.skinIndex.array,n0=A.position.count;
+  const T={p:Array.from(PA),c:Array.from(CA),s:Array.from(SL),b:[]};for(let i=0;i<n0;i++)T.b.push(SI[i*4]);
+  if(J)try{garments(T,J)}catch(e){}
+  const n=T.p.length/3,nt=n/3,FN=new Float32Array(nt*3);
+  for(let t=0;t<nt;t++){const i=t*9,P=T.p,ux=P[i+3]-P[i],uy=P[i+4]-P[i+1],uz=P[i+5]-P[i+2],vx=P[i+6]-P[i],vy=P[i+7]-P[i+1],vz=P[i+8]-P[i+2];let x=uy*vz-uz*vy,yy=uz*vx-ux*vz,z=ux*vy-uy*vx;const l=Math.hypot(x,yy,z)||1;FN[t*3]=x/l;FN[t*3+1]=yy/l;FN[t*3+2]=z/l}
+  // weld by position + slot + bone; average the UNIQUE face normals around each corner (a box corner -> (1,1,1)/sqrt3)
+  const idOf=new Int32Array(n),map=new Map(),acc=[],col=[],cnt=[];
+  for(let i=0;i<n;i++){const k=Math.round(T.p[i*3]*2000)+','+Math.round(T.p[i*3+1]*2000)+','+Math.round(T.p[i*3+2]*2000)+','+(T.s[i]|0)+','+(T.b[i]|0);let id=map.get(k);
+    if(id===undefined){id=acc.length;map.set(k,id);acc.push([]);col.push([0,0,0]);cnt.push(0)}idOf[i]=id;const t=(i/3)|0,fx=FN[t*3],fy=FN[t*3+1],fz=FN[t*3+2],L=acc[id];
+    let dup=false;for(let q=0;q<L.length;q+=3)if(L[q]*fx+L[q+1]*fy+L[q+2]*fz>.996){dup=true;break}if(!dup)L.push(fx,fy,fz);
+    col[id][0]+=T.c[i*3];col[id][1]+=T.c[i*3+1];col[id][2]+=T.c[i*3+2];cnt[id]++}
+  const VN=new Float32Array(acc.length*3);for(let id=0;id<acc.length;id++){const L=acc[id];let x=0,yy=0,z=0;for(let q=0;q<L.length;q+=3){x+=L[q];yy+=L[q+1];z+=L[q+2]}const l=Math.hypot(x,yy,z)||1;VN[id*3]=x/l;VN[id*3+1]=yy/l;VN[id*3+2]=z/l;
+    const c=cnt[id]||1;col[id][0]/=c;col[id][1]/=c;col[id][2]/=c}
+  const out={p:[],n:[],c:[],s:[],si:[],idx:[]};
+  const push=(x,yy,z,nx,ny,nz,id,sl,bn)=>{const l=Math.hypot(nx,ny,nz)||1;out.p.push(x,yy,z);out.n.push(nx/l,ny/l,nz/l);out.c.push(col[id][0],col[id][1],col[id][2]);out.s.push(sl);out.si.push(bn);return out.p.length/3-1};
+  if(lv<2){for(let i=0;i<n;i++){const id=idOf[i],t=(i/3)|0,sf=RG.soft;push(T.p[i*3],T.p[i*3+1],T.p[i*3+2],VN[id*3]*sf+FN[t*3]*(1-sf),VN[id*3+1]*sf+FN[t*3+1]*(1-sf),VN[id*3+2]*sf+FN[t*3+2]*(1-sf),id,T.s[i],T.b[i]);out.idx.push(i)}}
+  else{const N=lv;for(let t=0;t<nt;t++){const i0=t*3,ids=[idOf[i0],idOf[i0+1],idOf[i0+2]],Pv=[0,1,2].map(k=>[T.p[(i0+k)*3],T.p[(i0+k)*3+1],T.p[(i0+k)*3+2]]),Nv=ids.map(id=>[VN[id*3],VN[id*3+1],VN[id*3+2]]);
+      const sl=T.s[i0],bn=T.b[i0];
+      // PN control net (Vlachos et al.)
+      const w=(i,j)=>(Pv[j][0]-Pv[i][0])*Nv[i][0]+(Pv[j][1]-Pv[i][1])*Nv[i][1]+(Pv[j][2]-Pv[i][2])*Nv[i][2];
+      const bE=(i,j)=>{const ww=w(i,j);return[(2*Pv[i][0]+Pv[j][0]-ww*Nv[i][0])/3,(2*Pv[i][1]+Pv[j][1]-ww*Nv[i][1])/3,(2*Pv[i][2]+Pv[j][2]-ww*Nv[i][2])/3]};
+      const b210=bE(0,1),b120=bE(1,0),b021=bE(1,2),b012=bE(2,1),b102=bE(2,0),b201=bE(0,2);const E=[0,1,2].map(k=>(b210[k]+b120[k]+b021[k]+b012[k]+b102[k]+b201[k])/6),Vc=[0,1,2].map(k=>(Pv[0][k]+Pv[1][k]+Pv[2][k])/3),b111=[0,1,2].map(k=>E[k]+(E[k]-Vc[k])/2);
+      // keep thin plates (pocket flaps, brows, soles) from ballooning: limit the bulge to a fraction of the edge length
+      const base=[];const cols=(N+1)*(N+2)/2;const fid=ids[0];
+      for(let a=0;a<=N;a++)for(let b=0;b<=N-a;b++){const u=b/N,v=(N-a-b)/N,ww=a/N; // ww: P0, u: P1, v: P2
+        const p=[0,1,2].map(k=>Pv[0][k]*ww*ww*ww+Pv[1][k]*u*u*u+Pv[2][k]*v*v*v+3*b210[k]*ww*ww*u+3*b120[k]*ww*u*u+3*b201[k]*ww*ww*v+3*b021[k]*u*u*v+3*b102[k]*ww*v*v+3*b012[k]*u*v*v+6*b111[k]*ww*u*v);
+        for(let k=0;k<3;k++){const lin=Pv[0][k]*ww+Pv[1][k]*u+Pv[2][k]*v;p[k]=lin+(p[k]-lin)*RG.bulge}
+        const nn=[0,1,2].map(k=>(Nv[0][k]*ww+Nv[1][k]*u+Nv[2][k]*v)*RG.soft+FN[t*3+k]*(1-RG.soft));const id=ww>=u&&ww>=v?ids[0]:u>=v?ids[1]:ids[2];
+        base.push(push(p[0],p[1],p[2],nn[0],nn[1],nn[2],id,sl,bn))}
+      // triangulate the barycentric grid (row a has N-a+1 points)
+      const rowStart=[];let k=0;for(let a=0;a<=N;a++){rowStart.push(k);k+=N-a+1}
+      for(let a=0;a<N;a++)for(let b=0;b<N-a;b++){const p0=base[rowStart[a]+b],p1=base[rowStart[a]+b+1],p2=base[rowStart[a+1]+b];out.idx.push(p0,p2,p1);
+        if(b<N-a-1){const p3=base[rowStart[a+1]+b+1];out.idx.push(p1,p2,p3)}}
+      void cols;void fid}}
+  // winding: the original triangles are outward (anim module fixes them); PN rows keep (P0,P1,P2) order
+  const g=new THREE.BufferGeometry(),nv=out.p.length/3;g.setAttribute('position',new THREE.Float32BufferAttribute(out.p,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(out.n,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(out.c,3));g.setAttribute('aSlot',new THREE.Float32BufferAttribute(out.s,1));
+  const si=new Uint16Array(nv*4),sw=new Float32Array(nv*4);for(let i=0;i<nv;i++){si[i*4]=out.si[i];sw[i*4]=1}g.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(si,4));g.setAttribute('skinWeight',new THREE.Float32BufferAttribute(sw,4));
+  g.setIndex(nv>65535?new THREE.Uint32BufferAttribute(out.idx,1):new THREE.Uint16BufferAttribute(out.idx,1));
+  if(src.boundingSphere)g.boundingSphere=src.boundingSphere.clone();else g.computeBoundingSphere();g.userData={g5:1};RG.builtMs+=performance.now()-t0;RG.nGeo++;return g}
+function rigGeos(src,J){let e=RG.cache.get(src);if(e)return e;e={lo:buildRig(src,J,1),hi:{}};RG.cache.set(src,e);return e}
+function hiGeo(e,src,J,lv){return e.hi[lv]||(e.hi[lv]=buildRig(src,J,lv))}
+// every rig binds once inside makeRig: queue it, upgrade on the next frame (after the caller named / flagged it)
+try{const SKP=THREE.SkinnedMesh&&THREE.SkinnedMesh.prototype,_bind=SKP&&SKP.bind;if(typeof _bind==='function')SKP.bind=function(){const r=_bind.apply(this,arguments);
+  try{if(this.geometry&&this.geometry.attributes&&this.geometry.attributes.aSlot&&!(this.geometry.userData&&this.geometry.userData.g5)&&RG.pend.length<400){RG.pend.push({m:this,g:this.geometry});
+    // flush right after the creating code returns (it names / flags / replaces synchronously): the menu backdrop and the
+    // cinema intro get rounded rigs too, even though they never run the game's render hook
+    if(!RG.mq&&typeof queueMicrotask==='function'){RG.mq=1;queueMicrotask(()=>{RG.mq=0;try{rigProcess(64)}catch(e){}})}}}catch(e){}return r}}catch(e){st.err.bind=String(e&&e.message||e)}
+function skipRig(m){let o=m;for(let k=0;o&&k<8;k++){const nm=o.name||'';if(nm==='fpBody'||nm==='fpBodyShadow')return true;o=o.parent}const mt=m.material;return !mt||Array.isArray(mt)||mt.colorWrite===false}
+function rigProcess(bud){let budget=bud||8;while(RG.pend.length&&budget-->0){const q=RG.pend.shift(),m=q.m;try{if(m.geometry!==q.g||skipRig(m))continue;if(RG.bad.has(q.g))continue;if(!rigOK(q.g)){RG.bad.add(q.g);continue}
+    const J=jointsOf(m),e=rigGeos(q.g,J);const it={m,src:q.g,e,J,cur:null};m.userData.g5rig=it;RG.list.push(it);rigMatUp(m.material);rigLOD(it,true)}catch(e){st.err.rig=String(e&&e.message||e)}}}
+function inMain(m){let o=m;while(o.parent)o=o.parent;return o===scene}
+function rigLOD(it,force){const m=it.m;if(m.geometry!==it.cur&&it.cur!==null&&m.geometry!==it.src&&m.geometry!==it.e.lo&&!(m.geometry.userData&&m.geometry.userData.g5)){it.dead=1;return} // someone else replaced it
+  let want;if(!st.s.chars)want=it.src;else if(!inMain(m))want=RG.lv>1?hiGeo(it.e,it.src,it.J,RG.lv):it.e.lo; // backdrop / cinema close-ups
+  else{const e=m.matrixWorld.elements,dx=e[12]-camera.position.x,dy=e[13]-camera.position.y,dz=e[14]-camera.position.z,d2=dx*dx+dy*dy+dz*dz;
+    const isHi=it.cur&&it.cur!==it.e.lo&&it.cur!==it.src,lim=isHi?RG.far:RG.near;want=RG.lv>1&&d2<lim*lim?hiGeo(it.e,it.src,it.J,RG.lv):it.e.lo}
+  if(want!==m.geometry||force){m.geometry=want;it.cur=want}}
+function rigFrame(dt){rigProcess();if((RG.pruneT-=dt)<=0){RG.pruneT=2;for(let i=RG.list.length-1;i>=0;i--){const it=RG.list[i];let o=it.m;while(o.parent)o=o.parent;
+    if(o===scene){it.off=0;continue}it.off=(it.off||0)+1;if(it.dead||it.off>30)RG.list.splice(i,1)}}
+  for(const it of RG.list)if(!it.dead&&!it.off)rigLOD(it,false)}
+/* ---- rig shading layer (on top of gfx2's per-slot rig shader) ---- */
+const RIG_F=`uniform float g5Char;float g5Skin=0.;`;
+const RIG_NB=['*.006*g2ks*g2bump*','*.006*g2ks*g2bump*(g5Char>.5?.3:1.)*'];
+const RIG_COL=`
+#if ${DERIV}
+if(g5Char>.5){vec3 g5p=vG2P;vec3 g5n=normalize(vG2N);float g5px=length(fwidth(vG2P));float g5aa=1.-smoothstep(.004,.02,g5px);
+ if(g2s>=1&&g2s<=4){
+  // calm gfx2's grain into a faint weave, then creases where limbs bend, side seams and crevices
+  float g5wv=sin(g5p.x*900.+g5p.z*700.)*sin(g5p.y*900.);diffuseColor.rgb*=1.+g5wv*.035*g5aa;
+  float g5arm=step(.17,abs(g5p.x))*step(1.,g5p.y);float g5leg=1.-step(.93,g5p.y);
+  float g5fw=exp(-pow((g5p.y-1.15)/.07,2.))*g5arm+exp(-pow((g5p.y-.52)/.075,2.))*g5leg+exp(-pow((g5p.y-.2)/.05,2.))*g5leg*.8+exp(-pow((g5p.y-1.05)/.05,2.))*(1.-g5arm)*.7+exp(-pow((g5p.y-.86)/.05,2.))*g5leg*.5;
+  float g5wr=sin(g5p.y*120.+sin(g5p.x*31.+g5p.z*23.)*2.6+g5n.x*3.);float g5cr=smoothstep(.35,1.,g5wr)*g5fw;
+  diffuseColor.rgb*=1.-.2*g5cr*g5aa+.06*smoothstep(-1.,-.5,g5wr)*g5fw*g5aa;
+  float g5sm=smoothstep(.975,.995,abs(g5n.x))*step(.05,abs(g5p.x));diffuseColor.rgb*=1.-.18*g5sm*g5aa;
+  float g5cv=(1.-smoothstep(.0,.06,abs(g5p.x)))*smoothstep(.72,.8,g5p.y)*(1.-smoothstep(.9,.97,g5p.y))*g5leg;
+  float g5ua=step(.12,abs(g5p.x))*(1.-step(.27,abs(g5p.x)))*smoothstep(1.2,1.3,g5p.y)*(1.-smoothstep(1.38,1.43,g5p.y))*(1.-abs(g5n.y));
+  diffuseColor.rgb*=1.-.3*g5cv-.18*g5ua*smoothstep(.3,.9,abs(g5n.x));
+  g2r=.88;
+ } else if(g2s==0){g5Skin=1.;
+  float g5ch=exp(-pow((g5p.y-1.655)/.025,2.))*smoothstep(.03,.06,abs(g5p.x))*(1.-smoothstep(.07,.1,abs(g5p.x)))*step(g5p.z,-.04);
+  diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(1.12,.86,.82),g5ch*.55*(1.-g2inf));g2r=.52;
+ } else if(g2s==5){g2r=.46;}
+ else if(g2s==7){g2r=.5;}
+}
+#endif`;
+const RIG_L=`
+#if NUM_DIR_LIGHTS>0
+if(g5Char>.5&&g5Skin>.5){vec3 g5L=directionalLights[0].direction;float g5nl=dot(normal,g5L);float g5w=max(0.,g5nl*.5+.5)*max(0.,1.-max(0.,g5nl)*1.6);
+ reflectedLight.directDiffuse+=diffuseColor.rgb*directionalLights[0].color*g5w*vec3(.42,.14,.07)*.55;reflectedLight.indirectDiffuse*=vec3(1.06,.98,.95);}
+#endif`;
+function rigMatUp(m){if(!m||!m.isMeshStandardMaterial)return;chain(m,'rig',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('int g2s=')<0||fs.indexOf('#include <roughnessmap_fragment>')<0||fs.indexOf('#include <lights_fragment_end>')<0)return;
+  uni(sh,['g5Char']);
+  // gfx2's cloth / skin / leather grain is the "sandpaper": soften it, flatten its bump
+  fs=fs.replace('diffuseColor.rgb*=.84+.24*g2n.r+.12*(g2n.g-.5);','diffuseColor.rgb*=1.+(g5Char>.5?.04*(g2n.r-.5)+.1*(g2n.g-.5):.24*g2n.r-.16+.12*(g2n.g-.5));')
+    .replace('g2r=.94;g2bump=.6;','g2r=.94;g2bump=g5Char>.5?.12:.6;').replace('g2r=.58;g2bump=.2;','g2r=.58;g2bump=g5Char>.5?.05:.2;').replace('diffuseColor.rgb*=.8+.35*g2n.g;g2r=.5+.25*g2n.r;g2bump=.3;','diffuseColor.rgb*=(g5Char>.5?.92+.12*g2n.g:.8+.35*g2n.g);g2r=.5+.25*g2n.r;g2bump=g5Char>.5?.1:.3;')
+    .replace(RIG_NB[0],RIG_NB[1]).replace('#include <common>','#include <common>\n'+RIG_F).replace('#include <roughnessmap_fragment>',RIG_COL+'\n#include <roughnessmap_fragment>').replace('#include <lights_fragment_end>','#include <lights_fragment_end>\n'+RIG_L);
+  sh.fragmentShader=fs;st.ok.rig=true});m.flatShading=false}
+
+/* =====================================================================================================================
+   PAINT: clear coat car bodies, rust patches, chrome; car glass in the vertex-colour material
+   ===================================================================================================================== */
+const PA_F=`uniform sampler2D g5N;uniform vec3 g5Hor;uniform vec3 g5Zen;uniform float g5Day;uniform float g5Paint;float g5Pt=0.,g5Ru=0.,g5Ch=0.;
+${ENV}`;
+const PA_COL=`
+#if defined(USE_FOG)&&defined(USE_COLOR)
+if(g5Paint>.5){vec3 g5w=cameraPosition+vG2Fog;vec3 g5c=vColor.rgb;float g5mx=max(g5c.r,max(g5c.g,g5c.b)),g5mn=min(g5c.r,min(g5c.g,g5c.b)),g5l=dot(g5c,vec3(.3,.59,.11));
+ g5Pt=1.;if(g5mx-g5mn<.035&&g5l>.45&&g5l<.72){g5Ch=1.;g5Pt=0.;}if(g5c.r-g5c.b>.018&&g5l<.2&&g5mx-g5mn<.07)g5Pt=0.;
+ float g5hg=2.;
+#ifdef G4HT_DECL
+ {vec2 g5u=g5w.xz*g4HP.z;if(g4HP.x>.5&&g5u.x>0.&&g5u.y>0.&&g5u.x<1.&&g5u.y<1.)g5hg=g5w.y-texture2D(g4HT,g5u).r;}
+#endif
+ vec4 g5a=texture2D(g5N,g5w.xz*.43+g5w.y*vec2(.29,.17));vec4 g5b=texture2D(g5N,(g5w.xy+g5w.zy)*.8+.13);
+ float g5r=g5a.b*.55+g5b.g*.45+(1.-smoothstep(.25,.6,g5hg))*.08;g5Ru=smoothstep(.79,.86,g5r)*g5Pt;
+ vec3 g5pc=diffuse*g5c*(.97+.06*g5a.g);diffuseColor.rgb=mix(diffuseColor.rgb,g5pc,max(g5Pt,g5Ch)*.9);
+ diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.11,.048,.022)*(.6+.8*g5b.r),g5Ru);diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(.9,.86,.8),smoothstep(.55,.75,g5r)*(1.-g5Ru)*g5Pt*.5);}
+#endif`;
+const PA_RM=`
+roughnessFactor=mix(roughnessFactor,.17,g5Pt*(1.-g5Ru));roughnessFactor=mix(roughnessFactor,.88,g5Ru);roughnessFactor=mix(roughnessFactor,.2,g5Ch);
+metalnessFactor=mix(metalnessFactor,.06,g5Pt*(1.-g5Ru));metalnessFactor=mix(metalnessFactor,.25,g5Ru);metalnessFactor=mix(metalnessFactor,.7,g5Ch);`;
+const PA_L=`
+if(g5Pt+g5Ch>.01){vec3 g5vv=normalize(vViewPosition);float g5NV=clamp(dot(normal,g5vv),0.,1.);float g5fr=.04+.96*pow(1.-g5NV,5.);vec3 g5rw=(vec4(reflect(-g5vv,normal),0.)*viewMatrix).xyz;
+ reflectedLight.indirectSpecular+=g5Env(g5rw)*(min(g5fr,.42)*g5Pt*(1.-g5Ru)*.7+g5Ch*.12);}`;
+function paintUp(m){chain(m,'paint',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('#include <roughnessmap_fragment>')<0||fs.indexOf('#include <metalnessmap_fragment>')<0||fs.indexOf('#include <lights_fragment_end>')<0)return;
+  uni(sh,['g5N','g5Hor','g5Paint']);const calm=fs.indexOf('float g2k=')>=0?'\ng2k*=1.-.92*max(g5Pt,g5Ch);':'';fs=fs.replace('#include <common>','#include <common>\n'+PA_F).replace('#include <roughnessmap_fragment>',PA_COL+calm+'\n#include <roughnessmap_fragment>')
+    .replace('#include <metalnessmap_fragment>','#include <metalnessmap_fragment>\n'+PA_RM).replace('#include <lights_fragment_end>','#include <lights_fragment_end>\n'+PA_L);sh.fragmentShader=fs;st.ok.paint=true});
+  m.userData.g2a=.3;m.flatShading=true}
+// parked-car glass: the exact colour the town / city car builders use ('#2a3640', no jitter)
+const GL_F=`uniform vec3 g5Hor;uniform vec3 g5Zen;uniform float g5Day;uniform float g5Paint;float g5Gl=0.;
+${ENV}`;
+const GL_COL=`
+#if defined(USE_COLOR)
+if(g5Paint>.5){vec3 g5d=abs(vColor.rgb-vec3(.16471,.21176,.25098));g5Gl=step(max(g5d.r,max(g5d.g,g5d.b)),.006);diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.018,.022,.026),g5Gl*.85);}
+#endif`;
+const GL_RM=`
+roughnessFactor=mix(roughnessFactor,.05,g5Gl);metalnessFactor=mix(metalnessFactor,0.,g5Gl);`;
+const GL_L=`
+if(g5Gl>.01){vec3 g5vv=normalize(vViewPosition);float g5NV=clamp(dot(normal,g5vv),0.,1.);float g5fr=.05+.95*pow(1.-g5NV,5.);vec3 g5rw=(vec4(reflect(-g5vv,normal),0.)*viewMatrix).xyz;
+ reflectedLight.indirectSpecular+=g5Env(g5rw)*g5fr*g5Gl*1.1;reflectedLight.indirectDiffuse*=1.-.7*g5Gl;}`;
+function glassUp(m){chain(m,'cglass',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('#include <roughnessmap_fragment>')<0||fs.indexOf('#include <metalnessmap_fragment>')<0||fs.indexOf('#include <lights_fragment_end>')<0)return;
+  uni(sh,['g5Hor','g5Paint']);fs=fs.replace('#include <common>','#include <common>\n'+GL_F).replace('#include <roughnessmap_fragment>',GL_COL+'\n#include <roughnessmap_fragment>')
+    .replace('#include <metalnessmap_fragment>','#include <metalnessmap_fragment>\n'+GL_RM).replace('#include <lights_fragment_end>','#include <lights_fragment_end>\n'+GL_L);sh.fragmentShader=fs;st.ok.cglass=true})}
+function paintScan(){const near=(a,b)=>Math.abs(a-b)<.011;
+  try{if(typeof VH_BODY!=='undefined'&&VH_BODY&&!VH_BODY.userData.g5paint){if(VH_BODY.map){VH_BODY.map=null}paintUp(VH_BODY)}}catch(e){}
+  try{if(typeof WX!=='undefined'&&WX&&WX.M&&WX.M.metal)paintUp(WX.M.metal)}catch(e){}
+  try{if(typeof MAT!=='undefined'&&MAT.vc)glassUp(MAT.vc)}catch(e){}
+  const vc=typeof MAT!=='undefined'&&MAT.vc;
+  try{scene.traverse(o=>{const m=o.material;if(!m||Array.isArray(m)||!m.isMeshStandardMaterial||!m.vertexColors||m.map||m.userData.g2rig)return;
+    if(m.flatShading&&((near(m.roughness,.5)&&(near(m.metalness,.5)||near(m.metalness,.42)))||(near(m.roughness,.42)&&near(m.metalness,.45))))paintUp(m);
+    else if(vc&&m!==vc&&m.flatShading&&near(m.roughness,vc.roughness)&&near(m.metalness,vc.metalness))glassUp(m)})}catch(e){st.err.pscan=String(e&&e.message||e)}}
+
+/* =====================================================================================================================
+   FOLIAGE: no specular blow-up on cards facing away, warm capped translucency
+   ===================================================================================================================== */
+const FO_L=`
+if(g5Fol>.5){float g5nv=dot(normal,normalize(vViewPosition));reflectedLight.directSpecular*=smoothstep(.04,.4,g5nv)*.55;reflectedLight.indirectSpecular*=.45+.55*smoothstep(0.,.35,g5nv);}`;
+const FO_TR='totalEmissiveRadiance+=diffuseColor.rgb*uPlSunC*(plB*plLf*uPlTr*1.);';
+const FO_TR2='{vec3 g5t=diffuseColor.rgb*uPlSunC*(plB*plLf*uPlTr*1.);if(g5Fol>.5)g5t=min(g5t*vec3(1.1,1.2,.5)*.85,vec3(.16,.2,.06));totalEmissiveRadiance+=g5t;}';
+// grass (lambert, polish kind 'g'): same translucency term at .8 strength; blades seen against a low sun went white
+const FO_TRG='totalEmissiveRadiance+=diffuseColor.rgb*uPlSunC*(plB*plLf*uPlTr*.8);';
+const FO_TRG2='{vec3 g5t=diffuseColor.rgb*uPlSunC*(plB*plLf*uPlTr*.8);if(g5Fol>.5)g5t=min(g5t*vec3(1.05,1.15,.5)*.7,vec3(.1,.13,.04));totalEmissiveRadiance+=g5t;}';
+function foliageUp(m){chain(m,'fol',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('#include <lights_fragment_end>')<0)return;uni(sh,['g5Fol']);
+  fs=fs.replace('#include <common>','#include <common>\nuniform float g5Fol;').replace(FO_TR,FO_TR2).replace(FO_TRG,FO_TRG2);
+  if(fs.indexOf('#include <normal_fragment_begin>')>=0&&!m.isMeshLambertMaterial)fs=fs.replace('#include <lights_fragment_end>','#include <lights_fragment_end>\n'+FO_L);sh.fragmentShader=fs;st.ok.fol=true})}
+function foliageScan(){try{if(typeof MAT!=='undefined'){if(MAT.tree&&MAT.tree.isMeshStandardMaterial)foliageUp(MAT.tree);if(MAT.bush&&MAT.bush.isMeshStandardMaterial)foliageUp(MAT.bush)}}catch(e){}
+  const g=x=>{try{if(x&&x.material&&!Array.isArray(x.material)&&typeof x.material.onBeforeCompile==='function'&&String(x.material.onBeforeCompile).indexOf('uMinH')<0&&!(x.material.userData&&x.material.userData.plFol))return;if(x&&x.material)foliageUp(x.material)}catch(e){}};
+  try{if(typeof nearGrass!=='undefined')g(nearGrass)}catch(e){}try{if(typeof grass!=='undefined')g(grass)}catch(e){}try{if(typeof CITY!=='undefined'&&CITY&&CITY.grass)g(CITY.grass)}catch(e){}
+  try{const d=scene.getObjectByName('g4dense');if(d)g(d)}catch(e){}}
+
+/* =====================================================================================================================
+   FACADES: floor bands, rain streaks, ground grime (town + city atlases, after gfx4's glass)
+   ===================================================================================================================== */
+const FA_F=`uniform sampler2D g5N;uniform float g5Fac;`;
+const FA_COL=`
+#if defined(USE_FOG)&&${DERIV}
+if(g5Fac>.5){vec3 g5p=cameraPosition+vG2Fog;vec3 g5n=cross(dFdx(g5p),dFdy(g5p));float g5nl=length(g5n);g5n=g5nl>1e-12?g5n/g5nl:vec3(0.,1.,0.);float g5d=length(vG2Fog);
+ if(abs(g5n.y)<.4&&g5d<160.){float g5gh=g5p.y-2.;
+#ifdef G4HT_DECL
+  {vec2 g5u=g5p.xz*g4HP.z;if(g4HP.x>.5&&g5u.x>0.&&g5u.y>0.&&g5u.x<1.&&g5u.y<1.)g5gh=texture2D(g4HT,g5u).r;}
+#endif
+  float g5h=g5p.y-g5gh,g5f=1.-smoothstep(90.,160.,g5d),g5s=1.-g4Glass;float g5fy=fract((g5h+.2)/3.);
+  float g5px=max(length(fwidth(g5p)),1e-4);float g5bw=clamp(g5px*1.5,.004,.03);
+  float g5band=smoothstep(0.,g5bw,g5fy)*(1.-smoothstep(.065,.065+g5bw,g5fy))*step(2.5,g5h);float g5und=smoothstep(.9,1.,g5fy)*step(2.,g5h);
+  float g5top=smoothstep(.045,.065,g5fy)*(1.-smoothstep(.065,.065+g5bw,g5fy))*step(2.5,g5h);
+  float g5sl=smoothstep(.972,.985,g5fy)*step(2.,g5h);vec3 g5stone=vec3(dot(diffuseColor.rgb,vec3(.3,.59,.11)))*vec3(1.32,1.26,1.12)+.035;
+  diffuseColor.rgb=mix(diffuseColor.rgb,g5stone,g5band*.72*g5s*g5f);diffuseColor.rgb*=1.+(.16*g5top-.16*g5und-.38*g5sl)*g5s*g5f;
+  vec2 g5su=vec2(dot(g5p.xz,vec2(-g5n.z,g5n.x))*.9,g5p.y*.045);float g5st=texture2D(g5N,g5su).a,g5st2=texture2D(g5N,g5su*vec2(.31,1.)+.41).g;
+  float g5str=smoothstep(.45,.8,g5st)*(.45+.55*g5st2)*(.55+.45*(1.-g5fy));diffuseColor.rgb*=1.-.3*g5str*g5s*g5f;
+  float g5gb=1.-smoothstep(.05,1.5,g5h);vec4 g5gn=texture2D(g5N,g5su*vec2(2.,9.));diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(.6,.56,.5),g5gb*(.4+.3*g5gn.g)*g5s);}}
+#endif`;
+function facadeUp(m){chain(m,'fac',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('float g4Glass')<0||fs.indexOf('#include <color_fragment>')<0)return;uni(sh,['g5N','g5Fac']);
+  fs=fs.replace('#include <common>','#include <common>\n'+FA_F).replace('#include <color_fragment>','#include <color_fragment>\n'+FA_COL);sh.fragmentShader=fs;st.ok.fac=true})}
+function facadeScan(){try{if(typeof G4!=='undefined'&&G4&&G4.st&&Array.isArray(G4.st.fac))for(const m of G4.st.fac)facadeUp(m)}catch(e){}}
+
+/* =====================================================================================================================
+   PAVEMENTS / PLAZAS: richer albedo, dirt, stains, puddles in rain
+   ===================================================================================================================== */
+const WA_F=`uniform sampler2D g5N;uniform float g5Walk;uniform float g5Wet;float g5Pd=0.;`;
+const WA_COL=`
+#ifdef USE_FOG
+if(g5Walk>.5){vec3 g5p=cameraPosition+vG2Fog;vec4 g5a=texture2D(g5N,g5p.xz*.041);vec4 g5b=texture2D(g5N,g5p.xz*.27+.3);vec4 g5c=texture2D(g5N,g5p.xz*.9+.7);
+ diffuseColor.rgb=pow(max(diffuseColor.rgb,vec3(0.)),vec3(1.2))*.92;
+ float g5dt=smoothstep(.45,.8,g5a.b*.7+g5b.g*.3);diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(.72,.68,.6),g5dt*.7);
+ float g5sn=smoothstep(.72,.86,g5b.b*.6+g5c.g*.4);diffuseColor.rgb*=1.-g5sn*.22;
+ diffuseColor.rgb*=.93+.14*g5c.r*g5b.g;
+ g5Pd=smoothstep(.6,.66,g5a.b*.75+g5c.r*.25)*g5Wet;diffuseColor.rgb*=1.-.35*g5Pd;}
+#endif`;
+const WA_RM=`
+roughnessFactor=mix(roughnessFactor,.06,g5Pd);`;
+function walkUp(m){chain(m,'walk',sh=>{let fs=sh.fragmentShader;if(fs.indexOf('#include <roughnessmap_fragment>')<0||fs.indexOf('#include <metalnessmap_fragment>')<0)return;uni(sh,['g5N','g5Walk','g5Wet']);
+  fs=fs.replace('#include <common>','#include <common>\n'+WA_F).replace('#include <roughnessmap_fragment>',WA_COL+'\n#include <roughnessmap_fragment>').replace('#include <metalnessmap_fragment>','#include <metalnessmap_fragment>\n'+WA_RM);
+  sh.fragmentShader=fs;st.ok.walk=true})}
+function walkScan(){try{if(typeof WX!=='undefined'&&WX&&WX.M&&WX.M.walk)walkUp(WX.M.walk)}catch(e){}
+  try{if(typeof CITY2!=='undefined'&&CITY2&&CITY2.M&&CITY2.M.tile)walkUp(CITY2.M.tile)}catch(e){}
+  // the city module's own walk material lives in a closure: same signature as the town one (256 atlas, polygon offset -1, rough .93)
+  try{scene.traverse(o=>{const m=o.material;if(!m||Array.isArray(m)||!m.isMeshStandardMaterial||!m.map||!m.vertexColors)return;const im=m.map.image;
+    if(im&&im.width===256&&m.polygonOffset&&m.polygonOffsetFactor===-1&&Math.abs(m.roughness-.93)<1e-3)walkUp(m)})}catch(e){}}
+
+/* =====================================================================================================================
+   SKY: lit, eroded cumulus (same coverage function, so the star mask still matches)
+   ===================================================================================================================== */
+const SKY_A=`  float lit=clamp(.6+(n-fb3(uv+hsn*.06))*3.,0.,1.);
+  vec3 cc=mix(cloudShade,cloudCol,lit)*(1.-uCover*.4);`;
+const SKY_B=`  float lit=clamp(.6+(n-fb3(uv+hsn*.06))*3.,0.,1.);
+  vec3 cc=mix(cloudShade,cloudCol,lit)*(1.-uCover*.4);
+  if(uG5Cl>.5){float g5e=fb3(uv*3.3+vec2(uTime*.011,-uTime*.006));cl*=smoothstep(.12,.55,g5e+cl*.75);
+   float g5dn=smoothstep(.5,.92,n);vec2 g5sd=hsn*.045;float g5o=0.;
+   g5o+=max(0.,fb3(uv+g5sd)-.5);g5o+=max(0.,fb3(uv+g5sd*2.3)-.5);g5o+=max(0.,fb3(uv+g5sd*4.)-.52);
+   float g5bt=exp(-g5o*2.4);float g5lt=clamp(mix(lit,g5bt,.6)+g5dn*.12,0.,1.);
+   vec3 g5amb=mix(cloudShade*.86,cloudShade*1.05+vec3(.01,.02,.04)*uDay,clamp(d.y*1.6,0.,1.));
+   vec3 g5sunc=cloudCol*(.62+.38*uDay)*1.04+uSunC*uSet*vec3(.6,.3,.12);
+   cc=mix(g5amb,g5sunc,g5lt*g5lt*(3.-2.*g5lt))*(1.-uCover*.4);cc+=uSunC*vec3(1.,.6,.35)*uSet*g5bt*.2;
+   cc+=cloudCol*e5edge(n,cl)*.1*uDay*g5bt;
+   cc=mix(c,cc,.55+.45*smoothstep(.0,.25,d.y));}`;
+const SKY_H='uniform float uDay;';
+function skyUp(){if(st.sky)return;try{if(typeof sky==='undefined'||!sky||!sky.material||!sky.material.isShaderMaterial)return;const m=sky.material;let fs=m.fragmentShader;
+  if(typeof fs!=='string'||fs.indexOf(SKY_A)<0||fs.indexOf(SKY_H)<0){st.err.sky='anchor';st.sky=1;return}
+  fs=fs.replace(SKY_H,SKY_H+'uniform float uG5Cl;uniform float uG5Cv;\nfloat e5edge(float n,float cl){return cl*(1.-cl)*4.;}').replace(SKY_A,SKY_B).replace(CV_A,CV_B);
+  m.uniforms.uG5Cl=SKYCL;m.uniforms.uG5Cv=SKYCV;m.fragmentShader=fs;m.needsUpdate=true;st.sky=1;st.ok.sky=true;
+  // the twinkling stars hide behind the same coverage function: keep them in step
+  try{if(typeof stars!=='undefined'&&stars&&stars.material&&stars.material.isShaderMaterial){const sm=stars.material,vs=sm.vertexShader;if(typeof vs==='string'&&vs.indexOf(CV_A)>=0&&vs.indexOf('uniform float uCover;')>=0){
+    sm.vertexShader=vs.replace('uniform float uCover;','uniform float uCover;uniform float uG5Cv;').replace(CV_A,CV_B);sm.uniforms.uG5Cv=SKYCV;sm.needsUpdate=true;st.ok.stars=true}}}catch(e){}
+  }catch(e){st.err.sky=String(e&&e.message||e);st.sky=1}}
+const SKYCL={value:1},SKYCV={value:.05},CV_A='smoothstep(.5-uCover*.34,.8-uCover*.28,',CV_B='smoothstep(.5-uCover*.34-uG5Cv,.8-uCover*.28-uG5Cv*.6,';
+
+/* =====================================================================================================================
+   GRADE: filmic S-curve, calmer cobalt sky, sunlit-edge bloom
+   ===================================================================================================================== */
+const GR_A='d=d*uGain+uLift;';
+const GR_B=`
+ if(uG5Gr>.5){float g5l=dot(d,vec3(.2126,.7152,.0722));vec3 g5s=d*d*(3.-2.*d);d=mix(d,g5s,.2);d=mix(d,d*d*1.12,.06*(1.-smoothstep(.0,.35,g5l)));
+  float g5bl=smoothstep(.06,.32,d.b-max(d.r,d.g*.92));g5l=dot(d,vec3(.2126,.7152,.0722));d=mix(d,mix(vec3(g5l),d,.74),g5bl);
+  float g5lm=smoothstep(.06,.28,d.g-max(d.r*.9,d.b))*smoothstep(.15,.4,d.r-d.b);d=mix(d,mix(vec3(g5l),d,.84)*vec3(1.02,.985,.95),g5lm);}`;
+const GRU={value:1};
+function gradeUp(){if(st.grade)return;st.grade=1;try{if(typeof GFX==='undefined'||!GFX||!GFX.m||!GFX.m.co||!GFX.U||!GFX.U.co)return;const m=GFX.m.co;let fs=m.fragmentShader;
+  if(typeof fs!=='string'||fs.indexOf(GR_A)<0||fs.indexOf('uniform float uDead;')<0){st.err.grade='anchor';return}
+  GFX.U.co.uG5Gr=GRU;fs=fs.replace('uniform float uDead;','uniform float uDead;uniform float uG5Gr;').replace(GR_A,GR_A+GR_B);m.fragmentShader=fs;m.needsUpdate=true;st.ok.grade=true}catch(e){st.err.grade=String(e&&e.message||e)}}
+
+/* =====================================================================================================================
+   ROOFTOP CONTACT SHADING: raise gfx4's ground height field to the roof surface inside each city footprint (shrunk by a
+   texel so wall feet keep sampling the street), so its contact shading grounds AC units, parapets, posts and people on roofs
+   ===================================================================================================================== */
+const HB=new Float32Array(1),HI=new Uint32Array(HB.buffer);
+function toHalf(v){HB[0]=v;const x=HI[0],s=(x>>>16)&0x8000;let e=((x>>>23)&0xff)-112,m=x&0x7fffff;if(e<=0)return s;if(e>=31)return s|0x7c00;return s|(e<<10)|(m>>>13)}
+function fromHalf(h){const s=h&0x8000?-1:1,e=(h>>>10)&31,m=h&1023;if(!e)return s*m*5.960464477539063e-8;if(e===31)return s*65504;return s*Math.pow(2,e-15)*(1+m/1024)}
+function roofBake(){if(st.roof)return;try{if(typeof CITY==='undefined'||!CITY||!CITY.built||!Array.isArray(CITY.blds)||typeof G4==='undefined'||!G4||!G4.HP||G4.HP[0]<.5)return;
+  const u=THREE.ShaderLib.standard&&THREE.ShaderLib.standard.uniforms.g4HT,T=u&&u.value,im=T&&T.image;if(!im||!im.data||!(im.width>16)){st.roof=-1;return}
+  const N=im.width,d=im.data,WSZ=(typeof WS==='number'&&WS>0)?WS:2400,k=WSZ/N;let n=0;const t0=performance.now();
+  const blds=CITY.blds.slice();try{if(typeof CITY2!=='undefined'&&CITY2&&Array.isArray(CITY2.blds))for(const b of CITY2.blds)blds.push(b)}catch(e){}
+  for(const b of blds){if(!b||!isFinite(b.x0)||!isFinite(b.x1)||!isFinite(b.z0)||!isFinite(b.z1)||!isFinite(b.top))continue;
+    const m=k*1.25,i0=Math.ceil((b.x0+m)/k-.5),i1=Math.floor((b.x1-m)/k-.5),j0=Math.ceil((b.z0+m)/k-.5),j1=Math.floor((b.z1-m)/k-.5);
+    for(let j=Math.max(0,j0);j<=Math.min(N-1,j1);j++)for(let i=Math.max(0,i0);i<=Math.min(N-1,i1);i++){const q=j*N+i;if(fromHalf(d[q])<b.top-.5){d[q]=toHalf(b.top);n++}}}
+  st.roof=n;st.roofMs=Math.round(performance.now()-t0);if(n)T.needsUpdate=true;st.ok.roof=true}catch(e){st.err.roof=String(e&&e.message||e);st.roof=-1}}
+
+/* ---------------- presets, apply, per frame ---------------- */
+function tierOf(g){return(g.preset==='low'||g.q==='low'||!g.pp)?'low':g.preset==='medium'?'medium':'high'}
+function presetSync(dt){st.presetT-=dt;if(st.presetT>0)return;st.presetT=1;const g=g3();if(!g)return;const tier=tierOf(g);st.tier=tier;
+  const key=g.preset+'|'+tier;if(st.preset===null){st.preset=key;save();applyAll();return}
+  if(key!==st.preset){const prevTier=String(st.preset).split('|')[1];st.preset=key;if(g.preset!=='custom'||tier!==prevTier){Object.assign(st.s,DEFS[tier]);applyAll()}save();uiSync()}}
+function applyAll(){const s=st.s;U.g5Char.value=s.chars?1:0;U.g5Paint.value=s.paint?1:0;U.g5Fol.value=s.foliage?1:0;U.g5Fac.value=s.facade?1:0;U.g5Walk.value=s.street?1:0;
+  SKYCL.value=s.clouds?1:0;SKYCV.value=s.clouds?.05:0;GRU.value=s.grade?1:0;RG.lv=st.tier==='high'?3:2;
+  try{if(typeof GFX!=='undefined'&&GFX&&GFX.U&&GFX.U.br){if(st.thr0===undefined)st.thr0=GFX.U.br.uThr.value;GFX.U.br.uThr.value=s.grade?Math.min(st.thr0,2.75):st.thr0}}catch(e){}
+  for(const it of RG.list)if(!it.dead)try{rigLOD(it,true)}catch(e){}}
+function scanAll(){foliageScan();paintScan();facadeScan();walkScan();roofBake()}
+function frame(dt){if(typeof S==='undefined'||!S)return;dt=Math.min(.1,Math.max(0,+dt||0));presetSync(dt);
+  if(!st.built){st.built=1;U.g5N.value=noiseTex();try{skyUp();gradeUp();scanAll();applyAll()}catch(e){st.err.init=String(e&&e.message||e)}}
+  if((st.scanT-=dt)<=0&&st.scanN<8){st.scanT=3;st.scanN++;try{scanAll()}catch(e){}}
+  if(!U.g5N.value)U.g5N.value=noiseTex();
+  try{const w=typeof G4!=='undefined'&&G4&&G4.st?num(G4.st.wet,0):clamp(num(S.rain,0),0,1);U.g5Wet.value=st.s.street?w:0}catch(e){}
+  try{rigFrame(dt)}catch(e){st.err.rigF=String(e&&e.message||e)}}
+onHook('render',frame);
+onHook('newGame',()=>{st.scanN=0;st.scanT=.5});
+if(typeof buildTerrain==='function'){const _bt=buildTerrain;buildTerrain=function(){const r=_bt.apply(this,arguments);try{foliageScan();paintScan()}catch(e){}return r}}
+if(typeof buildTemplates==='function'){const _bT=buildTemplates;buildTemplates=function(){const r=_bT.apply(this,arguments);try{foliageScan()}catch(e){}return r}}
+// the menu backdrop / cinema render before a game exists: keep the rig queue moving there too (no S needed)
+if(typeof gfxRender==='function'){const _gr=gfxRender;gfxRender=function(dt){if(typeof S==='undefined'||!S){try{rigProcess();if(!st.skyPre){st.skyPre=1;skyUp();gradeUp()}}catch(e){}}return _gr.apply(this,arguments)}}
+
+/* ---------------- settings panel section ---------------- */
+const ROWS=[['chars','Character detail','Rounded bodies, clothing folds and seams, soft skin'],['paint','Car paint and glass','Clear-coat paint, rust patches, reflective windows'],
+  ['foliage','Foliage light','No white glare on leaves facing the sun'],['facade','Facade detail','Floor bands, rain streaks and grime on buildings'],
+  ['street','Pavement wear','Dirt, stains and puddles on pavements and plazas'],['clouds','Cloud lighting','Self-shadowed clouds with warm sunset undersides'],['grade','Filmic contrast','Deeper contrast curve and a calmer sky']];
+function uiBuild(){const ov=document.getElementById('g3ov');if(!ov)return;if(st.ui&&ov.contains(st.ui.root))return uiSync();const cols=ov.querySelectorAll('.g3bd .g3col');const col=cols[cols.length-1];if(!col)return;
+  const root=document.createElement('div');const ctl={};
+  for(const [k,l,h] of ROWS){const row=document.createElement('div');row.className='g3r';const nm=document.createElement('div');nm.className='nm';nm.textContent=l;const sm=document.createElement('small');sm.textContent=h;nm.appendChild(sm);
+    const ct=document.createElement('div');ct.className='ct';const b=document.createElement('button');b.className='tog';b.onclick=e=>{e.stopPropagation();set(k,!st.s[k])};ct.appendChild(b);row.appendChild(nm);row.appendChild(ct);root.appendChild(row);ctl[k]=b}
+  col.appendChild(root);st.ui={root,ctl};uiSync()}
+function uiSync(){if(!st.ui)return;for(const k in st.ui.ctl)st.ui.ctl[k].classList.toggle('on',!!st.s[k])}
+function set(k,v){if(!(k in DEFS.high))return false;st.s[k]=!!v;applyAll();save();uiSync();return true}
+try{if(typeof GFXS!=='undefined'&&GFXS&&typeof GFXS.open==='function'){const _o=GFXS.open;GFXS.open=function(){const r=_o.apply(this,arguments);try{uiBuild()}catch(e){}return r}}}catch(e){}
+try{const mo=new MutationObserver(()=>{const ov=document.getElementById('g3ov');if(ov&&!ov.classList.contains('hidden'))try{uiBuild()}catch(e){}});mo.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class']})}catch(e){}
+
+function stats(){let hi=0,lo=0;for(const it of RG.list){if(it.cur===it.e.lo)lo++;else if(it.cur&&it.cur!==it.src)hi++}
+  return{ok:Object.assign({},st.ok),err:Object.assign({},st.err),rigs:RG.list.length,hi,lo,geos:RG.nGeo,geoMs:Math.round(RG.builtMs),lv:RG.lv,tier:st.tier,s:Object.assign({},st.s)}}
+return{st,set,get:()=>Object.assign({},st.s),stats,RG,U}})();
 
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
