@@ -25379,6 +25379,8 @@ try{window.SURV=SURV}catch(e){}
 //   pulling up the shoulders sit under the eye, so they and the upper chest show at the bottom of the view. Hidden while
 //   swimming, in third-person vehicle / horse cameras, in photo mode, in the cinema intro and when dead. A second, invisible
 //   full-body copy casts your shadow. Toggle with FPB.setBody(false|true) (saved). Group names fpBody / fpBodyShadow.
+//   The visible body is rounded once at build (gfx5-style PN triangles + belt, placket, strap buckles, cuffs, laces, toe caps)
+//   and drawn with its own matte cloth material (fold creases, side seams; no gfx2 grain, no gfx4 AO).
 // API: FPB.setBody(on) · FPB.body() → {on,shown,mode} · FPB.bowClearance() → min gaps (m) between the arrow and each hand
 const FPB=(()=>{
 const HP=Math.PI/2,TAU=Math.PI*2;
@@ -25584,15 +25586,109 @@ function bodyCols(){const h=myHash();let shirt=BSH[h%BSH.length],pants=BPA[(h>>4
 const _bc=new THREE.Color();
 function slot(r,i,hex,mul){if(!r||!r.pal)return;_bc.copy(col(hex));r.pal[i*3]=_bc.r*mul;r.pal[i*3+1]=_bc.g*mul;r.pal[i*3+2]=_bc.b*mul}
 function recolour(){const c=bodyCols();if(c.key===BD.key)return;BD.key=c.key;for(const r of[BD.r,BD.sh]){if(!r)continue;slot(r,1,c.shirt,1);slot(r,2,c.shirt,.7);slot(r,3,c.pants,1);slot(r,4,c.pants,.78)}}
-function fpClothMat(pal){const m=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.93,metalness:0,flatShading:false});m.skinning=true;
+/* ---------- body smoothing (built once): the same PN-triangle rounding gfx5 gives NPC rigs, plus first-person garment detail ---------- */
+// gfx5 skips fpBody on purpose (its swap-by-distance LOD would fight our per-frame bone work), so the visible body rounds itself:
+// curved PN triangles (each box face split into 9, bulge limited) around averaged corner normals, cargo pockets and a collar,
+// and the parts you actually see from your own eyes: belt + buckle, shirt placket + buttons, chest strap + strap buckles,
+// trouser cuffs, boot laces, toe caps and welt. Bones, skin indices and palette slots are kept, so posing / recolour still work.
+const SM={bulge:.45,soft:.62,lv:3};
+function smJoints(mesh){const bi=mesh.skeleton&&mesh.skeleton.boneInverses;if(!bi||bi.length<18)return null;const J=new Float32Array(54),m=new THREE.Matrix4(),v=new V3();
+  for(let i=0;i<18;i++){m.copy(bi[i]).invert();v.setFromMatrixPosition(m);J[i*3]=v.x;J[i*3+1]=v.y;J[i*3+2]=v.z}return J}
+function smTri(T,a,b,c,o,sl,bn){const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2],nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+  const mx=(a[0]+b[0]+c[0])/3-o[0],my=(a[1]+b[1]+c[1])/3-o[1],mz=(a[2]+b[2]+c[2])/3-o[2];if(nx*mx+ny*my+nz*mz<0){const t=b;b=c;c=t}
+  T.p.push(a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]);for(let k=0;k<3;k++){T.c.push(.97,.97,.97);T.s.push(sl);T.b.push(bn)}}
+function smBox(T,sl,bn,cx,cy,cz,w,h,d,ry,rx){const P=[];for(let i=0;i<8;i++){let x=(i&1?w:-w)/2,y=(i&2?h:-h)/2,z=(i&4?d:-d)/2;
+    if(rx){const c=Math.cos(rx),s=Math.sin(rx),t=y*c-z*s;z=y*s+z*c;y=t}if(ry){const c=Math.cos(ry),s=Math.sin(ry),t=x*c+z*s;z=-x*s+z*c;x=t}P.push([x+cx,y+cy,z+cz])}
+  const Q=[[0,1,3,2],[4,6,7,5],[0,4,5,1],[2,3,7,6],[0,2,6,4],[1,5,7,3]];for(const q of Q){smTri(T,P[q[0]],P[q[1]],P[q[2]],[cx,cy,cz],sl,bn);smTri(T,P[q[0]],P[q[2]],P[q[3]],[cx,cy,cz],sl,bn)}}
+// elliptical band (rx, rz radii) around (cx,cz), height h
+function smBand(T,sl,bn,cx,cy,cz,rx,rz,h,seg,rx2,rz2){const P=[];rx2=rx2||rx;rz2=rz2||rz;for(let i=0;i<seg;i++){const a=i/seg*TAU;P.push([cx+Math.cos(a)*rx,cy-h/2,cz+Math.sin(a)*rz],[cx+Math.cos(a)*rx2,cy+h/2,cz+Math.sin(a)*rz2])}
+  for(let i=0;i<seg;i++){const j=(i+1)%seg,a=P[i*2],b=P[i*2+1],c=P[j*2],d=P[j*2+1];smTri(T,a,b,d,[cx,cy,cz],sl,bn);smTri(T,a,d,c,[cx,cy,cz],sl,bn)}}
+// extents of the source vertices of some bones (and slots) inside a height band
+function smExt(src,bones,slots,y0,y1){const A=src.attributes,P=A.position.array,SI=A.skinIndex.array,SL=A.aSlot.array,n=A.position.count;
+  const e={x0:1e9,x1:-1e9,z0:1e9,z1:-1e9,y0:1e9,y1:-1e9,n:0};for(let i=0;i<n;i++){const b=SI[i*4],s=SL[i]|0,y=P[i*3+1];if(bones.indexOf(b)<0||(slots&&slots.indexOf(s)<0)||y<y0||y>y1)continue;
+    const x=P[i*3],z=P[i*3+2];if(x<e.x0)e.x0=x;if(x>e.x1)e.x1=x;if(z<e.z0)e.z0=z;if(z>e.z1)e.z1=z;if(y<e.y0)e.y0=y;if(y>e.y1)e.y1=y;e.n++}return e.n?e:null}
+function smGarments(T,src,J){const H=J[5*3+1]/1.565,W=Math.max(.6,-J[6*3]/.205),D=(W+1)/2,y=k=>k*H,X=k=>k*W,Z=k=>k*D;if(!(H>.4&&H<2))return;
+  // gfx5's cargo pockets + collar
+  for(const s of[-1,1]){const t=s<0?12:15,hx=Math.abs(J[t*3]);smBox(T,4,t,s*(hx+X(.066)),y(.655),Z(.012),X(.03),y(.12),Z(.1));smBox(T,4,t,s*(hx+X(.07)),y(.722),Z(.012),X(.026),y(.025),Z(.108))}
+  smBand(T,2,3,0,y(1.475),Z(.004),X(.095),X(.095)*.92,y(.05),10,X(.075),X(.075)*.92);
+  // belt + buckle at the waist (pants top) on the pelvis bone
+  const wy=J[1*3+1]+y(.04),we=smExt(src,[1,2],[1,2,3],wy-y(.05),wy+y(.05));
+  if(we){const cx=(we.x0+we.x1)/2,cz=(we.z0+we.z1)/2,rx=(we.x1-we.x0)/2+.008,rz=(we.z1-we.z0)/2+.008;smBand(T,10,1,cx,wy,cz,rx,rz,y(.045),16);
+    smBox(T,12,1,cx,wy,we.z0-.012,.055,y(.042),.012);smBox(T,10,1,cx,wy,we.z0-.017,.032,y(.022),.004);
+    for(const s of[-1,1])smBox(T,10,1,cx+s*rx*.55,wy,we.z0+.001,.014,y(.06),.02)}// belt loops
+  // shirt placket + buttons down the chest / belly front
+  const ce=smExt(src,[3],[1,2],y(1.05),y(1.45)),be=smExt(src,[2],[1,2],y(.95),y(1.2));
+  if(ce){const ty=ce.y1-y(.06),by=ce.y0;smBox(T,2,3,0,(ty+by)/2,ce.z0-.004,.03,ty-by,.01);for(let k=0;k<4;k++)smBox(T,10,3,0,ty-y(.04)-k*(ty-by-y(.06))/3,ce.z0-.010,.012,.012,.006)}
+  if(be){const ty=be.y1,by=be.y0+y(.04);smBox(T,2,2,0,(ty+by)/2,be.z0-.004,.03,ty-by,.01);smBox(T,10,2,0,(ty+by)/2,be.z0-.010,.012,.012,.006)}
+  // backpack: chest strap between the shoulder straps, and buckles on each strap
+  if(ce){const sy=y(1.27);smBox(T,8,3,0,sy,ce.z0-.016,X(.2),y(.022),.012);smBox(T,12,3,0,sy,ce.z0-.024,.03,y(.03),.008);
+    for(const s of[-1,1])smBox(T,12,3,X(s*.09),y(1.19),ce.z0-.02,X(.05),y(.03),.008)}
+  // trouser cuffs over the boot tops, boot laces, toe caps and a welt round the sole
+  for(const s of[-1,1]){const sh=s<0?13:16,ft=s<0?14:17;
+    const ke=smExt(src,[sh],[3,4],y(.2),y(.3));if(ke){const cx=(ke.x0+ke.x1)/2,cz=(ke.z0+ke.z1)/2;smBand(T,4,sh,cx,ke.y0+y(.01),cz,(ke.x1-ke.x0)/2+.006,(ke.z1-ke.z0)/2+.006,y(.035),12)}
+    const se=smExt(src,[sh],[5],0,y(.24));if(se){const cx=(se.x0+se.x1)/2;for(let k=0;k<4;k++){const ly=se.y0+y(.02)+k*(se.y1-se.y0-y(.04))/3;smBox(T,12,sh,cx,ly,se.z0-.003,(se.x1-se.x0)*.55,.006,.006)}
+      smBox(T,10,sh,cx,(se.y0+se.y1)/2,se.z0-.002,.012,se.y1-se.y0-y(.02),.004)}
+    const fe=smExt(src,[ft],[5],y(.02),y(.2));if(fe){const cx=(fe.x0+fe.x1)/2,w=fe.x1-fe.x0;
+      for(let k=0;k<3;k++)smBox(T,12,ft,cx,fe.y1+.002,fe.z0+.07+k*.035,w*.5,.005,.006);
+      smBox(T,10,ft,cx,fe.y0+(fe.y1-fe.y0)*.45,fe.z0+.022,w*1.02,(fe.y1-fe.y0)*.7,.05);// toe cap
+      smBox(T,10,ft,cx,y(.028),(fe.z0+fe.z1)/2,w*1.08,y(.018),fe.z1-fe.z0+.012)}}}// welt
+function smBuild(src,J,lv){const A=src.attributes,PA=A.position.array,CA=A.color.array,SL=A.aSlot.array,SI=A.skinIndex.array,n0=A.position.count;
+  const T={p:Array.from(PA),c:Array.from(CA),s:Array.from(SL),b:[]};for(let i=0;i<n0;i++)T.b.push(SI[i*4]);
+  if(J)try{smGarments(T,src,J)}catch(e){warn('garments',e)}
+  const n=T.p.length/3,nt=n/3,FN=new Float32Array(nt*3);
+  for(let t=0;t<nt;t++){const i=t*9,P=T.p,ux=P[i+3]-P[i],uy=P[i+4]-P[i+1],uz=P[i+5]-P[i+2],vx=P[i+6]-P[i],vy=P[i+7]-P[i+1],vz=P[i+8]-P[i+2];let x=uy*vz-uz*vy,yy=uz*vx-ux*vz,z=ux*vy-uy*vx;const l=Math.hypot(x,yy,z)||1;FN[t*3]=x/l;FN[t*3+1]=yy/l;FN[t*3+2]=z/l}
+  const idOf=new Int32Array(n),map=new Map(),acc=[],col=[],cnt=[];
+  for(let i=0;i<n;i++){const k=Math.round(T.p[i*3]*2000)+','+Math.round(T.p[i*3+1]*2000)+','+Math.round(T.p[i*3+2]*2000)+','+(T.s[i]|0)+','+(T.b[i]|0);let id=map.get(k);
+    if(id===undefined){id=acc.length;map.set(k,id);acc.push([]);col.push([0,0,0]);cnt.push(0)}idOf[i]=id;const t=(i/3)|0,fx=FN[t*3],fy=FN[t*3+1],fz=FN[t*3+2],L=acc[id];
+    let dup=false;for(let q=0;q<L.length;q+=3)if(L[q]*fx+L[q+1]*fy+L[q+2]*fz>.996){dup=true;break}if(!dup)L.push(fx,fy,fz);
+    col[id][0]+=T.c[i*3];col[id][1]+=T.c[i*3+1];col[id][2]+=T.c[i*3+2];cnt[id]++}
+  const VN=new Float32Array(acc.length*3);for(let id=0;id<acc.length;id++){const L=acc[id];let x=0,yy=0,z=0;for(let q=0;q<L.length;q+=3){x+=L[q];yy+=L[q+1];z+=L[q+2]}const l=Math.hypot(x,yy,z)||1;VN[id*3]=x/l;VN[id*3+1]=yy/l;VN[id*3+2]=z/l;
+    const c=cnt[id]||1;col[id][0]/=c;col[id][1]/=c;col[id][2]/=c}
+  const out={p:[],n:[],c:[],s:[],si:[],idx:[]};
+  const push=(x,yy,z,nx,ny,nz,id,sl,bn)=>{const l=Math.hypot(nx,ny,nz)||1;out.p.push(x,yy,z);out.n.push(nx/l,ny/l,nz/l);out.c.push(col[id][0],col[id][1],col[id][2]);out.s.push(sl);out.si.push(bn);return out.p.length/3-1};
+  const N=lv,Pv=[[0,0,0],[0,0,0],[0,0,0]],Nv=[[0,0,0],[0,0,0],[0,0,0]],p=[0,0,0],nn=[0,0,0],base=[],rowStart=[];
+  for(let a=0,k=0;a<=N;a++){rowStart.push(k);k+=N-a+1}
+  for(let t=0;t<nt;t++){const i0=t*3,ids=[idOf[i0],idOf[i0+1],idOf[i0+2]];for(let v=0;v<3;v++)for(let k=0;k<3;k++){Pv[v][k]=T.p[(i0+v)*3+k];Nv[v][k]=VN[ids[v]*3+k]}
+    const sl=T.s[i0],bn=T.b[i0];
+    const w=(i,j)=>(Pv[j][0]-Pv[i][0])*Nv[i][0]+(Pv[j][1]-Pv[i][1])*Nv[i][1]+(Pv[j][2]-Pv[i][2])*Nv[i][2];
+    const bE=(i,j)=>{const ww=w(i,j);return[(2*Pv[i][0]+Pv[j][0]-ww*Nv[i][0])/3,(2*Pv[i][1]+Pv[j][1]-ww*Nv[i][1])/3,(2*Pv[i][2]+Pv[j][2]-ww*Nv[i][2])/3]};
+    const b210=bE(0,1),b120=bE(1,0),b021=bE(1,2),b012=bE(2,1),b102=bE(2,0),b201=bE(0,2);const E=[0,1,2].map(k=>(b210[k]+b120[k]+b021[k]+b012[k]+b102[k]+b201[k])/6),Vc=[0,1,2].map(k=>(Pv[0][k]+Pv[1][k]+Pv[2][k])/3),b111=[0,1,2].map(k=>E[k]+(E[k]-Vc[k])/2);
+    base.length=0;
+    for(let a=0;a<=N;a++)for(let b=0;b<=N-a;b++){const u=b/N,v=(N-a-b)/N,ww=a/N;
+      for(let k=0;k<3;k++){const q=Pv[0][k]*ww*ww*ww+Pv[1][k]*u*u*u+Pv[2][k]*v*v*v+3*b210[k]*ww*ww*u+3*b120[k]*ww*u*u+3*b201[k]*ww*ww*v+3*b021[k]*u*u*v+3*b102[k]*ww*v*v+3*b012[k]*u*v*v+6*b111[k]*ww*u*v;
+        const lin=Pv[0][k]*ww+Pv[1][k]*u+Pv[2][k]*v;p[k]=lin+(q-lin)*SM.bulge;nn[k]=(Nv[0][k]*ww+Nv[1][k]*u+Nv[2][k]*v)*SM.soft+FN[t*3+k]*(1-SM.soft)}
+      const id=ww>=u&&ww>=v?ids[0]:u>=v?ids[1]:ids[2];base.push(push(p[0],p[1],p[2],nn[0],nn[1],nn[2],id,sl,bn))}
+    for(let a=0;a<N;a++)for(let b=0;b<N-a;b++){const p0=base[rowStart[a]+b],p1=base[rowStart[a]+b+1],p2=base[rowStart[a+1]+b];out.idx.push(p0,p2,p1);
+      if(b<N-a-1){const p3=base[rowStart[a+1]+b+1];out.idx.push(p1,p2,p3)}}}
+  const g=new THREE.BufferGeometry(),nv=out.p.length/3;g.setAttribute('position',new THREE.Float32BufferAttribute(out.p,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(out.n,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(out.c,3));g.setAttribute('aSlot',new THREE.Float32BufferAttribute(out.s,1));
+  const si=new Uint16Array(nv*4),sw=new Float32Array(nv*4);for(let i=0;i<nv;i++){si[i*4]=out.si[i];sw[i*4]=1}g.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(si,4));g.setAttribute('skinWeight',new THREE.Float32BufferAttribute(sw,4));
+  g.setIndex(nv>65535?new THREE.Uint32BufferAttribute(out.idx,1):new THREE.Uint16BufferAttribute(out.idx,1));
+  g.boundingSphere=src.boundingSphere?src.boundingSphere.clone():null;if(!g.boundingSphere)g.computeBoundingSphere();g.userData={g5:1,fp:1};return g}
+// matte cloth: palette slots, fold creases at the knees / ankles / waist, darker side seams, a little lighter than the shared
+// rig so the body never reads as a black silhouette; no gfx2 grain (g2skip / g2rig), no gfx4 contact shading (G4_NOAO)
+function fpClothMat(pal,ys){ys=ys||{knee:.47,ankle:.19,waist:.86};const f=v=>(+v).toFixed(4);
+  const m=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.9,metalness:0,flatShading:false});m.skinning=true;
   m.userData.g2skip=1;m.userData.g2rig=1;m.userData.fpCloth=1;m.defines={G4_NOAO:''};const u={value:pal};
-  m.onBeforeCompile=sh=>{sh.uniforms.fpPal=u;sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nattribute float aSlot;\nuniform vec3 fpPal[14];').replace('#include <color_vertex>','#include <color_vertex>\nvColor.xyz*=fpPal[int(aSlot+.5)];')};
-  m.customProgramCacheKey=()=>'fpcloth1';return m}
+  const FR=`{int fpS=int(vFpS+.5);vec3 fpP=vFpP;vec3 fpN=normalize(vFpN);
+ if(fpS>=1&&fpS<=4){float fpLeg=1.-step(${f(ys.waist+.06)},fpP.y);
+  float fpFw=exp(-pow((fpP.y-${f(ys.knee)})/.065,2.))*fpLeg+exp(-pow((fpP.y-${f(ys.ankle+.05)})/.045,2.))*fpLeg*.9+exp(-pow((fpP.y-${f(ys.waist)})/.045,2.))*.55;
+  float fpWr=sin(fpP.y*125.+sin(fpP.x*29.+fpP.z*21.)*2.4+fpN.x*3.);float fpCr=smoothstep(.35,1.,fpWr)*fpFw;
+  diffuseColor.rgb*=1.-.24*fpCr+.07*smoothstep(-1.,-.5,fpWr)*fpFw;
+  diffuseColor.rgb*=1.-.16*smoothstep(.965,.995,abs(fpN.x))*step(.04,abs(fpP.x));}
+ if(fpS==5||fpS==10)diffuseColor.rgb*=1.08;
+ diffuseColor.rgb*=1.16;}`;
+  m.onBeforeCompile=sh=>{sh.uniforms.fpPal=u;
+    sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nattribute float aSlot;\nuniform vec3 fpPal[14];\nvarying float vFpS;\nvarying vec3 vFpP;\nvarying vec3 vFpN;')
+      .replace('#include <color_vertex>','#include <color_vertex>\nvColor.xyz*=fpPal[int(aSlot+.5)];vFpS=aSlot;vFpP=position;vFpN=normal;');
+    sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying float vFpS;\nvarying vec3 vFpP;\nvarying vec3 vFpN;').replace('#include <color_fragment>','#include <color_fragment>\n'+FR)};
+  m.customProgramCacheKey=()=>'fpcloth2';return m}
 function bodyBuild(){if(BD.r||BD.fail)return !!BD.r;if(typeof makeRig!=='function'||typeof scene==='undefined')return false;
   try{const c=bodyCols(),o={shirt:c.shirt,pants:c.pants,hair:'#3a2a1c',hat:null,backpack:true,build:{h:.95,w:1}};
     const r=makeRig(o);if(!r||!r.g||!r.bones)throw new Error('no rig');r.mesh.castShadow=false;r.mesh.receiveShadow=false;
     // own matte cloth material: same palette slots, but no shared-rig cloth grain (gfx2), no contact-shading pass (gfx4), smooth shading
-    try{const pal=r.pal,old=r.mesh.material;r.mesh.material=fpClothMat(pal);r.mat=r.mesh.material;if(old&&old.dispose)old.dispose()}catch(e){warn('cloth',e)}r.mesh.frustumCulled=false;r.g.visible=false;r.g.name='fpBody';
+    let ys=null;try{const t0=performance.now(),J=smJoints(r.mesh);if(J){const g=smBuild(r.mesh.geometry,J,SM.lv);r.mesh.geometry=g;ys={knee:J[13*3+1],ankle:J[14*3+1],waist:J[1*3+1]+.04};ST.smooth={tris:g.index.count/3|0,ms:Math.round(performance.now()-t0)}}}catch(e){warn('smooth',e)}
+    try{const pal=r.pal,old=r.mesh.material;r.mesh.material=fpClothMat(pal,ys);r.mat=r.mesh.material;if(old&&old.dispose)old.dispose()}catch(e){warn('cloth',e)}r.mesh.frustumCulled=false;r.g.visible=false;r.g.name='fpBody';
     // collapse what first person must not show: head + neck (camera inside it) and both arms (the viewmodel owns the arms)
     for(const b of[r.neck,r.armL,r.armR])b.scale.setScalar(.001);BD.th0=[r.thighL.position.clone(),r.thighR.position.clone()];r.foreL.scale.setScalar(.001);r.foreR.scale.setScalar(.001);scene.add(r.g);BD.r=r;
     try{const s2=makeRig(o);if(s2&&s2.mesh&&s2.mesh.material){const m=s2.mesh.material;m.colorWrite=false;m.depthWrite=false;s2.mesh.castShadow=true;s2.mesh.receiveShadow=false;s2.mesh.frustumCulled=false;
