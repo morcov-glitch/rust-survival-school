@@ -24167,10 +24167,10 @@ return{st,set,get:()=>Object.assign({},st.s),stats,HP,WU,LU}})();
 const SU={seed:0,nextIdx:0,inSpawn:false,hidden:null,t:0,stT:0,cst:{},evs:[],trail:{},tvel:{},el:{},tags:{},talk:null,rev:null,
   aimLocal:null,lookId:null,aimBy:{},aimT:0,aimSentT:0,pfc:{},port:{},partyKey:'',partyT:0,tagGc:0,noneT:-99,thinking:{},
   rec:null,recHeld:false,recFinal:'',recInt:'',sttTip:false,pendComp:[],pendSend:null,cmt:{},flags:{},foeL:[],tts:0,ttsLast:'',
-  v3:null,q:[],tq:[],lastRed:false,nightDay:-1,rainWas:false,pose:{},lastTalkRender:'',stats:{said:0,rep:0,ai:0,aiFail:0}};
+  v3:null,q:[],tq:[],ttsWait:[],lastRed:false,nightDay:-1,rainWas:false,pose:{},lastTalkRender:'',stats:{said:0,rep:0,ai:0,aiFail:0}};
 const SUK={cfg:'ob_surv_cfg',key:'ob_surv_aikey',oaKey:'ob_surv_oakey'};
 const SU_MODELS={'claude-opus-5-5':'Claude Opus 5.5','claude-haiku-5-5':'Claude Haiku 5.5'};
-const SU_CFG={speech:true,stt:true,ai:false,model:'claude-opus-5-5',provider:'offline',wlModel:'Llama-3.2-1B-Instruct-q4f16_1-MLC',
+const SU_CFG={speech:true,voiceQ:'browser',stt:true,ai:false,model:'claude-opus-5-5',provider:'offline',wlModel:'Llama-3.2-1B-Instruct-q4f16_1-MLC',
   oaBase:'https://api.openai.com/v1',oaModel:'gpt-6-luna',olBase:'http://localhost:11434/v1',olModel:'llama3.2'};
 const SU_PROVS={offline:'Offline (built-in)',webllm:'Free in-browser model',openai:'ChatGPT / OpenAI-compatible',ollama:'Ollama (local)',claude:'Claude'};
 const SU_SDK_URL='https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.10.0/+esm';
@@ -24178,7 +24178,7 @@ const SU_ACTIONS=['none','befriend','join','follow','wait','guard','attack_targe
 const SU_MOODS=['calm','wary','scared','angry','happy'];
 const SU_MAXC=3;
 function suLoadCfg(){try{const o=JSON.parse(localStorage.getItem(SUK.cfg)||'null');if(o&&typeof o==='object'){for(const k in SU_CFG)if(typeof o[k]===typeof SU_CFG[k])SU_CFG[k]=o[k];if(o.ai===true&&!o.provider)SU_CFG.provider='claude'}}catch(e){}
-  if(!SU_MODELS[SU_CFG.model])SU_CFG.model='claude-opus-5-5';if(!SU_PROVS[SU_CFG.provider])SU_CFG.provider='offline';SU_CFG.ai=SU_CFG.provider!=='offline'}
+  if(!SU_MODELS[SU_CFG.model])SU_CFG.model='claude-opus-5-5';if(!SU_PROVS[SU_CFG.provider])SU_CFG.provider='offline';SU_CFG.ai=SU_CFG.provider!=='offline';if(!['browser','hq','off'].includes(SU_CFG.voiceQ))SU_CFG.voiceQ='browser';if(!SU_CFG.speech)SU_CFG.voiceQ='off';SU_CFG.speech=SU_CFG.voiceQ!=='off'}
 function suSaveCfg(){try{localStorage.setItem(SUK.cfg,JSON.stringify(SU_CFG))}catch(e){}}
 function suKey(){try{return localStorage.getItem(SUK.key)||''}catch(e){return ''}}
 function suSetKey(k){k=String(k||'').trim();try{if(k)localStorage.setItem(SUK.key,k);else localStorage.removeItem(SUK.key)}catch(e){}SUAI.client=null;SUAI.ck='';SUAI.hintBad=false;SUAI.hintNoKey=false}
@@ -24235,8 +24235,8 @@ function suSpawn(idx,x,z,o){o=o||{};const pf=suProfile(idx);SU.inSpawn=true;let 
   if(!n||!n.sv)return null;const s=n.sv;s.bandit=!!o.bandit;s.home=o.home||{x,z};s.group=o.group|0;s.trust=o.trust!=null?clamp(+o.trust||0,0,100):SU_T0[s.bandit?'bandit':pf.pers];
   if(o.met)s.met=true;if(o.inv&&typeof o.inv==='object'){s.inv={};for(const k in o.inv)if(ITEMS[k]&&o.inv[k]>0)s.inv[k]=Math.min(99,o.inv[k]|0)}
   if(o.hp)n.hp=clamp(+o.hp||100,10,100);if(o.revealed)suReveal(n,null,true);
-  const mm=o.mm;if(mm&&typeof mm==='object'){if(ITEMS[mm.g])s.mem.gift=mm.g;s.mem.saved=mm.s|0;s.mem.insults=mm.i|0;s.mem.threats=mm.t|0;s.fN=mm.f|0;if(typeof mm.n==='string')s.pname=mm.n.replace(/[^A-Za-z'-]/g,'').slice(0,16)}return n}
-function suMemRec(s){return{g:s.mem.gift||0,s:s.mem.saved|0,i:s.mem.insults|0,t:s.mem.threats|0,f:s.fN|0,n:s.pname||''}}
+  const mm=o.mm;if(mm&&typeof mm==='object'){if(ITEMS[mm.g])s.mem.gift=mm.g;s.mem.saved=mm.s|0;s.mem.insults=mm.i|0;s.mem.threats=mm.t|0;s.fN=mm.f|0;if(typeof mm.n==='string')s.pname=mm.n.replace(/[^A-Za-z'-]/g,'').slice(0,16);if(typeof mm.v==='string'&&mm.v)s.voice=mm.v.slice(0,200);if(typeof mm.k==='string'&&/^[ab][fm]_[a-z]+$/.test(mm.k))s.kv=mm.k}return n}
+function suMemRec(s){return{g:s.mem.gift||0,s:s.mem.saved|0,i:s.mem.insults|0,t:s.mem.threats|0,f:s.fN|0,n:s.pname||'',v:s.voice||'',k:s.kv||''}}
 function suSpawnAll(){if(!suHost()||!S||typeof POIS==='undefined')return;const pois=POIS.filter(p=>p&&isFinite(p.x)&&isFinite(p.z)&&p.id!=='town'&&!/quarantine/i.test(p.sub||''));
   const isl=pois.filter(p=>p.x<WS0&&p.z<WS0),main=pois.filter(p=>!(p.x<WS0&&p.z<WS0));const sizes=[1,2,1,3,2,1,2,1,3,2];const bandG=new Set([2,6]);const used=new Set();let gid=1;
   for(let i=0;i<sizes.length;i++){const src=(i%2&&main.length)?main:isl.length?isl:pois;let c=null;
@@ -24624,12 +24624,68 @@ function suLine(n,txt,mood,pid){txt=suClip(txt);if(!txt||!n||!n.sv)return;const 
 function suName(n){const s=n.sv;return s.met||s.owner?s.pf.first:'Stranger'}
 function suShowLine(n,txt,mood,to){const s=n.sv;SU.stats.rep++;s.bub={txt,until:performance.now()+2600+txt.length*55,mood:mood||''};s.lastSaid=txt;delete SU.thinking[n.id];
   const d=P?dist2(n.x,n.z,P.x,P.z):1e9;if(d<48||to===suMe())try{killfeed(`<b style="color:#e8c87a">${suEsc(suName(n))}:</b> ${suEsc(txt)}`,true)}catch(e){}
-  if(SU.talk&&SU.talk.id===n.id)SU.talk.dirty=1;if(d<34)suTTS(n,txt,d)}
-function suVoices(){try{const ss=window.speechSynthesis;if(!ss||typeof ss.getVoices!=='function')return[];const v=ss.getVoices()||[];const en=v.filter(q=>q&&/^en/i.test(q.lang||''));return en.length?en:v}catch(e){return[]}}
+  if(SU.talk&&SU.talk.id===n.id)SU.talk.dirty=1;if(d<34)suSpeak(n,txt,d)}
+/* ---------- voices: one fixed, natural-sounding voice per survivor ---------- */
+// gender comes from the (fixed) first name; the voice is chosen once, deterministically from the world seed, and saved with
+// the survivor (mm.v browser voice, mm.k Kokoro voice) so it never changes between lines, sessions or reloads.
+const SU_FEM=new Set(['Mara','Elsie','Petra','Kit','Nadia','Sunny','Ines','Marisol','Greta','Noor','Tess','Ruth','Lena','Zuri','Ottilie','Delia','Yara','Hattie']);
+function suGender(pf){return SU_FEM.has(pf.first)?'f':'m'}
+function suHash(s){let h=2166136261;s=String(s);for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+// natural, close-to-1 delivery per personality (strong pitch shifting is what sounds robotic)
+const SU_DELIV={trusting:[1.03,1.02],wary:[.97,.96],greedy:[1,1.04],brave:[.94,.97],joker:[1.05,1.06]};
+function suDeliv(pf){const b=SU_DELIV[pf.pers]||[1,1];const j=((suHash(pf.idx+'d')%61)-30)/1000;return{pitch:clamp(b[0]+j,.9,1.1),rate:clamp(b[1]-j*.5,.9,1.1)}}
+function suVoices(){try{const ss=window.speechSynthesis;if(!ss||typeof ss.getVoices!=='function')return[];const v=ss.getVoices()||[];const en=v.filter(q=>q&&/^en([-_]|$)/i.test(q.lang||''));return en.length?en:v}catch(e){return[]}}
+function suVTier(v){const n=String(v&&v.name||'');if(/Online \(Natural\)|\bNatural\b/i.test(n))return 4;if(/Neural|Premium|Enhanced|Siri/i.test(n))return 3;if(/^Google/i.test(n)||v.localService===false)return 2;if(/espeak|festival|pico/i.test(n))return 0;return 1}
+const SU_VF=/female|woman|zira|aria|jenny|sonia|libby|natasha|clara|emma|\bava\b|michelle|samantha|karen|moira|tessa|fiona|victoria|susan|hazel|heera|linda|catherine|emily|\bjane\b|nancy|sara\b|serena|allison|joanna|kendra|kimberly|salli|\bivy\b|\bamy\b|olivia|isla|maisie|hollie|ashley|cora|elizabeth|monica|\bnova\b|shelley|ana\b|abbi|bella|lily|\bmia\b|zoe|kate|leah|molly|neerja|google us english/i;
+const SU_VM=/\bmale\b|david|\bmark\b|\bguy\b|ryan|thomas|christopher|\beric\b|roger|steffan|brian|andrew|william|daniel|\balex\b|\bfred\b|george|james|liam|ethan|davis|\btony\b|jason|brandon|matthew|joey|justin|kevin|russell|oliver|elliot|alfie|noah|connor|mitchell|\bken\b|prabhat|aaron|arthur|rishi|gordon|lee\b/i;
+function suVGender(v){const n=String(v&&v.name||'');if(/female/i.test(n))return'f';if(/\bmale\b/i.test(n))return'm';if(SU_VF.test(n))return'f';if(SU_VM.test(n))return'm';return''}
+// best tier available, matching gender; stable order (by voiceURI) so the same list always gives the same voice
+function suVPool(g){const all=suVoices();if(!all.length)return[];let best=0;for(const v of all)best=Math.max(best,suVTier(v));
+  for(let t=best;t>=0;t--){const P=all.filter(v=>suVTier(v)>=t&&suVGender(v)===g);if(P.length>=2||(t===0&&P.length))return P.sort((a,b)=>String(a.voiceURI||a.name).localeCompare(String(b.voiceURI||b.name)))}
+  return all.filter(v=>suVTier(v)>=best).sort((a,b)=>String(a.voiceURI||a.name).localeCompare(String(b.voiceURI||b.name)))}
+function suVoiceFor(n){const s=n.sv,all=suVoices();if(!all.length)return null;if(s.voice){const v=all.find(q=>(q.voiceURI||q.name)===s.voice);if(v)return v}
+  const g=suGender(s.pf),P=suVPool(g);if(!P.length)return null;const v=P[(suHash(SU.seed+'|v'+g)+s.idx)%P.length];s.voice=v.voiceURI||v.name;return v}   // consecutive idx (a group) -> different voices
 function suTTS(n,txt,d){if(!SU_CFG.speech)return false;try{if(typeof muted!=='undefined'&&muted)return false}catch(e){}
   const ss=window.speechSynthesis,U=window.SpeechSynthesisUtterance;if(!ss||typeof U!=='function'||typeof ss.speak!=='function')return false;
-  try{const v=n.sv.pf.voice;const u=new U(txt);u.pitch=clamp(v.pitch,.1,2);u.rate=clamp(v.rate,.5,1.6);u.volume=clamp(1-(d||0)/40,.25,1);const vs=suVoices();if(vs.length)try{u.voice=vs[v.vi%vs.length]}catch(e){}u.lang=(u.voice&&u.voice.lang)||'en-US';
-    if(ss.speaking&&SU.tts>2){ss.cancel();SU.tts=0}SU.tts++;u.onend=()=>{SU.tts=Math.max(0,SU.tts-1)};ss.speak(u);SU.ttsLast=txt;return true}catch(e){return false}}
+  const v=suVoiceFor(n);if(!v){SU.ttsWait.push({id:n.id,txt,d,t:performance.now()});if(SU.ttsWait.length>4)SU.ttsWait.shift();return false}  // voices not loaded yet: wait, never speak with a stand-in voice
+  try{const dl=suDeliv(n.sv.pf);const u=new U(txt);u.pitch=dl.pitch;u.rate=dl.rate;u.volume=clamp(1-(d||0)/40,.25,1);try{u.voice=v}catch(e){}u.lang=v.lang||'en-US';
+    if(ss.speaking&&SU.tts>2){ss.cancel();SU.tts=0}SU.tts++;u.onend=()=>{SU.tts=Math.max(0,SU.tts-1)};ss.speak(u);SU.ttsLast=txt;SU.ttsVoice=v.name;return true}catch(e){return false}}
+function suTtsFlush(){const L=SU.ttsWait.splice(0);for(const w of L){if(performance.now()-w.t>3500)continue;const n=suById(w.id);if(n)suTTS(n,w.txt,w.d)}}
+try{const ss=window.speechSynthesis;if(ss&&typeof ss.addEventListener==='function')ss.addEventListener('voiceschanged',suTtsFlush);if(ss&&typeof ss.getVoices==='function')ss.getVoices()}catch(e){}
+
+/* ---------- High-quality voices: Kokoro-82M (kokoro-js) in a Web Worker ---------- */
+const SU_KO_VER='1.2.1',SU_KO_URL='https://cdn.jsdelivr.net/npm/kokoro-js@'+SU_KO_VER+'/dist/kokoro.web.js',SU_KO_MODEL='onnx-community/Kokoro-82M-v1.0-ONNX';
+// the better-rated Kokoro voices, by gender; a = American, b = British accent
+const SU_KO_V={f:['af_heart','af_bella','bf_emma','af_nicole','af_sarah','bf_isabella','af_kore','af_aoede'],m:['am_michael','bm_george','am_fenrir','bm_fable','am_puck','bm_lewis','am_echo','am_eric']};
+const SUKO={w:null,state:'idle',progress:0,text:'',files:{},dev:'',dtype:'',loadMs:0,lastMs:0,q:[],busy:false,id:0,cb:{},playEnd:0,fr:{idle:{n:0,sum:0,max:0},busy:{n:0,sum:0,max:0}},err:''};
+function suKoVoice(n){const s=n.sv;if(s.kv&&SU_KO_V.f.concat(SU_KO_V.m).includes(s.kv))return s.kv;const g=suGender(s.pf),L=SU_KO_V[g];s.kv=L[(suHash(SU.seed+'|k'+g)+s.idx)%L.length];return s.kv}
+async function suKoLoad(){if(SUKO.state==='ready'||SUKO.state==='loading')return;SUKO.state='loading';SUKO.progress=0;SUKO.text='Starting…';SUKO.files={};suKoUI();const t0=performance.now();
+  let gpu=false;try{gpu=await suwlGpu()}catch(e){}SUKO.dev=gpu?'webgpu':'wasm';SUKO.dtype=gpu?'fp32':'q8';
+  try{const src=`import {KokoroTTS} from "${SU_KO_URL}";let tts=null;const _ce=console.error;console.error=(...a)=>{if(/W:onnxruntime|VerifyEachNodeIsAssignedToAnEp/.test(String(a[0])))return;_ce(...a)}; // onnxruntime prints harmless warnings at error level
+self.onmessage=async(e)=>{const m=e.data;
+ if(m.t==='load'){try{tts=await KokoroTTS.from_pretrained("${SU_KO_MODEL}",{dtype:m.dtype,device:m.device,progress_callback:(p)=>self.postMessage({t:'prog',p:{status:p.status,file:p.file,loaded:p.loaded,total:p.total}})});self.postMessage({t:'ready'})}catch(err){self.postMessage({t:'lerr',e:String(err&&err.message||err)})}}
+ else if(m.t==='gen'){try{const a=await tts.generate(m.text,{voice:m.voice,speed:m.speed||1});const pcm=a.audio;self.postMessage({t:'audio',id:m.id,pcm,sr:a.sampling_rate},[pcm.buffer])}catch(err){self.postMessage({t:'gerr',id:m.id,e:String(err&&err.message||err)})}}};`;
+    SUKO.w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})),{type:'module'});
+    SUKO.w.onerror=ev=>{SUKO.state='error';SUKO.err='worker failed to start';suKoUI()};
+    SUKO.w.onmessage=e=>{const m=e.data||{};
+      if(m.t==='prog'){const p=m.p||{};if(p.file&&p.total){SUKO.files[p.file]={l:p.loaded||0,t:p.total}}let l=0,t=0;for(const k in SUKO.files){l+=SUKO.files[k].l;t+=SUKO.files[k].t}SUKO.bytes=t;SUKO.progress=t?l/t:0;SUKO.text=(p.status==='done'||p.status==='ready')?'Preparing…':'Downloading '+(t?(l/1048576).toFixed(0)+' / '+(t/1048576).toFixed(0)+' MB':'…');suKoUI()}
+      else if(m.t==='ready'){SUKO.state='ready';SUKO.loadMs=performance.now()-t0;SUKO.progress=1;SUKO.text='Ready ('+SUKO.dev+')';suKoUI();SUKO.q.unshift({warm:1,txt:'Hello there.',voice:'af_heart',speed:1});suKoPump()} // warm-up line: the first generation compiles kernels
+      else if(m.t==='lerr'){SUKO.state='error';SUKO.err=String(m.e).slice(0,160);SUKO.text='Failed: '+SUKO.err;suKoUI()}
+      else if(m.t==='audio'||m.t==='gerr'){const c=SUKO.cb[m.id];delete SUKO.cb[m.id];SUKO.busy=false;if(c){SUKO.lastMs=performance.now()-c.t0;if(c.warm){}else if(m.t==='audio')suKoPlay(c,m.pcm,m.sr);else{SUKO.err=String(m.e).slice(0,160);suTTS(c.n,c.txt,c.d)}}suKoPump()}};
+    SUKO.w.postMessage({t:'load',dtype:SUKO.dtype,device:SUKO.dev})}catch(e){SUKO.state='error';SUKO.err=String(e&&e.message||e).slice(0,160);suKoUI()}}
+function suKoSpeak(n,txt,d){if(SUKO.state!=='ready'){if(SUKO.state==='idle')suKoLoad();return suTTS(n,txt,d)}   // browser voice while the model downloads (or after it failed)
+  if(SUKO.q.length>=3)return false;SUKO.q.push({n,txt,d,voice:suKoVoice(n),speed:suDeliv(n.sv.pf).rate});suKoPump();return true}
+function suKoPump(){if(SUKO.busy||SUKO.state!=='ready'||!SUKO.q.length)return;const j=SUKO.q.shift();const id=++SUKO.id;j.t0=performance.now();SUKO.cb[id]=j;SUKO.busy=true;   // one generation at a time
+  SUKO.w.postMessage({t:'gen',id,text:j.txt,voice:j.voice,speed:j.speed})}
+function suKoPlay(j,pcm,sr){try{if(typeof muted!=='undefined'&&muted)return;const ctx=typeof ac==='function'?ac():null;if(!ctx||!pcm||!pcm.length)return;if(ctx.state==='suspended')try{ctx.resume()}catch(e){}
+  const n=j.n,d=P&&n?dist2(n.x,n.z,P.x,P.z):j.d||0;if(d>45)return;const buf=ctx.createBuffer(1,pcm.length,sr||24000);buf.copyToChannel(pcm instanceof Float32Array?pcm:new Float32Array(pcm),0);
+  const src=ctx.createBufferSource();src.buffer=buf;const g=ctx.createGain();g.gain.value=clamp(1-d/40,.2,1)*1.6;src.connect(g);g.connect(typeof MASTER!=='undefined'&&MASTER?MASTER:ctx.destination);   // through the game's sfx bus: volume settings and mute apply
+  const at=Math.max(ctx.currentTime+.02,SUKO.playEnd);src.start(at);SUKO.playEnd=at+buf.duration+.15;SU.ttsLast=j.txt;SU.koPlayed=(SU.koPlayed|0)+1}catch(e){}}
+function suKoUI(){try{const b=document.getElementById('suKoBar'),t=document.getElementById('suKoTxt');if(b)b.style.width=Math.round(SUKO.progress*100)+'%';if(t)t.textContent=SUKO.text||''}catch(e){}}
+function suKoStats(){const f=b=>b.n?{frames:b.n,avgMs:+(b.sum/b.n).toFixed(2),maxMs:+b.max.toFixed(1)}:null;return{state:SUKO.state,device:SUKO.dev,dtype:SUKO.dtype,downloadMB:SUKO.bytes?+(SUKO.bytes/1048576).toFixed(1):0,loadMs:Math.round(SUKO.loadMs),lastGenMs:Math.round(SUKO.lastMs),idle:f(SUKO.fr.idle),generating:f(SUKO.fr.busy),err:SUKO.err}}
+onHook('hud',()=>{const now=performance.now();if(SUKO.lf){const d=now-SUKO.lf;if(d<1000){const b=SUKO.busy?SUKO.fr.busy:SUKO.fr.idle;b.n++;b.sum+=d;if(d>b.max)b.max=d}}SUKO.lf=now});
+// one entry point for every spoken line
+function suSpeak(n,txt,d){const q=SU_CFG.voiceQ;if(q==='off'||!SU_CFG.speech)return false;if(q==='hq')return suKoSpeak(n,txt,d);return suTTS(n,txt,d)}
 
 /* ---------- local player speaking (chat box, voice, talk panel) ---------- */
 function suTargets(text,it){if(!P)return[];const t=suNorm(text),words=t.split(' ');const all=/\b(everyone|everybody|all of you|you all|guys|team|squad|folks|yall|y'all)\b/.test(t);const me=suMe();const named=[],L=[];
@@ -25121,14 +25177,18 @@ function suSetRender(){const w=SU.el.set&&SU.el.set.querySelector('.w');if(!w)re
   else if(pv==='claude'){body=`<div class="row"><span class="lb">Model</span><select id="suCMd">${Object.keys(SU_MODELS).map(k=>`<option value="${k}" ${SU_CFG.model===k?'selected':''}>${SU_MODELS[k]}${k==='claude-opus-5-5'?' (default)':' (faster, cheaper)'}</option>`).join('')}</select></div>
     ${keyRow('suCKey',suKey(),'Paste your Anthropic API key')}${keyNote('Each line a survivor speaks through Claude is a paid request on your Anthropic account (a small fee per line).')}`}
   w.innerHTML=`<h2>AI SURVIVORS</h2><small>Talk to the survivors you meet: type with <b>Enter</b>, hold <b>Y</b> to speak, or press <b>E</b> up close.</small>
-  <h3>VOICES</h3><label class="c"><input type="checkbox" id="suCSp" ${SU_CFG.speech?'checked':''}><span>Survivors speak their lines out loud<small>${ss?'Uses your browser\'s speech synthesis, a different voice per survivor.':'Not supported in this browser.'}</small></span></label>
+  <h3>VOICES</h3><div class="row"><span class="lb">Voices</span><select id="suCVq"><option value="browser" ${SU_CFG.voiceQ==='browser'?'selected':''}>Browser voices${ss?'':' (not supported here)'}</option><option value="hq" ${SU_CFG.voiceQ==='hq'?'selected':''}>High-quality (free download)</option><option value="off" ${SU_CFG.voiceQ==='off'?'selected':''}>Off</option></select></div>
+  ${SU_CFG.voiceQ==='browser'?`<small>Each survivor keeps one voice for good. The most natural voices your browser has are used first (Edge "Natural" voices, Google voices, then Neural/Enhanced ones).${(()=>{const v=suVoices();if(!v.length)return'';let b=0;for(const q of v)b=Math.max(b,suVTier(q));return' Best available here: '+suEsc(['basic','standard','Google/online','Neural/Enhanced','Natural'][b])+' ('+v.filter(q=>suVTier(q)===b).length+' voices).'})()}</small>`:''}
+  ${SU_CFG.voiceQ==='hq'?`<div class="pb"><i id="suKoBar" style="width:${Math.round(SUKO.progress*100)}%"></i></div><div class="row"><small id="suKoTxt" style="flex:1">${suEsc(SUKO.state==='idle'?'Not downloaded yet.':SUKO.text)}</small><button class="p" id="suKoLoad" ${SUKO.state==='loading'||SUKO.state==='ready'?'disabled':''}>${SUKO.state==='ready'?'Loaded':SUKO.state==='loading'?'Downloading…':'Download now'}</button></div>
+  <div class="note g"><b>Free neural voices</b> (Kokoro-82M, open source) generated on your own computer in a background worker: about ${SUWL.gpu?'310 MB with WebGPU':'90 MB'} to download once, then cached by the browser. Each survivor gets one fixed voice. Browser voices fill in while it downloads.</div>`:''}
   <label class="c"><input type="checkbox" id="suCSt" ${SU_CFG.stt?'checked':''}><span>Talk with your voice (hold Y)<small>${sr?'Uses your browser\'s speech recognition. In online games it shares Y with voice chat push-to-talk.':'Not supported in this browser — type with Enter instead.'}</small></span></label>
   <h3>WHO WRITES THE SURVIVORS' LINES</h3><div class="row"><span class="lb">Provider</span><select id="suCPv">${Object.keys(SU_PROVS).map(k=>`<option value="${k}" ${pv===k?'selected':''}>${SU_PROVS[k]}${k==='webllm'?' — free, recommended':k==='ollama'?' — free':k==='offline'?' — default':k==='openai'||k==='claude'?' — your own key':''}</option>`).join('')}</select></div>
   <div class="pbody">${body}</div>
   ${pv!=='offline'?`<div class="row"><button class="p" id="suCTest">Test</button><span class="st" id="suCTestR">${suEsc(SU.testRes||'Asks one survivor line and shows the reply or the error.')}</span></div>`:''}
   <div class="st">${suEsc(st)}</div><div class="ft"><button id="suCClose">Close</button></div>`;
   const q=s=>w.querySelector(s),on=(s,ev,f)=>{const e=q(s);if(e)e[ev]=f};
-  on('#suCSp','onchange',e=>{SU_CFG.speech=!!e.target.checked;suSaveCfg();if(!SU_CFG.speech)try{window.speechSynthesis&&window.speechSynthesis.cancel()}catch(x){}});
+  on('#suCVq','onchange',e=>{SU_CFG.voiceQ=['browser','hq','off'].includes(e.target.value)?e.target.value:'browser';SU_CFG.speech=SU_CFG.voiceQ!=='off';suSaveCfg();if(SU_CFG.voiceQ!=='browser')try{window.speechSynthesis&&window.speechSynthesis.cancel()}catch(x){}suSetRender()});
+  on('#suKoLoad','onclick',()=>{suKoLoad();suSetRender()});
   on('#suCSt','onchange',e=>{SU_CFG.stt=!!e.target.checked;suSaveCfg()});
   on('#suCPv','onchange',e=>{SU_CFG.provider=SU_PROVS[e.target.value]?e.target.value:'offline';SU_CFG.ai=SU_CFG.provider!=='offline';suSaveCfg();SUAI.hist={};SUAI.lastErr='';SUAI.lastOk='';SU.testRes='';SUAI.hintNoKey=false;SUAI.hintBad=false;suSetRender();if(SU_CFG.provider==='webllm'&&SUWL.gpu===null)suwlGpu().then(()=>suSetRender())});
   on('#suCMd','onchange',e=>{SU_CFG.model=SU_MODELS[e.target.value]?e.target.value:'claude-opus-5-5';suSaveCfg()});
@@ -25157,7 +25217,7 @@ function suPauseButton(){try{if($('#suPBtn'))return;const pv=$('#pVoice');const 
 
 /* ---------- Field Guide, controls ---------- */
 try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='survivors'))GUIDE.push({id:'survivors',t:'Survivors & companions',h:`<h2>Survivors &amp; companions</h2><p class="lead">You are not the only one left. Small groups and loners wander the island and the mainland: each with a name, a personality (trusting, wary, greedy, brave or a joker), a past and a voice.</p>
-<h3>Talking</h3><ul><li><b>Enter</b> opens the chat line (also when playing alone). Whatever you type reaches survivors within about 25 m, or the one you are looking at, or anyone whose name you use ("Mara, wait here").</li><li>Hold <b>Y</b> and speak: your words are transcribed by the browser's speech recognition (Chrome, Edge) and sent the same way. In online games Y is also voice-chat push-to-talk.</li><li>Press <b>E</b> next to a survivor for the talk panel: number keys pick a line, <b>0</b> gives the item in your hand.</li><li>They answer with a speech bubble, a chat line and their own voice (turn voices off in Pause &rarr; AI survivors).</li></ul>
+<h3>Talking</h3><ul><li><b>Enter</b> opens the chat line (also when playing alone). Whatever you type reaches survivors within about 25 m, or the one you are looking at, or anyone whose name you use ("Mara, wait here").</li><li>Hold <b>Y</b> and speak: your words are transcribed by the browser's speech recognition (Chrome, Edge) and sent the same way. In online games Y is also voice-chat push-to-talk.</li><li>Press <b>E</b> next to a survivor for the talk panel: number keys pick a line, <b>0</b> gives the item in your hand.</li><li>They answer with a speech bubble, a chat line and their own voice: each survivor always keeps the same voice. In Pause &rarr; AI survivors choose <b>Browser voices</b> (the most natural ones your browser has), <b>High-quality</b> (free Kokoro neural voices generated on your computer, a one-time ~90&ndash;310 MB download) or <b>Off</b>.</li></ul>
 <h3>Trust</h3><p>Every survivor has a trust meter. <b>"Friendly friendly"</b> is the universal way to say "don't shoot". Friendly talk, gifts (food most of all), and killing the infected that are after them all raise trust; insults, threats and pointing a weapon at them lower it. Aim at someone and they put their hands up; crouch, holster or talk friendly and they relax. Attack them and they and their group fight back.</p>
 <p><b>Bandits</b> look like everyone else and act friendly, but they ask a lot about what you carry. One who trusts you less than about half will turn on you when you get close.</p>
 <h3>Companions</h3><p>Ask a survivor to team up ("want to team up?", "join me") once they trust you enough. Wary people need more, greedy people want a gift first. Up to <b>3</b> companions travel with you, fight the infected with their own weapons, patch themselves up and comment on what happens.</p>
@@ -25194,12 +25254,13 @@ onHook('newGame',seed=>{SU.seed=(seed|0)||0;SU.pfc={};SU.nextIdx=0;SU.t=0;SU.cst
   suCloseTalk();for(const id in SU.tags){try{SU.tags[id].remove()}catch(e){}}SU.tags={};SU.partyKey='';suMkUI();suPauseButton();
   try{suSpawnAll()}catch(e){console.warn('survivors: spawn',e)}});
 onHook('respawn',()=>{SU.trail[suMe()]=[]});
-try{if(window.speechSynthesis&&typeof window.speechSynthesis.addEventListener==='function')window.speechSynthesis.addEventListener('voiceschanged',()=>{})}catch(e){}
+
 suMkUI();suPauseButton();
 
 /* ---------- public API ---------- */
 const SURVIVORS={cfg:SU_CFG,state:SU,list:()=>suAll(),say:suSay,handle:suHandle,parse:suParse,reply:suReply,facts:suFacts,profile:suProfile,trust:suTrust,reveal:suReveal,down:suDown,revive:suRevive,
   spawn:suSpawn,spawnNear(o){o=o||{};if(!P)return null;const a=P.yaw,dx=-Math.sin(a),dz=-Math.cos(a);const n=suSpawn(SU.nextIdx,P.x+dx*(o.d||6),P.z+dz*(o.d||6),{bandit:!!o.bandit,trust:o.trust,kit:o.kit});if(n)n.yaw=Math.atan2(P.x-n.x,P.z-n.z);return n},
+  voices:{voiceFor:suVoiceFor,pool:suVPool,tier:suVTier,gender:suGender,deliv:suDeliv,speak:suSpeak,ko:{state:SUKO,load:suKoLoad,stats:suKoStats,voice:suKoVoice,url:SU_KO_URL,version:SU_KO_VER}},
   openTalk:suOpenTalk,closeTalk:suCloseTalk,openSettings:suOpenSettings,tts:suTTS,sttStart:suSttStart,sttStop:suSttStop,
   ai:{state:SUAI,schema:SU_SCHEMA,params:suaiParams,system:suaiSystem,ask:suaiAsk,clean:suaiClean,kind:suaiKind,sdkUrl:SU_SDK_URL,
     inject(A){SUAI.stub=A||null;SUAI.client=null;SUAI.cA=null},load:()=>suaiLib(),setKey:suSetKey,hasKey:()=>!!suKey(),setOaKey:suSetOaKey,hasOaKey:()=>!!suOaKey(),prov:suProv,providers:SU_PROVS,test:suTestLine,errText:SU_ERRTXT,
