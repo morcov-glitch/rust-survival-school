@@ -24145,6 +24145,949 @@ try{const mo=new MutationObserver(()=>{const ov=document.getElementById('g3ov');
 function stats(){return{ht:st.htN,htMs:st.htMs,ok:Object.assign({},st.ok),err:Object.assign({},st.err),lamps:st.lampN||0,fac:st.fac.length,wet:+st.wet.toFixed(2),pine:st.pineN||0,dense:st.denseN||0,s:Object.assign({},st.s)}}
 return{st,set,get:()=>Object.assign({},st.s),stats,HP,WU,LU}})();
 
+/* ================= SURVIVORS: TALKING NPCS, COMPANIONS AND LIVE AI ================= */
+// Wave-5b module "survivors". Neutral AI survivors you can talk to (typed chat or voice), recruit and command.
+// · Survivors are ordinary npcs[] entries (role 'sv:<idx>', team 'sv', n.friendly, n.sv = state), so projectiles, melee, the
+//   infected, hostile NPCs, the snapshot, hp mirror and the death/backpack path all work unchanged. Their AI runs from
+//   'worldTick' (host/solo); the core hostile AI never runs them (updateNpcs/idleNpcs wrappers hide them for the call) while
+//   other NPCs still see them as targets through FOE_EXT.
+// · Profile (name, personality, backstory, look, voice) = f(world seed, idx), so clients dress snapshot NPCs identically.
+//   Host-owned state (trust, flags, owner, order, mood) goes out in 'su_st'; spoken lines in 'su_rep'.
+// · Talking: Enter opens the chat box (solo too) · hold Y = Web Speech recognition (when supported; never touches the voice
+//   module's calls) · E on a survivor = keyboard talk panel. Lines reach survivors within ~25 m, or the one you look at / name.
+// · Offline brain (default): fuzzy intent parser + personality templates filled with live facts (POIs, time, Red Moon, safe
+//   zones, threats, recent events) + a trust meter. Bandits pretend to be friendly and betray low-trust players.
+// · Live AI (optional): the SPEAKER's own Anthropic API key (localStorage only, never in saves/net/logs/URLs) and the official
+//   SDK loaded lazily from jsDelivr. Reply {say,action,mood}; the action is validated by the host against the game rules.
+//   Any failure (no key, network, 401, 429, refusal, bad JSON, busy) falls back to the offline brain for that line.
+// · Companions (max 3 per player): follow / wait / guard base / attack target / retreat / pick up loot / go home, heal,
+//   downed + revive (hold E), event comments, HUD panel. Saved in ch.ext.survivors; wanderers in world.ext.survivors.
+// Network: su_st su_rep su_give su_heal su_trade (host->clients) · su_say su_aim su_rev su_comp (client->host).
+// Public: window.SURVIVORS.
+const SU={seed:0,nextIdx:0,inSpawn:false,hidden:null,t:0,stT:0,cst:{},evs:[],trail:{},tvel:{},el:{},tags:{},talk:null,rev:null,
+  aimLocal:null,lookId:null,aimBy:{},aimT:0,aimSentT:0,pfc:{},port:{},partyKey:'',partyT:0,tagGc:0,noneT:-99,thinking:{},
+  rec:null,recHeld:false,recFinal:'',recInt:'',sttTip:false,pendComp:[],pendSend:null,cmt:{},flags:{},foeL:[],tts:0,ttsLast:'',
+  v3:null,q:[],tq:[],lastRed:false,nightDay:-1,rainWas:false,pose:{},lastTalkRender:'',stats:{said:0,rep:0,ai:0,aiFail:0}};
+const SUK={cfg:'ob_surv_cfg',key:'ob_surv_aikey'};
+const SU_MODELS={'claude-opus-5-5':'Claude Opus 5.5','claude-haiku-5-5':'Claude Haiku 5.5'};
+const SU_CFG={speech:true,stt:true,ai:false,model:'claude-opus-5-5'};
+const SU_SDK_URL='https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.10.0/+esm';
+const SU_ACTIONS=['none','befriend','join','follow','wait','guard','attack_target','retreat','trade','flee','refuse'];
+const SU_MOODS=['calm','wary','scared','angry','happy'];
+const SU_MAXC=3;
+function suLoadCfg(){try{const o=JSON.parse(localStorage.getItem(SUK.cfg)||'null');if(o&&typeof o==='object')for(const k in SU_CFG)if(typeof o[k]===typeof SU_CFG[k])SU_CFG[k]=o[k]}catch(e){}if(!SU_MODELS[SU_CFG.model])SU_CFG.model='claude-opus-5-5'}
+function suSaveCfg(){try{localStorage.setItem(SUK.cfg,JSON.stringify(SU_CFG))}catch(e){}}
+function suKey(){try{return localStorage.getItem(SUK.key)||''}catch(e){return ''}}
+function suSetKey(k){k=String(k||'').trim();try{if(k)localStorage.setItem(SUK.key,k);else localStorage.removeItem(SUK.key)}catch(e){}SUAI.client=null;SUAI.ck='';SUAI.hintBad=false;SUAI.hintNoKey=false}
+suLoadCfg();
+const suEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const suMe=()=>NET.myId||'me';
+const suHost=()=>NET.role!=='client';
+
+/* ---------- deterministic profiles ---------- */
+function suRng(seed){let a=seed>>>0;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const SU_FIRST=['Mara','Tobin','Elsie','Rook','Dez','Hollis','Petra','Ansel','Kit','Nadia','Odell','Sunny','Corwin','Ines','Lyle','Marisol','Fenn','Greta','Abe','Noor','Silas','Tess','Quill','Ruth','Dmitri','Lena','Harlan','Zuri','Benny','Ottilie','Reyes','Clem','Ivo','Delia','Gus','Yara','Wes','Pim','Hattie','Jory'];
+const SU_LAST=['Voss','Calder','Marsh','Okafor','Brandt','Lund','Sato','Reyna','Holt','Quist','Ferro','Dunmore','Ashby','Novak','Teller','Grieve','Hale','Mercer','Kowal','Abara','Strand','Wilde','Pell','Corrigan','Yoon','Fitch','Laine','Ortega','Birch','Moreau'];
+const SU_PERS=['trusting','wary','greedy','brave','joker'];
+const SU_PDESC={trusting:'open, warm and quick to believe people',wary:'suspicious, careful, slow to trust strangers',greedy:'practical and self-interested, always thinking about trades and loot',brave:'steady, protective and blunt, not easily scared',joker:'nervous humour, cracks jokes even when things are grim'};
+const SU_BEFORE=['I drove the night bus between Ironvale and Saltreach.','I taught chemistry at the Linden Park school.','I fixed boat engines down at the yards.','I was a nurse at the county clinic.','I ran a bait shop out by the lake.','I delivered mail on the island road.','I was a line cook in Marrow Creek.','I sold insurance. Turns out nobody was covered for this.','I was a park ranger up on the ridge.','I drove a forklift at Saltreach Yards.','I was studying to be a vet.','I worked nights at the Junction Fuel Stop.','I tuned pianos. Not much call for that now.','I was a roofer in Ironvale.'];
+const SU_SINCE=['Lost my crew the first week.','My sister is somewhere on the mainland and I am going to find her.','I have been walking the coast since the Cordon pulled out.','I keep a list of everyone I have buried.','I stopped counting the days a while back.','I just want one night without hearing them.','Somebody on the radio said there are lit roofs in Ironvale.','I learned to shoot the hard way.','I trade what I find and keep moving.'];
+const SU_SKIN=['#f1d3b6','#e2b896','#c99d7b','#a87756','#8a5a3c','#6e4a33','#4e3424'],SU_SHIRT=['#6a4a7a','#3f5b6b','#8a5a2a','#4f6a3a','#7a3030','#33503f','#5a5e66','#a08048','#2f4a6a','#6b6b3a','#7a5a6e','#3a3a3a','#9a6a3a','#2f5a5a'];
+const SU_PANTS=['#33343a','#2e3a32','#4a4236','#3b3731','#2b3a4a','#55473a','#4a3a3a'],SU_HAIR=['#1a1614','#3a2a1c','#6a5040','#b4532e','#c8a060','#dcd8d0','#2e2218','#8a6a4a'];
+const SU_HAT=['#d9b23a','#3a3a3a','#6e5a3a','#7a2e2e','#2f4a3a','#4a5a6a','#8a7a5a'],SU_PACK=['#4a5a2e','#5a3a2a','#2e3a4a','#6a5a3a','#3a2e2a','#7a6a40','#8a3a2a'];
+function suProfile(idx){idx=idx|0;if(SU.pfc[idx])return SU.pfc[idx];const r=suRng(((SU.seed|0)*2654435761^(idx+1)*40503^0x51f15e)>>>0);r();r();
+  const pk=a=>a[Math.floor(r()*a.length)%a.length];const off=((SU.seed|0)*7919>>>0)%997; // per-world offset: names stay unique across indices
+  const first=SU_FIRST[(idx*7+off)%SU_FIRST.length],last=SU_LAST[(idx*11+off*3)%SU_LAST.length];const pers=pk(SU_PERS);
+  const look={skin:pk(SU_SKIN),shirt:pk(SU_SHIRT),pants:pk(SU_PANTS),boots:r()<.5?'#2e2620':'#3a3028',hair:pk(SU_HAIR),hat:r()<.42?pk(SU_HAT):false,backpack:r()<.82?pk(SU_PACK):false,build:{h:.92+r()*.16,w:.88+r()*.28}};
+  const voice={pitch:+(.72+r()*.62).toFixed(2),rate:+(.9+r()*.24).toFixed(2),vi:Math.floor(r()*997)};
+  const kitR=r(),kit=pers==='brave'?(kitR<.6?'revolver':'spear'):kitR<.45?'revolver':'spear';
+  const story=pk(SU_BEFORE)+' '+pk(SU_SINCE);
+  return SU.pfc[idx]={idx,first,last,name:first+' '+last,pers,look,voice,kit,story,banditR:r()}}
+function suKitFor(pf,bandit){if(!bandit)return pf.kit;return pf.banditR<.4?'bow':pf.banditR<.8?'revolver':'spear'}
+const SU_T0={trusting:30,wary:8,greedy:18,brave:22,joker:24,bandit:30};
+const SU_TH={trusting:45,wary:66,greedy:55,brave:50,joker:50};
+const SU_PM={trusting:1.3,wary:.7,greedy:.8,brave:1,joker:1.1};
+function suNewState(idx,pf){return{idx,pf,trust:SU_T0[pf.pers]||20,met:false,owner:null,order:null,prevOrder:null,mood:'calm',moodT:0,hu:false,downed:false,downT:0,
+  revealed:false,bandit:false,alarm:0,calmT:-99,grudge:null,grudgeT:-99,home:null,group:0,waitAt:null,guardAt:null,tgt:null,tgtT:0,inv:{},fN:0,gifts:0,pend:null,
+  lastTalkT:-99,greetT:-99,lineT:{},hitT:-99,acc:0,slot:0,foe:null,scanT:0,aimT:.4,wT:0,wTgt:null,blockT:0,tpT:0,cmtT:-99,healT:0,asks:0,pname:'',hidden:false,
+  openT:-99,mem:{ask:{},gift:null,giftT:-999,saved:0,savedT:-999,insults:0,threats:0,cb:-99,heard:0}}}
+
+/* ---------- spawning (spawnNpc wrapper dresses 'sv:<idx>' NPCs on every machine) ---------- */
+function suDress(n,pf){try{const old=n.m;const r=makeRig(pf.look);if(!r||!r.g)return;
+    if(old&&old.weapon&&r.handR)r.handR.add(old.weapon);
+    try{shadowAll(r.g)}catch(e){}world.remove(n.obj);if(old&&old.rig&&old.rig.dispose)try{old.rig.dispose()}catch(e){}
+    n.m={g:r.g,rig:r,weapon:old?old.weapon:null,lL:r.thighL,lR:r.thighR,aL:r.armL,aR:r.armR,torso:r.spine,head:r.head};n.obj=r.g;r.g.position.set(n.x,n.y,n.z);world.add(r.g)}catch(e){}}
+{const _sp=spawnNpc;spawnNpc=function(x,z,role,kit){
+  if(typeof role!=='string'||role.slice(0,3)!=='sv:')return _sp.apply(this,arguments);
+  let idx=+role.slice(3)|0;if(suHost()&&!SU.inSpawn){idx=SU.nextIdx++;role='sv:'+idx} // core respawn of a dead survivor: a new wanderer arrives
+  const pf=suProfile(idx);const n=_sp.call(this,x,z,role,kit||pf.kit);if(!n)return n;
+  suDress(n,pf);n.sv=suNewState(idx,pf);n.name=pf.name;n.team='sv';n.friendly=true;n.sv.home={x,z};n.sv.inv=suStartInv(n.kit);
+  if(SU.nextIdx<=idx)SU.nextIdx=idx+1;return n}}
+function suStartInv(kit){const o={};const put=(k,v)=>{if(ITEMS[k]&&v>0)o[k]=v};put('bandage',RI(0,2));put('cooked_meat',RI(0,3));put('scrap',RI(5,40));put('cloth',RI(0,25));
+  if(kit==='revolver')put('pistol_ammo',RI(4,14));if(kit==='bow')put('arrow',RI(4,12));return o}
+function suSpot(cx,cz,r){for(let k=0;k<40;k++){const x=cx+R(-r,r),z=cz+R(-r,r);if(x<25||z<25||x>WS-25||z>WS-25)continue;const g=groundH(x,z);if(!(g>1.1))continue;
+    try{if(inMon(x,z,10)||safeZone(x,z)||inLake(x,z,6)||slopeAt(x,z)>.75)continue}catch(e){}
+    if(Math.abs(supportH(x,z,g+2,.45)-g)>.25)continue;return{x,z}}return null}
+function suSpawn(idx,x,z,o){o=o||{};const pf=suProfile(idx);SU.inSpawn=true;let n=null;try{n=spawnNpc(x,z,'sv:'+idx,o.kit||suKitFor(pf,!!o.bandit))}catch(e){n=null}finally{SU.inSpawn=false}
+  if(!n||!n.sv)return null;const s=n.sv;s.bandit=!!o.bandit;s.home=o.home||{x,z};s.group=o.group|0;s.trust=o.trust!=null?clamp(+o.trust||0,0,100):SU_T0[s.bandit?'bandit':pf.pers];
+  if(o.met)s.met=true;if(o.inv&&typeof o.inv==='object'){s.inv={};for(const k in o.inv)if(ITEMS[k]&&o.inv[k]>0)s.inv[k]=Math.min(99,o.inv[k]|0)}
+  if(o.hp)n.hp=clamp(+o.hp||100,10,100);if(o.revealed)suReveal(n,null,true);
+  const mm=o.mm;if(mm&&typeof mm==='object'){if(ITEMS[mm.g])s.mem.gift=mm.g;s.mem.saved=mm.s|0;s.mem.insults=mm.i|0;s.mem.threats=mm.t|0;s.fN=mm.f|0;if(typeof mm.n==='string')s.pname=mm.n.replace(/[^A-Za-z'-]/g,'').slice(0,16)}return n}
+function suMemRec(s){return{g:s.mem.gift||0,s:s.mem.saved|0,i:s.mem.insults|0,t:s.mem.threats|0,f:s.fN|0,n:s.pname||''}}
+function suSpawnAll(){if(!suHost()||!S||typeof POIS==='undefined')return;const pois=POIS.filter(p=>p&&isFinite(p.x)&&isFinite(p.z)&&p.id!=='town'&&!/quarantine/i.test(p.sub||''));
+  const isl=pois.filter(p=>p.x<WS0&&p.z<WS0),main=pois.filter(p=>!(p.x<WS0&&p.z<WS0));const sizes=[1,2,1,3,2,1,2,1,3,2];const bandG=new Set([2,6]);const used=new Set();let gid=1;
+  for(let i=0;i<sizes.length;i++){const src=(i%2&&main.length)?main:isl.length?isl:pois;let c=null;
+    for(let k=0;k<12&&!c;k++){const p=src[Math.floor(Math.random()*src.length)];if(!p||used.has(p.id)&&k<8)continue;used.add(p.id);c=suSpot(p.x,p.z,Math.min(70,Math.max(25,(p.r||40)*.7)))}
+    if(!c){const q=typeof randLand==='function'?randLand((x,z)=>landOK(x,z)&&!safeZone(x,z)):null;if(q)c=q}if(!c)continue;
+    const g=gid++,band=bandG.has(i);for(let m=0;m<sizes[i];m++){const p=suSpot(c.x,c.z,5)||c;suSpawn(SU.nextIdx,p.x,p.z,{home:{x:c.x,z:c.z},group:g,bandit:band})}}}
+function suRemoveNpc(n){if(!n)return;n.dead=true;npcs=npcs.filter(q=>q!==n);try{world.remove(n.obj);if(n.m&&n.m.rig&&n.m.rig.dispose)n.m.rig.dispose()}catch(e){}}
+function suAll(){const L=[];for(const n of (SU.hidden||npcs))if(n.sv&&!n.dead)L.push(n);if(SU.hidden)for(const n of npcs)if(n.sv&&!n.dead&&!L.includes(n))L.push(n);return L}
+function suById(id){if(!id)return null;for(const n of npcs)if(n.id===id&&n.sv&&!n.dead)return n;return null}
+
+/* ---------- hide survivors from the core hostile AI; let other NPCs still target them ---------- */
+{const _un=updateNpcs;updateNpcs=function(dt){let sv=null;for(const n of npcs)if(n.sv)(sv||(sv=[])).push(n);if(!sv)return _un.apply(this,arguments);
+  npcs=npcs.filter(n=>!n.sv);SU.hidden=sv;try{return _un.apply(this,arguments)}finally{SU.hidden=null;for(const n of sv)if(!n.dead&&!npcs.includes(n))npcs.push(n)}}}
+{const _in=idleNpcs;idleNpcs=function(dt){let sv=null;for(const n of npcs)if(n.sv)(sv||(sv=[])).push(n);if(!sv)return _in.apply(this,arguments);
+  npcs=npcs.filter(n=>!n.sv);SU.hidden=sv;try{return _in.apply(this,arguments)}finally{SU.hidden=null;for(const n of sv)if(!n.dead&&!npcs.includes(n))npcs.push(n)}}}
+FOE_EXT.push(n=>{const L=SU.foeL;L.length=0;if(!n||n.sv&&!n.sv.revealed||!SU.hidden)return L;for(const s of SU.hidden){if(s.dead||s.sv.downed||s===n)continue;if(n.team&&n.team===s.team)continue;if(Math.abs(s.x-n.x)<70&&Math.abs(s.z-n.z)<70)L.push(s)}return L});
+// hostile NPCs leave downed companions alone
+{const _h=hostile;hostile=function(n,t){if(t&&t.sv&&t.sv.downed)return false;return _h.apply(this,arguments)}}
+// the dog companion does not bite friendly survivors
+if(typeof dogEnemies==='function'){const _de=dogEnemies;dogEnemies=function(){const L=_de.apply(this,arguments);if(Array.isArray(L))for(let i=L.length-1;i>=0;i--)if(L[i]&&L[i].sv&&L[i].friendly)L.splice(i,1);return L}}
+
+/* ---------- special poses (hands up, downed) on every machine ---------- */
+const SU_HU={ax:-2.75,az:.32,fx:-.55};
+{const _an=animateNpc;animateNpc=function(n,dt){const s=n&&n.sv;
+  if(s&&(s.downed||s.hu)&&n.m&&n.m.rig){try{n.obj.position.set(n.x,n.y,n.z);n.obj.rotation.set(0,n.yaw+Math.PI,0);const st=SU.pose;for(const k in st)delete st[k];
+      st.speed=0;st.idle=true;if(s.downed){st.knockdown=1}animateRig(n.m.rig,st,dt);if(s.hu&&!s.downed)suArmsUp(n.m.rig)}catch(e){}return}
+  return _an.apply(this,arguments)}}
+function suArmsUp(r){if(!r||!r.armL)return;const H=SU_HU;r.armL.rotation.set(H.ax,0,H.az);r.armR.rotation.set(H.ax,0,-H.az);if(r.foreL)r.foreL.rotation.set(H.fx,0,0);if(r.foreR)r.foreR.rotation.set(H.fx,0,0)}
+
+/* ---------- players ---------- */
+function suPlayers(){const L=[];if(P&&P.alive)L.push({id:suMe(),e:P});if(NET.role==='host')for(const r of remoteList())if(r&&!r.dead&&isFinite(r.x))L.push({id:r.id,e:r});return L}
+function suPlayerEnt(pid){if(!pid)return null;if(pid===suMe())return P;const r=remotes[pid];return r&&isFinite(r.x)?r:null}
+function suPName(pid){return pid===suMe()?(NET.name||'Player'):((NET.names&&NET.names[pid])||'Friend')}
+function suIsWeapon(id){const it=id&&ITEMS[id];if(!it)return false;return !!(it.ranged||(it.melee&&(it.melee.dmg||0)>=20)||/weapon|gun|firearm/i.test(it.cat||''))}
+function suArmed(pid){if(pid===suMe())return !!(P&&suIsWeapon(P.hot[P.sel]));const a=avatars[pid];return !!(a&&suIsWeapon(a.item))}
+function suCompsOf(pid){const L=[];for(const n of suAll())if(n.sv.owner===pid)L.push(n);return L}
+function suSrcPid(src){if(src==='player'||src===P||src===undefined)return suMe();if(src&&src.t==='rplayer')return src.id;return null}
+function suNear(x,z,r){for(const n of suAll())if(dist2(n.x,n.z,x,z)<r)return true;return false}
+
+/* ---------- damage: trust, grudges, friendly fire, downed companions ---------- */
+{const _dn=damageNpc;damageNpc=function(n,dmg,att){
+  if(n&&n.sv&&!n.dead&&suHost()){const s=n.sv,a=att===undefined?'player':att;
+    if(s.downed)return;
+    if(a&&a.sv&&!a.sv.revealed&&!s.revealed)return;                       // friendly survivors never hurt each other
+    s.hitT=SU.t;const pid=suSrcPid(a);
+    if(pid&&!s.revealed){const mine=s.owner===pid;suOnPlayerHit(n,pid,dmg);if(mine)return}  // friendly fire on your companion: a complaint and lost trust, no damage
+    else if(a&&typeof a==='object'&&a!==n){s.lastAtt=a;s.lastAttT=SU.t}
+    if(s.owner&&n.hp-dmg<=0&&!s.bleeding){suDown(n);return}}
+  return _dn.apply(this,arguments)}}
+function suOnPlayerHit(n,pid,dmg){const s=n.sv;if(s.owner===pid){suTrust(n,-6);if(SU.t-(s.lineT.hit||-99)>4){s.lineT.hit=SU.t;suLine(n,suPick(n,'hit'),'angry',pid)}if(s.trust<12)suDismiss(n);return}
+  suTrust(n,-35);s.grudge=suPlayerEnt(pid);s.grudgeT=SU.t+60;s.alarm=1;n.friendly=false;s.hu=false;
+  if(SU.t-(s.lineT.hostile||-99)>6){s.lineT.hostile=SU.t;suLine(n,suPick(n,'hostile'),'angry',pid)}
+  for(const m of suAll())if(m!==n&&m.sv.group&&m.sv.group===s.group&&!m.sv.owner){m.sv.grudge=s.grudge;m.sv.grudgeT=SU.t+60;m.sv.alarm=1;m.friendly=false;suTrust(m,-20)}
+  if(s.bandit&&!s.revealed)suReveal(n,pid)}
+function suDown(n){const s=n.sv;s.downed=true;s.downT=60;n.hp=1;n.speed=0;n.foe=null;n.state='wander';s.hu=false;suLine(n,suPick(n,'downed'),'scared',s.owner);
+  if(s.owner===suMe())tip('su_down','Companion down','A downed companion bleeds out in 60 s. Look at them and <b>hold E</b> to revive.',true);suEvent(s.pf.first+' went down');SU.flags.dirty=1;suFire('downed',n,s.owner)}
+function suRevive(n){const s=n&&n.sv;if(!s||!s.downed)return;s.downed=false;n.hp=40;s.hitT=SU.t;suLine(n,suPick(n,'revived'),'happy',s.owner);suTrust(n,8);SU.flags.dirty=1;suFire('revived',n,s.owner)}
+function suBleedOut(n){const s=n.sv;s.downed=false;s.bleeding=true;const own=s.owner;s.owner=null;n.friendly=true;if(own===suMe())feedMsg(s.pf.first+' bled out');
+  try{damageNpc(n,999,{name:'their wounds',x:n.x,z:n.z,t:'wound'})}catch(e){}}
+function suReveal(n,pid,quiet){const s=n.sv;if(!s)return;s.revealed=true;s.bandit=true;s.hu=false;s.downed=false;n.friendly=false;n.team='bandit';
+  const own=s.owner;s.owner=null;s.order=null;const tgt=pid?suPlayerEnt(pid):(own?suPlayerEnt(own):null);if(tgt){s.grudge=tgt;s.grudgeT=SU.t+120}SU.flags.dirty=1;
+  if(!quiet){suLine(n,suPick(n,'betray'),'angry',pid||own);suEvent('bandits ambushed someone');suFire('betrayed',n,pid||own);
+    for(const m of suAll())if(m!==n&&m.sv.bandit&&!m.sv.revealed&&m.sv.group===s.group){suReveal(m,pid,true);suFire('betrayed',m,pid||own)}
+    if((pid||own)===suMe())tip('su_bandit','Bandits!','Some "survivors" are bandits who play nice until your guard is down. A bandit who trusts you less than about half is waiting for a chance. Be wary of anyone who keeps asking what you carry.',true)}}
+
+/* ---------- trust & mood ---------- */
+function suTrust(n,d,pid){const s=n.sv;if(!s||!d)return;const was=s.trust;s.trust=clamp(s.trust+d,0,100);if(!s.met&&s.trust>=30&&was<30)s.met=true;if(Math.abs(s.trust-was)>.5)SU.flags.dirty=1;
+  if(pid&&!s.owner&&!s.revealed){const th=SU_TH[s.pf.pers]||50;const msg=was<th&&s.trust>=th?s.pf.first+' trusts you enough to team up now':was>=th&&s.trust<th?s.pf.first+' no longer trusts you enough to join':was>=15&&s.trust<15?s.pf.first+' does not trust you at all':'';
+    if(msg){if(pid===suMe())suNote(msg,s.trust>=th);else if(NET.role==='host')sendTo(pid,{k:'su_note',txt:msg,good:s.trust>=th?1:0})}}}
+function suNote(txt,good){try{feedMsg(txt)}catch(e){}try{if(typeof hudToast==='function')hudToast(txt,good?'info':'warn')}catch(e){}}
+// ---- events for other modules: onHook('survivorEvent',ev) · ev={type:'recruited'|'betrayed'|'killed'|'saved'|'dismissed'|'downed'|'revived',id,idx,name,by,t} ----
+SU.reg=[];
+function suFire(type,n,by,extra){try{if(!n||!n.sv)return;const ev=Object.assign({type,id:n.id,idx:n.sv.idx,name:n.sv.pf.name,by:by||null,t:S?S.time:0},extra||{});
+  runHook('survivorEvent',ev);if(NET.role==='host')netBroadcast({k:'su_ev',ev})}catch(e){}}
+function suMood(n){const s=n.sv;if(s.moodT>0&&s.mood)return s.mood;if(s.revealed||(s.grudge&&SU.t<s.grudgeT))return'angry';if(s.hu||s.downed)return'scared';if(s.alarm>.45)return'wary';if(s.trust>=70)return'happy';return'calm'}
+function suEvent(txt){SU.evs.push({t:SU.t,txt});if(SU.evs.length>8)SU.evs.shift()}
+
+/* ---------- facts about the world (offline brain + Live AI prompt) ---------- */
+const SU_DIRS=['north','north-east','east','south-east','south','south-west','west','north-west'];
+function suDir(ax,az,bx,bz){return SU_DIRS[Math.round((((Math.atan2(bx-ax,-(bz-az))*180/Math.PI)%360)+360)%360/45)%8]}
+function suSafeList(){const L=[];try{if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready)L.push({n:CAMP.name||'Haven Camp',x:CAMP.x,z:CAMP.z,sec:1})}catch(e){}
+  try{if(typeof SY_ZONES!=='undefined'&&typeof SY!=='undefined'&&SY.st)for(const Z of SY_ZONES)L.push({n:Z.n||Z.id,x:Z.x,z:Z.z,sec:SY.st.zn&&SY.st.zn[Z.id]?1:0})}catch(e){}return L}
+function suFacts(n,pid){const F={},x=n.x,z=n.z,s=n.sv;F.me=s.pf.first;F.full=s.pf.name;F.you=s.pname||'friend';F.story=s.pf.story;F.hp=Math.round(n.hp);
+  let bp=null,bd=1e9,lp=null,ld=1e9;for(const p of (typeof POIS!=='undefined'?POIS:[])){if(!p||!isFinite(p.x))continue;const d=dist2(x,z,p.x,p.z);const e=d-(p.r||0)*.5;if(e<bd){bd=e;bp=p}
+    if(d>(p.r||30)*.6&&d<700&&!/safe|camp/i.test(p.sub||'')&&d<ld){ld=d;lp=p}}
+  F.poi=bp?bp.name:'the coast';F.poiSub=bp&&bp.sub||'';F.poiD=bp?Math.round(dist2(x,z,bp.x,bp.z)/10)*10:0;F.poiDir=bp?suDir(x,z,bp.x,bp.z):'';F.inPoi=!!(bp&&dist2(x,z,bp.x,bp.z)<(bp.r||30));
+  F.loot=lp?lp.name:F.poi;F.lootD=lp?Math.round(ld/10)*10:F.poiD;F.lootDir=lp?suDir(x,z,lp.x,lp.z):F.poiDir;
+  const h=(6+dayP()*24)%24;F.clock=String(Math.floor(h)).padStart(2,'0')+':'+String(Math.floor((h%1)*60)).padStart(2,'0');F.tod=h<5?'the middle of the night':h<8?'early morning':h<12?'morning':h<17?'afternoon':h<20?'evening':'night';
+  F.night=isNight();F.dusk=!F.night&&dayP()>.58;F.day=Math.floor(S.time/S.dayLen)+1;F.rain=!!S.raining;F.red=!!(typeof EV!=='undefined'&&EV&&EV.red);
+  let zc=0,zn=null,znd=1e9;for(const zb of zombies){if(!zb||zb.dead||zb.rm)continue;const d=dist2(x,z,zb.x,zb.z);if(d<90){zc++;if(d<znd){znd=d;zn=zb}}}F.zc=zc;F.zDir=zn?suDir(x,z,zn.x,zn.z):'';F.zD=Math.round(znd);
+  let hc=0,hn=null,hd=1e9;for(const q of npcs){if(q.dead||(q.sv&&!q.sv.revealed))continue;const d=dist2(x,z,q.x,q.z);if(d<140){hc++;if(d<hd){hd=d;hn=q}}}F.hc=hc;F.hDir=hn?suDir(x,z,hn.x,hn.z):'';
+  let sb=null,sd=1e9;for(const q of suSafeList()){const d=dist2(x,z,q.x,q.z);const e=q.sec?d:d+400;if(e<sd){sd=e;sb=q}}
+  F.safe=sb?sb.n:'';F.safeSec=sb?!!sb.sec:false;F.safeD=sb?Math.round(dist2(x,z,sb.x,sb.z)/10)*10:0;F.safeDir=sb?suDir(x,z,sb.x,sb.z):'';
+  F.drop=(typeof drop!=='undefined'&&drop)?suDir(x,z,drop.x,drop.z):'';
+  F.evs=SU.evs.filter(e=>SU.t-e.t<400).map(e=>e.txt);F.comp=s.owner?(s.owner===pid?'you are their companion, current order: '+(s.order||'follow'):'travelling with someone else'):'not travelling with anyone';
+  F.trust=Math.round(s.trust);
+  const hid=pid===suMe()?(P&&P.hot?P.hot[P.sel]:null):(avatars[pid]&&avatars[pid].item);F.item=hid&&ITEMS[hid]?ITEMS[hid].n.toLowerCase():'gear';
+  let bb=null,bbd=30;for(const b of (S.lootbags||[])){const d=dist2(x,z,b.x,b.z);if(d<bbd){bbd=d;bb=b}}F.bag=!!bb;F.bagDir=bb?suDir(x,z,bb.x,bb.z):'';F.bagObj=bb;
+  F.inv=Object.keys(s.inv).filter(k=>s.inv[k]>0&&ITEMS[k]).slice(0,2).map(k=>ITEMS[k].n.toLowerCase()).join(' and ')||'not much';
+  F.lore=SU_LORE[Math.floor(Math.random()*SU_LORE.length)];F.gift=s.mem.gift&&ITEMS[s.mem.gift]?ITEMS[s.mem.gift].n.toLowerCase():'';return F}
+
+/* ---------- intent parser (fuzzy keywords + phrases) ---------- */
+const SU_INT={
+ friendly:[['friendly','friend','frendly','freindly','friendlies','peace','peaceful','harmless','amigo'],["don't shoot","dont shoot","do not shoot","no shoot","not hostile","no harm","mean no harm","come in peace","in peace","i'm friendly","im friendly","we're friendly","were friendly","not here to hurt","won't hurt you","wont hurt you","hold your fire","hold fire","don't kill me","dont kill me","not a threat","we're cool","we good","just passing"]],
+ greet:[['hi','hello','hey','heya','hiya','howdy','yo','greetings','sup','hallo','hullo','ahoy'],['good morning','good evening','good afternoon',"what's up",'whats up']],
+ intro:[[],['my name is',"i'm called",'im called','i am called','call me']],
+ ask_name:[['name','names'],['your name','who are you','who r u','what are you called','what do i call you','introduce yourself','who is this','whats your name',"what's your name"]],
+ ask_how:[[],['how are you','you ok','you okay','you alright',"how's it going",'hows it going','how you doing','are you hurt','you good','how do you feel','how are things']],
+ ask_area:[['area','nearby','landmarks','place'],['where are we','where am i','this place','around here',"what's around",'whats around','what is around','what is this place','where is the','how far','where to go']],
+ ask_loot:[['loot','supplies','supply','scrap','ammo','weapons','gear','medicine','salvage','stuff'],['where can i find','find food','find water','good loot','any loot']],
+ ask_danger:[['danger','dangerous','infected','zombies','zombie','zeds','threats','threat','bandits','hostiles','stalkers','monsters','enemies','horde'],['is it safe','safe here','watch out','anything dangerous','what should i avoid','any trouble']],
+ ask_safe:[['safehouse','shelter','haven','sanctuary','refuge'],['safe zone','safe place','safe area','safe spot','safe house','where can i rest','where to sleep','somewhere safe',"where's safe",'wheres safe','where is safe','safe camp']],
+ ask_story:[['outbreak','infection','virus','quarantine','lamplight','meridian','vesper','bellwether','cordon','radio','cure','serum','happened','lore'],['what happened','how did it start','how did this start','before all this','red moon','the moon']],
+ ask_time:[['time','clock'],['what time','what day','how long until dark','when is night']],
+ trade:[['trade','barter','swap','sell','buy','exchange','trading','merchant'],['what do you have','what you got','got anything','need anything','make a deal']],
+ join:[['join','team','squad','partner','companion','recruit','ally','alliance','together','teamup','crew'],['join me','team up','join us','come with me','come with us','travel together','stick together','group up','party up','be my partner','partner up','want to join','join my','you in','with me now']],
+ follow:[['follow','following'],['follow me','come on','on me',"let's go",'lets go','move out','keep up','come here','over here','this way','stay close','stick close','with me']],
+ wait:[['wait','stay','halt','stop','standby'],['hold here','hold position','hold up',"don't move",'dont move','stay here','stay put','wait here','camp here','hang back','stand by']],
+ guard:[['guard','defend','protect','sentry','base'],['watch the base','keep watch','guard the base','guard my base','watch my stuff','hold the base','protect the base']],
+ attack:[['attack','kill','shoot','engage','fire','destroy','waste','sic'],['take it out','take him out','take them out','get him','get it','get them','kill it','shoot it','attack that']],
+ retreat:[['retreat','flee','withdraw','regroup','disengage','run'],['fall back','back off','pull back','get back','get out','run away']],
+ loot:[['grab','collect','fetch','pickup'],['pick up','pick it up','grab the loot','grab that','grab it','loot it','loot that','get the loot','bring me','bring it']],
+ home:[['dismissed','dismiss','goodbye forever'],['go home','go back home','you can go',"you're free",'youre free','part ways','go your own way','on your own','leave me','you can leave','go away']],
+ heal:[['heal','medic','bandage','patch'],['patch me','patch me up',"i'm hurt",'im hurt',"i'm bleeding",'im bleeding','help me','fix me up','need a medic']],
+ give:[['gift'],['take this','here take','have this','for you','a gift','here you go',"here's some",'heres some','have some','brought you','i got you','eat this','you can have','want some','take it']],
+ insult:[['idiot','stupid','dumb','moron','ugly','loser','trash','useless','coward','pathetic','clown','jerk','smelly','dork'],['shut up','hate you','screw you','you suck','get lost','you stink']],
+ threat:[['rob','robbery','die','mugging'],["i'll kill you",'ill kill you','kill you','i will kill','gonna kill you','going to kill you','shoot you','your stuff','hand over','give me your','drop your','or i shoot','or else','rob you','hands up','stick em up','empty your']],
+ goodbye:[['bye','goodbye','farewell','later','cya','adios'],['see you','see ya','take care','stay safe','good luck','gotta go',"i'm leaving",'im leaving','catch you later']],
+ thanks:[['thanks','thank','thx','ty','cheers','appreciate','grateful'],['thank you','much appreciated']],
+ status:[['status','health','sitrep','report'],['how much health','you good']],
+ yes:[['yes','yeah','yep','yup','sure','ok','okay','deal','alright','aye','affirmative','agreed','absolutely'],['sounds good','why not','of course']],
+ no:[['no','nope','nah','never','pass'],['no thanks','not now','maybe later','no deal']]};
+const SU_PRIO=['threat','attack','retreat','home','join','follow','wait','guard','loot','heal','trade','give','intro','ask_name','ask_safe','ask_danger','ask_loot','ask_area','ask_story','ask_time','ask_how','status','insult','friendly','thanks','greet','goodbye','yes','no'];
+const SU_CMD=new Set(['attack','retreat','home','follow','wait','guard','loot','heal']);
+function suNorm(t){return String(t||'').toLowerCase().replace(/[’`]/g,"'").replace(/[^a-z0-9' ]+/g,' ').replace(/([a-z])\1{2,}/g,'$1$1').replace(/\s+/g,' ').trim()}
+function suLev(a,b){if(a===b)return 0;const m=a.length,n=b.length;if(Math.abs(m-n)>2)return 9;let p=new Array(n+1),c=new Array(n+1);for(let j=0;j<=n;j++)p[j]=j;
+  for(let i=1;i<=m;i++){c[0]=i;for(let j=1;j<=n;j++)c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));const t=p;p=c;c=t}return p[n]}
+function suWordHit(w,k){if(w===k)return true;if(k.length>=5&&w.length>=4&&Math.abs(w.length-k.length)<=2){const d=suLev(w,k);return d<=1||(k.length>=8&&d<=2)}return false}
+function suParse(text){const raw=suNorm(text);let work=' '+raw+' ';const sc={};const add=(k,v)=>{sc[k]=(sc[k]||0)+v};let fN=0;
+  for(const k of SU_PRIO){for(const ph of SU_INT[k][1]){const p=' '+ph+' ';let i=work.indexOf(p);while(i>=0){add(k,1.6);if(k==='friendly')fN++;work=work.slice(0,i)+' '+work.slice(i+p.length-1);i=work.indexOf(p)}}}
+  const words=work.trim().split(' ').filter(Boolean);
+  for(const w of words)for(const k of SU_PRIO){for(const kw of SU_INT[k][0])if(suWordHit(w,kw)){add(k,1);if(k==='friendly'&&(w==='friendly'||suWordHit(w,'friendly')))fN++;break}}
+  const q=/\?\s*$/.test(String(text||''));if(q)for(const k in sc)if(k.startsWith('ask_'))sc[k]+=.5;
+  // context: "loot" as an order vs a question; "base" alone is weak; "no" inside other intents is weak
+  if(sc.loot&&sc.ask_loot&&!q)sc.ask_loot-=.6;if(sc.guard&&sc.guard<1.5&&words.includes('base')&&!words.some(w=>['guard','defend','protect','watch'].includes(w)))sc.guard=.4;
+  if(sc.join&&sc.follow&&words.includes('me'))sc.join+=.3;if(sc.friendly&&sc.yes)sc.yes-=.5;
+  // highest score wins; ties follow SU_PRIO (earlier wins)
+  let main='unknown',top=0;for(const k in sc)top=Math.max(top,sc[k]);if(top>=.8){for(const k of SU_PRIO)if((sc[k]||0)>=top-.01){main=k;break}
+    // social + action: the action wins ("friendly friendly, team up?")
+    if(['friendly','greet','thanks','yes'].includes(main))for(const k of SU_PRIO)if((SU_CMD.has(k)||k==='join'||k==='trade'||k==='give'||k.startsWith('ask_'))&&(sc[k]||0)>=1){main=k;break}}
+  let pname='';if(sc.intro){const m=/(?:my name is|i'm called|im called|i am called|call me) ([a-z][a-z'-]{1,15})/.exec(raw);if(m)pname=m[1].charAt(0).toUpperCase()+m[1].slice(1)}
+  const has={};for(const k in sc)if(sc[k]>=.8)has[k]=1;return{raw,main,has,sc,fN,q,pname,cmd:SU_CMD.has(main)}}
+
+/* ---------- offline brain: reply templates ---------- */
+const SU_L={
+ greet:{any:['Hey.','Hi there.','Did not hear you coming, {you}.','Hello. You are a sight for sore eyes.'],trusting:['Oh thank god, a real person! Hi!','Hello! So good to see someone who is not moaning.'],wary:['...Hey. Keep your hands where I can see them.','Hi. That is close enough for now.'],greedy:['Well, hello. Nice pack you have there.','Hey there. Buying or selling?'],brave:['Hey. You alright?','You look like you have seen some things.'],joker:['Oh good, you are not dead. Or are you? Blink twice.','Hi! Welcome to paradise. Mind the zombies.'],bandit:['Hey, friend! Come on over, we do not bite.','Easy now, we are all friends here.']},
+ friendly:{any:['Friendly friendly. Got it. Me too.','Alright. I will not shoot if you will not.'],trusting:['Friendly! Yes! Friendly friendly!','Oh, I am friendly too, do not worry!'],wary:['Friendly, huh? We will see.','Words are cheap. But okay. Friendly.'],greedy:['Friendly is good. Friendly with snacks is better.','Sure, friendly. Got anything to trade?'],brave:['Friendly. Good. Keep it that way.','Copy that. Friendly.'],joker:['Friendly friendly! Is there a third friendly? There should be.','Friendly. Unless you are a zombie doing an impression.'],bandit:['Friendly, sure! Come closer, friend.','Of course, friend. Totally friendly. Come on over.']},
+ friendly_more:{any:['Yeah, yeah, I believe you now.','You keep saying that. I am starting to believe it.','Friendly. We are good.']},
+ intro:{any:['Nice to meet you, {you}.','{you}. Good to know.','{you}, huh? I will remember that.']},
+ ask_name:{any:['I am {me}.','Name is {me}. {story}'],trusting:['I am {me}! {story}'],wary:['{me}. That is all you need for now.'],greedy:['{me}. Remember it. Someday one of us will owe the other.'],brave:['{me}. {story}'],joker:['{me}. Like the... no, just {me}.'],bandit:['Call me {me}. Everybody is friends with {me}.']},
+ ask_how:{any:['Still breathing. That is a good day now.','Tired. Hungry. Alive.'],joker:['Living the dream. The dream is a nightmare, but still.'],wary:['Fine. Why do you ask?']},
+ thanks:{any:['Anytime.','Do not mention it.','You would do the same.']},
+ goodbye:{any:['See you around.','Stay alive out there.','Watch your back.'],joker:['Bye! Try not to get eaten.'],bandit:['Leaving already? Shame.']},
+ insult:{any:['Charming.','Say that again and see what happens.'],joker:['Ouch. Rude, but fair.'],brave:['Careful.'],wary:['Right. I will remember that.']},
+ threat:{any:['Okay, okay! Easy!','Whoa! I do not want trouble!'],brave:['Try it.','You really want to do this?'],bandit:['Big words. Let us see.']},
+ handsup:{any:['Whoa! Do not shoot!','Hands up, hands up! I am friendly!','Lower that, please!'],joker:['Okay, I surrender! To what, I do not know.']},
+ aimback:{any:['Lower it. Now.','Point that somewhere else, friend.']},
+ wary:{any:['That is close enough.','Easy. Keep your hands where I can see them.'],trusting:['Oh! You scared me.'],greedy:['Easy. We can talk business from there.'],joker:['Personal space! It is the last thing I own.']},
+ join:{any:['Alright. I will watch your back.','Okay. Let us stick together.'],trusting:['Really? Yes! Better together.'],wary:['Fine. But I walk behind you, not in front.'],greedy:['Deal. I get first pick of the loot, though.'],brave:['Good. I am tired of fighting alone.'],joker:['A team! Do we get matching jackets?'],bandit:['Sure thing, friend. I will be right behind you.']},
+ refuse_trust:{any:['I do not know you well enough yet.','Not yet. Give me a reason to trust you.'],wary:['I have seen what happens to people who trust strangers. No.'],joker:['We just met! At least buy me dinner first.'],greedy:['What is in it for me?']},
+ refuse_full:{any:['You have already got a crowd. I would only slow you down.']},
+ refuse_taken:{any:['I am already travelling with someone.']},
+ refuse_greedy:{any:['Partners share. Bring me something useful and I am in.']},
+ refuse_scared:{any:['Put the gun down first.']},
+ refuse_notmine:{any:['I do not take orders from you.','Ask nicely. And maybe team up first.']},
+ refuse:{any:['No.','I would rather not.']},
+ follow:{any:['Right behind you.','Lead the way.','On you.']},
+ already:{any:['I am already with you.','Still here.']},
+ wait:{any:['I will hold here.','Waiting.','Got it. Staying put.']},
+ guard:{any:['I will keep an eye on the place.','Nobody gets near it.']},
+ attack_target:{any:['On it!','Engaging!','Got it, taking it down.']},
+ attack_none:{any:['Attack what? I do not see anything.','Point me at something first.']},
+ retreat:{any:['Falling back!','Moving, moving!']},
+ loot:{any:['I will see what I can grab.','On it. I will bring it over.']},
+ loot_none:{any:['Nothing worth grabbing around here.']},
+ loot_done:{any:['Here. Grabbed what I could.','Got it. Here you go.']},
+ home:{any:['Alright. Good luck out there.','Take care. You know where to find me.']},
+ flee:{any:['I am out of here!','Stay away from me!']},
+ trade_none:{any:['I have got nothing to trade right now.']},
+ accept_trade:{any:['Pleasure doing business.','Deal. Nice trading with you.']},
+ trade_cant:{any:['You do not have it. Come back when you do.']},
+ declined:{any:['Suit yourself.','Your loss.']},
+ gift:{any:['For me? Thank you.','That is kind. I will not forget it.'],greedy:['Now we are talking!'],joker:['You should not have. No really, you should have. Thanks!']},
+ gift_food:{any:['Food! You are a saint.','I have not eaten since yesterday. Thank you.']},
+ heal_player:{any:['Hold still. This will sting.','There. Try not to bleed on me again.']},
+ heal_none:{any:['I am out of bandages.']},heal_far:{any:['Come here first.']},
+ status:{any:['{hp} percent and still kicking.','Holding up. {hp} percent.']},
+ yes_what:{any:['Uh... yes to what?']},
+ befriend:{any:['Good. I think we will get along.']},
+ unknown:{any:['Hm?','Not sure what you mean.','Say that again?','I did not catch that.'],joker:['I am going to nod like I understood that.'],wary:['What?']},
+ saved:{any:['Thanks. That one nearly had me.','Whoa. Thank you!'],brave:['Had it handled. But thanks.'],greedy:['I owe you one. Do not make me pay it back.']},
+ betray:{any:['Nothing personal, friend. Drop the bag!','Sorry, pal. Your stuff is worth more than you.','Should have kept your guard up!']},
+ bandit_taunt:{any:['Too late for talking!','Shut up and drop your gear!']},
+ hit:{any:['Hey! What was that for?','Ow! Watch it!']},hostile:{any:['You will regret that!','That is it!'],trusting:['Why would you do that?!']},
+ downed:{any:['I am hit... I am down! Help me!','Cannot get up. Need help!']},revived:{any:['Thanks. I owe you one.','Back on my feet. Let us go.']},
+ c_night:{any:['Night is coming. We should find walls.','Sun is going down. I do not love being out after dark.']},
+ c_red:{any:['The moon is turning red... we need cover, now.','Red Moon. They will all be coming. Find walls!']},
+ c_dawn:{any:['Made it to morning.','Sun is up. We lived.']},c_rain:{any:['Great. Rain.','Rain is good for one thing: it covers our noise.']},
+ c_lowhp:{any:['You are hurt bad. Patch up!','You are bleeding all over the place. Use a bandage!']},
+ c_zed:{any:['Infected, {zDir}!','Movement {zDir}. Infected.']},c_kill:{any:['Got one!','Down it goes.','That is one less.']},
+ c_poi:{any:['{poi}. Stay sharp.','This is {poi}. Keep your eyes open.']},
+ c_idle:{any:['Quiet out here.','Think we will ever see a working town again?','My feet hurt. Just saying.','Keep your eyes on the treeline.'],joker:['Fun fact: I used to be afraid of the dark. Now I am afraid of everything.'],greedy:['If you see a toolbox, it is mine. Kidding. Mostly.'],wary:['Something feels off. Stay alert.'],brave:['Stay close. I have got your back.']}};
+const SU_LORE=['The way I heard it, it started at a lab outfit called Meridian Biosystems. Something called VESPER got out.','There is a girl on the radio most nights. Calls it the Lamplight frequency. She reads out names.','The Cordon were supposed to protect us. Grey armbands. Now they just take what they want.','The ones that hunt at night, the Stalkers? They hate UV light. Keep a lamp going.','Every few nights the moon goes red and the infected come in a flood. People call it a Red Moon.','Some say something in Marrow Creek howls and the whole horde answers. The Bellwether, they call it.','Haven Camp is the one place I know where nobody shoots first.','People holed up on the roofs in Ironvale. Lit roofs mean living people.','The dockers still hold a yard down in Saltreach, last I heard.','Nobody is coming to save us. The quarantine line made sure of that.'];
+Object.assign(SU_L,{
+ rep_ask_name:{any:['I told you already. {me}.','Still {me}. Short memory?'],joker:['Still {me}. Did you hit your head?'],wary:['Same name as five minutes ago.'],trusting:['It is {me}! You can call me {me}.']},
+ rep_greet:{any:['Hi again.','You again. Hello.','Still here, still alive.'],joker:['Hello! Again! We should get name tags.'],wary:['You keep coming back. Why?'],greedy:['Back already? Looking to trade?']},
+ rep_ask_how:{any:['Same as before. Alive.','Not much has changed since you last asked.'],joker:['Still living the dream. Still a nightmare.']},
+ rep_unknown:{any:['You keep saying things I do not understand.','I am trying, friend. Use small words.'],joker:['Is this a code? Is the code "nonsense"?']},
+ rep_insult:{any:['Again? Really?','You need new material.'],joker:['That one hurt less the second time.']},
+ rep_thanks:{any:['Okay, okay, you are welcome. Twice.']},
+ c_nice:{any:['Nice shot!','Good kill.','Remind me never to make you angry.'],joker:['Ten out of ten. Very stylish.']},
+ c_bag:{any:['Backpack {bagDir}. Want me to grab it?','There is a bag over there, {bagDir}. Should I get it?']},
+ c_hungry:{any:['When did you last eat? You look pale.','Eat something. I can hear your stomach from here.']},
+ c_thirsty:{any:['You need water. Your lips are cracked.','Drink something, seriously.']},
+ o_hurt:{any:['You look hurt. Want a bandage?','You are bleeding. I have a bandage if you need it.'],greedy:['You are hurt. I have a bandage... first one is free.']},
+ o_name:{any:['What do I call you, anyway?','I did not catch your name.'],joker:['I have been calling you "the stranger" in my head. Got a name?'],wary:['Before we go further: who are you?']},
+ o_zed:{any:['Careful, infected {zDir} of here.','Heads up, there are infected {zDir}.']},
+ o_dusk:{any:['Getting dark. You have somewhere to sleep?','Sun is going down. I hate this part.']},
+ o_night:{any:['Keep your voice down. Things hunt at night.','Dark out. You should not be wandering.']},
+ o_red:{any:['The moon... it is red. We need walls!','Red Moon! Get inside somewhere!']},
+ o_rain:{any:['Lovely weather for the end of the world.','Rain. At least it washes the smell off.']},
+ o_weapon:{any:['That {item} looks handy.'],greedy:['Nice {item}. Want to trade for it?'],brave:['Good, you are armed. You will need it.'],wary:['Mind pointing that {item} somewhere else?'],joker:['Is that a {item}, or are you just happy to see me?']},
+ o_bag:{any:['There is a backpack {bagDir} of here. Somebody did not make it.']},
+ o_chat:{trusting:['It is nice to talk to someone. It has been days.','Do you think there are more of us out there? Good people, I mean.'],joker:['Knock knock. ...Nobody? Right, everybody is dead. Tough crowd.','I used to do stand-up. The audience was dead even back then.'],
+   wary:['Do not get too close. Nothing personal.','You alone? Nobody following you?'],brave:['If you are heading out, watch the treeline.','You can handle yourself? Good.'],greedy:['Got anything to trade? I have got {inv}.','Everything has a price now. Even this conversation.'],any:['Quiet day. Too quiet.']},
+ o_bandit:{any:['What is in the pack, friend? Anything good?','Travelling alone? Brave. Or stupid.','Come closer, I want to show you something.']},
+ o_rumor:{any:['Heard something on the radio last night. {lore}','You hear the rumours? {lore}']},
+ o_saved:{any:['Hey, thanks again for back there.','I owe you one for earlier, you know.']},
+ o_gift:{any:['That {gift} you gave me? Lifesaver.'],greedy:['If you have more {gift}, I am buying.']}});
+// two- or three-line exchanges between companions ({a} = first speaker, {b} = second)
+const SU_BANTER=[
+ ['{b}, you hear that?','Hear what?','Exactly. Too quiet.'],
+ ['If we make it out of this, I am opening a bakery.','{a}, you burn water.','...A very small bakery.'],
+ ['How many infected have you put down, {b}?','Lost count after forty. You?','Thirty-nine. Do not tell anyone.'],
+ ['What did you do before all this, {b}?','Honestly? I forget. Feels like another life.'],
+ ['My boots are falling apart.','Take a pair off a dead guy. He will not mind.','That is grim, {b}.','That is the world now.'],
+ ['{b}, stop humming.','I am not humming.','You are humming right now.'],
+ ['If I get bitten, {b}, you know what to do.','Eat your rations?','...Fine. And then the other thing.'],
+ ['I miss coffee.','I miss coffee that was not made from bark.','That was one time, {b}.'],
+ ['First thing you eat when this is over, {b}?','Pizza. Two pizzas.','Ambitious. I like it.'],
+ ['You ever think the radio voice is just a recording?','Do not say that, {a}. Some of us need it.'],
+ ['Do you trust our friend here, {b}?','With my life. Literally, apparently.'],
+ ['{b}, you snore. Loudly.','I do not snore.','The infected heard you three streets away.'],
+ ['Rock, paper, scissors for first watch?','You always pick rock, {a}.','...Best of three.']];
+const SU_BANTER_P={joker:['Why did the zombie cross the road? Nobody knows. It just wanted to eat someone.','{a}, please stop.'],wary:['{b}, keep your eyes open. Something is watching us.','You say that every hour.','And one day I will be right.'],
+ greedy:['Split the next stash sixty forty, {b}?','Fifty fifty or I tell the boss.','...Fifty fifty.'],brave:['Stay behind me when it starts, {b}.','You always say that.','And you are always still alive.'],trusting:['I am really glad we found each other, {b}.','Me too. Now stop being sappy.']};
+function suPick(n,key){const s=n.sv,T=SU_L[key]||SU_L.unknown;let L=null;if(s.bandit&&!s.revealed&&T.bandit&&Math.random()<.65)L=T.bandit;else if(T[s.pf.pers]&&Math.random()<.6)L=T[s.pf.pers];if(!L)L=T.any||SU_L.unknown.any;
+  let t=L[Math.floor(Math.random()*L.length)];if(L.length>1&&t===s.lastLine)t=L[(L.indexOf(t)+1)%L.length];s.lastLine=t;return t}
+function suFill(t,F){return String(t).replace(/\{(\w+)\}/g,(m,k)=>F&&F[k]!=null?String(F[k]):'')}
+function suDyn(n,key,F){const s=n.sv,p=s.pf.pers;switch(key){
+  case'ask_area':return F.inPoi?`We are in ${F.poi}${F.poiSub?'. '+F.poiSub:''}.${F.zc?' Infected around, careful.':''}`:`${F.poi} is about ${F.poiD} metres ${F.poiDir} of here.${F.zc>2?' Lots of infected around, though.':''}`;
+  case'ask_loot':{let t=`Try ${F.loot}, about ${F.lootD} metres ${F.lootDir}. Cabinets, toolboxes and car trunks still have stuff.`;if(F.drop)t+=` There is a supply drop down ${F.drop}, if you are quick.`;if(p==='greedy')t='Tips cost extra. ...Fine. '+t;if(s.bandit&&!s.revealed)t+=' What are you carrying, by the way?';return t}
+  case'ask_danger':{const o=[];if(F.red)o.push('Red Moon tonight. Every infected on the coast is coming.');if(F.zc)o.push(`I count ${F.zc} infected nearby, closest ${F.zDir}.`);if(F.hc)o.push(`There is an armed group ${F.hDir}. They shoot first.`);
+    if(F.night&&!F.red)o.push('It is dark, and the Stalkers hunt at night.');else if(F.dusk)o.push('And it is getting dark soon.');if(!o.length)o.push(p==='joker'?'Quiet. Too quiet. I have always wanted to say that.':'Quiet for now. Too quiet, maybe.');return o.slice(0,2).join(' ')}
+  case'ask_safe':return F.safe?(F.safeSec?`${F.safe} is ${F.safeD} metres ${F.safeDir}. Nobody shoots first there.`:`People talk about ${F.safe}, ${F.safeD} metres ${F.safeDir}. Not sure it is safe yet.`):'Haven Camp, if you can find it. Otherwise, four walls and a locked door.';
+  case'ask_story':return SU_LORE[Math.floor(Math.random()*SU_LORE.length)];
+  case'ask_time':return `It is ${F.tod}, about ${F.clock}. Day ${F.day}.${F.dusk?' Dark soon.':''}${F.red?' And the moon is red.':''}`;
+  case'ask_how':if(F.hp<50)return `Honestly? Hurt. ${F.hp} percent, maybe.`;if(F.evs.length&&Math.random()<.5)return 'Rough day. '+F.evs[F.evs.length-1].replace(/^./,c=>c.toUpperCase())+'.';return null}
+  return null}
+function suReply(n,pid,it,act){const s=n.sv,F=suFacts(n,pid);let key=null;
+  if(act.why==='declined')key='declined';else if(act.a==='refuse')key='refuse_'+(act.why||'trust');else if(act.a==='follow'&&act.why==='already')key='already';
+  else if(act.a==='attack_target'&&act.why==='notarget')key='attack_none';else if(act.a==='trade')return suTradeOffer(n);else if(act.a==='accept_trade')key=act.why==='cant'?'trade_cant':'accept_trade';
+  else if(act.a==='heal_player')key=act.why==='none'?'heal_none':act.why==='far'?'heal_far':'heal_player';else if(act.a==='loot'&&act.why==='none')key='loot_none';
+  else if(['join','follow','wait','guard','attack_target','retreat','loot','home','flee'].includes(act.a))key=act.a;
+  else if(act.gift)key=act.gift;
+  else{key=it.main;if(key==='friendly'&&s.fN>3)key='friendly_more';if(key==='yes')key='yes_what';if(key==='no')key='declined';if(key==='befriend')key='friendly'}
+  if(!SU_L[key]){const d=suDyn(n,key,F);if(d)return d;key='unknown'}
+  if(key==='ask_how'&&!((s.mem.ask.ask_how|0)>=2)){const d=suDyn(n,key,F);if(d)return suCallback(n,key,d)}
+  if((s.mem.ask[it.main]|0)>=2&&SU_L['rep_'+key]&&Math.random()<.85)key='rep_'+key;  // they remember you asked before
+  let t=suFill(suPick(n,key),F);t=suCallback(n,key,t);if(key==='ask_name'||(!s.met&&key==='greet'&&s.trust>=30)){s.met=true;SU.flags.dirty=1}
+  if(key==='friendly'&&s.met&&Math.random()<.35)t+=` I am ${s.pf.first}, by the way.`;
+  return t}
+// memory callbacks: an occasional nod to what happened between you earlier
+const SU_CBKEYS=new Set(['greet','rep_greet','friendly','friendly_more','ask_how','thanks','befriend','join','follow','already','goodbye','unknown','ask_name','rep_ask_name','status']);
+function suCallback(n,key,t){const s=n.sv,m=s.mem;if(!SU_CBKEYS.has(key)||SU.t-m.cb<75||Math.random()>.45)return t;let add='';
+  if(m.gift&&ITEMS[m.gift]&&SU.t-m.giftT<900&&SU.t-m.giftT>20)add=s.pf.pers==='greedy'?` Got any more ${ITEMS[m.gift].n.toLowerCase()}?`:` Thanks again for the ${ITEMS[m.gift].n.toLowerCase()}.`;
+  else if(m.saved&&SU.t-m.savedT<1200&&SU.t-m.savedT>20)add=s.pf.pers==='brave'?' And I have not forgotten you had my back.':' I still owe you for saving me back there.';
+  else if(m.insults>0&&s.trust<45)add=s.pf.pers==='joker'?' Still a little hurt about earlier, by the way.':' And I have not forgotten what you called me.';
+  else if(m.threats>0&&s.trust<40)add=' Just do not point anything at me again.';
+  else if(s.pname&&Math.random()<.6){m.cb=SU.t;return s.pname+'. '+t}
+  else if(m.heard>12&&s.pf.pers==='joker')add=' You talk more than my last three friends combined. Granted, they were dead.';
+  if(!add)return t;m.cb=SU.t;return t+add}
+function suTradeOffer(n){const s=n.sv;const gives=Object.keys(s.inv).filter(k=>s.inv[k]>0&&ITEMS[k]);if(!gives.length){s.pend=null;return suPick(n,'trade_none')}
+  const g=gives[Math.floor(Math.random()*gives.length)],gn=Math.max(1,Math.min(s.inv[g],g==='scrap'||g==='cloth'?RI(10,25):RI(1,3)));
+  const wants=['cooked_meat','bandage','pistol_ammo','arrow','cloth','scrap','wood','metal_frag'].filter(k=>k!==g&&ITEMS[k]);const w=wants[Math.floor(Math.random()*wants.length)];
+  const wn=(w==='scrap'||w==='cloth'||w==='wood'||w==='metal_frag')?RI(15,40)*(s.pf.pers==='greedy'?2:1):RI(1,3)*(s.pf.pers==='greedy'?2:1);
+  s.pend={k:'trade',give:{id:g,n:gn},want:{id:w,n:wn},t:SU.t};return `I will give you ${gn} ${ITEMS[g].n} for ${wn} ${ITEMS[w].n}. Deal?`}
+
+/* ---------- game rules for actions ---------- */
+function suCanRecruit(n,pid){const s=n.sv;if(s.owner&&s.owner!==pid)return{a:'refuse',why:'taken'};if(s.owner===pid)return{a:'follow',why:'already'};
+  if(suCompsOf(pid).length>=SU_MAXC)return{a:'refuse',why:'full'};const th=s.bandit?25:(SU_TH[s.pf.pers]||50);if(s.trust<th)return{a:'refuse',why:'trust'};
+  if(s.alarm>.8||s.hu)return{a:'refuse',why:'scared'};if(s.pf.pers==='greedy'&&!s.bandit&&!(s.gifts>0)&&s.trust<80){s.pend={k:'join',t:SU.t};return{a:'refuse',why:'greedy'}}return{a:'join'}}
+function suOfflineAction(n,pid,it,opt){const s=n.sv,m=it.main,mine=s.owner===pid;
+  switch(m){case'join':return mine?{a:'follow',why:'already'}:suCanRecruit(n,pid);case'follow':return mine?{a:'follow'}:suCanRecruit(n,pid);
+    case'wait':case'guard':case'retreat':case'home':return mine?{a:m}:{a:'refuse',why:'notmine'};
+    case'loot':return mine?{a:'loot'}:{a:'refuse',why:'notmine'};
+    case'attack':return(mine||s.trust>=55)?{a:'attack_target'}:{a:'refuse',why:'notmine'};
+    case'heal':return{a:'heal_player'};case'trade':return{a:'trade'};
+    case'threat':return mine?{a:'none'}:{a:s.pf.pers==='brave'?'none':'flee'};
+    case'yes':if(s.pend&&s.pend.k==='trade'&&SU.t-s.pend.t<60)return{a:'accept_trade'};if(s.pend&&s.pend.k==='heal'&&SU.t-s.pend.t<60){s.pend=null;return{a:'heal_player'}}
+      if(s.pend&&s.pend.k==='loot'&&mine&&SU.t-s.pend.t<60){s.pend=null;return{a:'loot'}}if(s.pend&&s.pend.k==='join')return suCanRecruit(n,pid);return{a:'none'};
+    case'no':if(s.pend){s.pend=null;return{a:'none',why:'declined'}}return{a:'none'};
+    case'friendly':return{a:'befriend'}}
+  return{a:'none'}}
+function suValidate(n,pid,it,a,opt){const s=n.sv,mine=s.owner===pid;if(!SU_ACTIONS.includes(a))a='none';
+  if(a==='join'||(a==='follow'&&!mine)){const r=suCanRecruit(n,pid);if(r.a!=='join'&&r.why!=='already')r.override=true;return r}
+  if(a==='follow')return{a:'follow'};
+  if(a==='attack_target')return(mine||s.trust>=55)?{a}:{a:'none'};
+  if(['wait','guard','retreat'].includes(a))return mine?{a}:{a:'none'};
+  if(a==='flee')return mine?{a:'none'}:{a};
+  if(a==='befriend'){if(SU.t-(s.aiBfT||-99)<30)return{a:'none'};s.aiBfT=SU.t;return{a:'befriend',bonus:3}}
+  if(a==='none'&&mine&&['loot','home','heal'].includes(it.main))return suOfflineAction(n,pid,it,opt);
+  if(a==='none'&&it.main==='yes'&&s.pend&&s.pend.k==='trade')return{a:'accept_trade'};
+  return{a}}
+function suGiftValue(id){const it=ITEMS[id];if(!it)return 2;if(it.food)return 14;if(it.heal)return 12;if(/ammo|arrow/.test(id))return 10;if(it.ranged||it.melee)return 9;if(id==='scrap')return 6;return 4}
+function suTakeGift(n,pid,g){const s=n.sv;if(!g||!ITEMS[g.id])return null;const k=clamp(g.n|0,1,20);s.inv[g.id]=Math.min(99,(s.inv[g.id]||0)+k);
+  const v=suGiftValue(g.id)*(s.pf.pers==='greedy'?1.5:1)*Math.pow(.85,s.gifts|0);s.gifts=(s.gifts|0)+1;s.mem.gift=g.id;s.mem.giftT=SU.t;suTrust(n,Math.max(2,v),pid);s.alarm*=.5;
+  if(s.pend&&s.pend.k==='join')s.pend.t=SU.t;suEvent('someone shared '+(ITEMS[g.id].food?'food':'supplies')+' with '+s.pf.first);return ITEMS[g.id].food?'gift_food':'gift'}
+function suFindTarget(tg,pl){if(tg){const z=zombies.find(q=>q&&q.id===tg&&!q.dead);if(z)return z;const n=npcs.find(q=>q.id===tg&&!q.dead&&(!q.sv||q.sv.revealed));if(n)return n;const a=animals.find(q=>q.id===tg&&!q.dead);if(a)return a}
+  let best=null,bd=40;for(const zb of zombies){if(!zb||zb.dead||zb.rm||zb.mirror)continue;const d=dist2(zb.x,zb.z,pl.x,pl.z);if(d<bd){bd=d;best=zb}}
+  for(const q of npcs){if(q.dead||(q.sv&&!q.sv.revealed))continue;const d=dist2(q.x,q.z,pl.x,pl.z);if(d<bd){bd=d;best=q}}return best}
+function suBaseSpot(pid,pl){if(pid===suMe()&&typeof pieces!=='undefined'&&pieces.length){let sx=0,sz=0,c=0;for(const p of pieces){if(p.kind!=='foundation')continue;const x=p.gx*3+1.5,z=p.gz*3+1.5;if(dist2(x,z,pl.x,pl.z)<120){sx+=x;sz+=z;c++}}if(c)return{x:sx/c,z:sz/c}}return{x:pl.x,z:pl.z}}
+function suRecruit(n,pid){const s=n.sv;s.owner=pid;s.order='follow';s.pend=null;s.hu=false;s.alarm=0;n.friendly=true;s.grudge=null;const used=new Set(suCompsOf(pid).filter(q=>q!==n).map(q=>q.sv.slot));s.slot=[0,1,2].find(i=>!used.has(i))||0;
+  suEvent(s.pf.first+' joined a group');SU.flags.dirty=1;if(pid===suMe())suJoinedLocal(n);suFire('recruited',n,pid)}
+function suJoinedLocal(n){try{if(typeof hudToast==='function')hudToast(n.sv.pf.first+' joined you','info');else feedMsg(n.sv.pf.first+' joined you')}catch(e){}
+  tip('su_comp','Companion','<b>'+suEsc(n.sv.pf.first)+'</b> travels with you now. Give orders by chat (<b>Enter</b>: "follow", "wait here", "guard the base", "attack that", "fall back", "grab the loot", "go home") or press <b>E</b> on them. Up to 3 companions.',true)}
+function suDismiss(n){const s=n.sv;const own=s.owner;s.owner=null;s.order=null;s.tgt=null;s.wTgt=null;s.waitAt=null;s.guardAt=null;s.hidden=false;try{n.obj.visible=true}catch(e){}SU.flags.dirty=1;if(own===suMe())feedMsg(s.pf.first+' left your group');if(own)suFire('dismissed',n,own)}
+function suDo(n,pid,pl,act,opt){const s=n.sv;switch(act.a){
+  case'join':suRecruit(n,pid);break;
+  case'follow':if(s.owner===pid){s.order='follow';s.tgt=null}break;
+  case'wait':s.order='wait';s.waitAt={x:n.x,z:n.z};break;
+  case'guard':s.order='guard';s.guardAt=suBaseSpot(pid,pl);break;
+  case'attack_target':{const t=suFindTarget(opt.tg,pl);if(!t){act.why='notarget';break}s.prevOrder=s.order==='attack'?s.prevOrder:s.order;s.order='attack';s.tgt=t;s.tgtT=SU.t+30;break}
+  case'retreat':s.order='retreat';s.retreatT=9;s.tgt=null;break;
+  case'loot':{let b=null,bd=38;for(const q of S.lootbags){const d=dist2(q.x,q.z,pl.x,pl.z);if(d<bd){bd=d;b=q}}if(!b){act.why='none';break}s.prevOrder='follow';s.order='loot';s.lootB=b;s.lootT=SU.t+35;break}
+  case'home':suDismiss(n);break;
+  case'flee':s.fleeT=7;s.fleeFrom=pl;break;
+  case'befriend':if(act.bonus)suTrust(n,act.bonus);break;
+  case'trade':break;
+  case'accept_trade':{const p=s.pend;s.pend=null;if(!p||p.k!=='trade'){act.why='cant';break}
+    if(pid===suMe()){if(!has(p.want.id,p.want.n)){act.why='cant';break}take(p.want.id,p.want.n);gain(p.give.id,p.give.n)}else sendTo(pid,{k:'su_trade',give:p.give,want:p.want,who:s.pf.first});
+    s.inv[p.give.id]=Math.max(0,(s.inv[p.give.id]||0)-p.give.n);s.inv[p.want.id]=(s.inv[p.want.id]||0)+p.want.n;suTrust(n,4);break}
+  case'heal_player':{if(!(s.inv.bandage>0)){act.why='none';break}if(dist2(n.x,n.z,pl.x,pl.z)>5){act.why='far';break}s.inv.bandage--;n.atkT=1;
+    if(pid===suMe()){P.hp=Math.min(100,P.hp+25);P.bleed=0}else sendTo(pid,{k:'su_heal',hp:25,who:s.pf.first});break}}
+  SU.flags.dirty=1}
+
+/* ---------- conversation handling (host / solo) ---------- */
+function suHandle(pid,text,ids,opt){opt=opt||{};if(!S||!suHost())return;const pl=suPlayerEnt(pid);if(!pl)return;text=String(text||'').slice(0,200);
+  const it=suParse(text);const rec=[];for(const id of (Array.isArray(ids)?ids:[]).slice(0,6)){const n=suById(id);if(n&&dist2(n.x,n.z,pl.x,pl.z)<75)rec.push(n)}if(!rec.length)return;
+  SU.stats.said++;rec.forEach((n,i)=>suTalkTo(n,pid,pl,it,i===0?opt:{tg:opt.tg},i===0,rec.length))}
+function suTalkTo(n,pid,pl,it,opt,primary){const s=n.sv;s.lastTalkT=SU.t;s.talkPid=pid;
+  if(s.revealed){if(primary)suLine(n,suPick(n,'bandit_taunt'),'angry',pid);return}
+  // trust from the words themselves
+  let d=0;const pm=SU_PM[s.pf.pers]||1;
+  if(it.has.friendly){d+=Math.max(1,(it.fN>=2?13:9)*pm*Math.pow(.72,s.fN|0));s.fN=(s.fN|0)+1;s.calmT=SU.t+25;s.alarm*=.3;if(s.grudge&&SU.t<s.grudgeT&&s.trust>15){s.grudge=null;n.friendly=!s.revealed}}
+  if(it.has.greet&&SU.t-(s.grT2||-99)>120){d+=3;s.grT2=SU.t}if(it.has.thanks)d+=1.5;if(it.has.intro&&it.pname){d+=2;s.pname=it.pname}
+  if(it.main.slice(0,4)==='ask_'&&s.asks<12){d+=1;s.asks++}if(it.has.insult)d-=s.pf.pers==='joker'?3:s.pf.pers==='brave'?10:8;
+  if(it.has.threat&&s.owner!==pid){d-=20;s.alarm=1;s.calmT=-99;s.mem.threats++}if(it.has.insult)s.mem.insults++;s.mem.heard++;
+  if(s.pend&&s.pend.k==='askname'&&SU.t-s.pend.t<60&&['unknown','intro','greet','friendly'].includes(it.main)){const m=/^(?:(?:hi|hey|hello)\s+)?(?:i'?m|i am|it'?s|its|name'?s|my name is|call me)?\s*([a-z][a-z'-]{1,15})$/.exec(it.raw);
+    if(m&&!['friendly','hi','hey','hello','yes','no','nobody'].includes(m[1])){it.pname=m[1].charAt(0).toUpperCase()+m[1].slice(1);it.has.intro=1;it.main='intro';s.pend=null;s.pname=it.pname;d+=3}}
+  s.mem.ask[it.main]=(s.mem.ask[it.main]|0)+1;suTrust(n,d,pid);
+  let giftKey=null;if(primary&&opt.gift)giftKey=suTakeGift(n,pid,opt.gift);
+  let act=opt.ai?suValidate(n,pid,it,opt.ai.action,opt):suOfflineAction(n,pid,it,opt);if(giftKey&&act.a==='none'){act.gift=giftKey}
+  // non-primary listeners only obey their owner's commands; they do not each answer social lines
+  if(!primary){if(s.owner!==pid||!(it.cmd||it.main==='join'))return;if(act.a==='refuse')return}
+  suDo(n,pid,pl,act,opt);
+  let say=null,mood=null;if(opt.ai&&!act.override&&!act.why&&opt.ai.say){say=opt.ai.say;mood=opt.ai.mood;SU.stats.ai++}
+  if(!say)say=suReply(n,pid,it,act);if(!primary&&Math.random()<.5)return;
+  suLine(n,say,mood||suMood(n),pid)}
+
+/* ---------- lines: bubbles, chat, speech synthesis ---------- */
+function suClip(t){t=String(t==null?'':t).replace(/[\u0000-\u001f\u007f]+/g,' ').replace(/\s+/g,' ').trim();return t.length>220?t.slice(0,217)+'...':t}
+function suLine(n,txt,mood,pid){txt=suClip(txt);if(!txt||!n||!n.sv)return;const s=n.sv;if(mood&&SU_MOODS.includes(mood)){s.mood=mood;s.moodT=15}s.lastSaid=txt;s.lastSaidT=SU.t;
+  if(NET.role==='host')netBroadcast({k:'su_rep',id:n.id,txt,mood:SU_MOODS.includes(mood)?mood:'',to:pid||''});suShowLine(n,txt,mood,pid)}
+function suName(n){const s=n.sv;return s.met||s.owner?s.pf.first:'Stranger'}
+function suShowLine(n,txt,mood,to){const s=n.sv;SU.stats.rep++;s.bub={txt,until:performance.now()+2600+txt.length*55,mood:mood||''};s.lastSaid=txt;delete SU.thinking[n.id];
+  const d=P?dist2(n.x,n.z,P.x,P.z):1e9;if(d<48||to===suMe())try{killfeed(`<b style="color:#e8c87a">${suEsc(suName(n))}:</b> ${suEsc(txt)}`,true)}catch(e){}
+  if(SU.talk&&SU.talk.id===n.id)SU.talk.dirty=1;if(d<34)suTTS(n,txt,d)}
+function suVoices(){try{const ss=window.speechSynthesis;if(!ss||typeof ss.getVoices!=='function')return[];const v=ss.getVoices()||[];const en=v.filter(q=>q&&/^en/i.test(q.lang||''));return en.length?en:v}catch(e){return[]}}
+function suTTS(n,txt,d){if(!SU_CFG.speech)return false;try{if(typeof muted!=='undefined'&&muted)return false}catch(e){}
+  const ss=window.speechSynthesis,U=window.SpeechSynthesisUtterance;if(!ss||typeof U!=='function'||typeof ss.speak!=='function')return false;
+  try{const v=n.sv.pf.voice;const u=new U(txt);u.pitch=clamp(v.pitch,.1,2);u.rate=clamp(v.rate,.5,1.6);u.volume=clamp(1-(d||0)/40,.25,1);const vs=suVoices();if(vs.length)try{u.voice=vs[v.vi%vs.length]}catch(e){}u.lang=(u.voice&&u.voice.lang)||'en-US';
+    if(ss.speaking&&SU.tts>2){ss.cancel();SU.tts=0}SU.tts++;u.onend=()=>{SU.tts=Math.max(0,SU.tts-1)};ss.speak(u);SU.ttsLast=txt;return true}catch(e){return false}}
+
+/* ---------- local player speaking (chat box, voice, talk panel) ---------- */
+function suTargets(text,it){if(!P)return[];const t=suNorm(text),words=t.split(' ');const all=/\b(everyone|everybody|all of you|you all|guys|team|squad|folks|yall|y'all)\b/.test(t);const me=suMe();const named=[],L=[];
+  for(const n of suAll()){const d=dist2(n.x,n.z,P.x,P.z);const f=n.sv.pf.first.toLowerCase();if(d<60&&words.some(w=>w===f||(f.length>=5&&suLev(w,f)<=1)))named.push([n,d])}
+  if(named.length)return named.sort((a,b)=>a[1]-b[1]).map(q=>q[0].id);
+  // orders go to your companions first; everything else (greetings, questions, "team up?") to strangers first
+  const cmd=!!(it&&it.cmd);const strangers=suAll().some(n=>n.sv.owner!==me&&!n.sv.revealed&&dist2(n.x,n.z,P.x,P.z)<25);
+  for(const n of suAll()){const d=dist2(n.x,n.z,P.x,P.z);const comp=n.sv.owner===me;let r=d<25||(all&&comp&&d<60)||(cmd&&comp&&d<45);if(!r&&n.id!==SU.lookId)continue;
+    let sc=d;if(n.id===SU.lookId&&d<40&&!(comp&&it&&it.main==='join'&&strangers))sc-=500;if(cmd&&comp)sc-=200;if(!cmd&&!all&&strangers&&comp)sc+=150;L.push([n,sc])}
+  return L.sort((a,b)=>a[1]-b[1]).slice(0,6).map(q=>q[0].id)}
+function suGiftable(id){const it=ITEMS[id];return !!it&&!it.dep&&id!=='building_plan'&&id!=='hammer'}
+function suFindAimTarget(){try{const {o,d}=aimRay();let best=null,bt=85;for(const zb of zombies){if(!zb||zb.dead||zb.rm)continue;const t=rayCyl(o,d,zb.x,zb.z,.5,zb.y||0,(zb.y||0)+1.9,bt);if(t!==null&&t<bt){bt=t;best=zb}}
+  for(const q of npcs){if(q.dead||(q.sv&&!q.sv.revealed))continue;const t=rayCyl(o,d,q.x,q.z,.45,q.y,q.y+1.9,bt);if(t!==null&&t<bt){bt=t;best=q}}
+  for(const a of animals){if(a.dead)continue;const t=rayCyl(o,d,a.x,a.z,.6,a.y,a.y+(a.ph||1.2),bt);if(t!==null&&t<bt){bt=t;best=a}}return best?best.id:''}catch(e){return ''}}
+function suSay(raw,via,o){o=o||{};if(!S||!P||!P.alive)return false;const text=suClip(raw).slice(0,200);if(!text)return false;
+  if(via==='voice'||via==='panel'){try{showChat(NET.name||'You',text);if(NET.role)netSend({k:'chat',txt:text})}catch(e){}}
+  const it=suParse(text);const ids=o.ids||suTargets(text,it);
+  if(!ids.length){if(SU.t-SU.noneT>20){SU.noneT=SU.t;if(suNear(P.x,P.z,80))feedMsg('Nobody close enough heard you')}return false}
+  let tg=o.tg||'';if(!tg&&it.main==='attack')tg=suFindAimTarget();
+  let gift=o.gift||null;if(!gift&&it.main==='give'){const id=P.hot[P.sel];if(id&&suGiftable(id)&&has(id,1))gift={id,n:1}}
+  if(gift){if(!ITEMS[gift.id]||!has(gift.id,gift.n))gift=null;else take(gift.id,gift.n)}
+  const send=ai=>{if(NET.role==='client')hostSend({k:'su_say',txt:text,ids,tg,gift:gift||0,ai:ai||0});else suHandle(suMe(),text,ids,{tg,gift,ai})};
+  const prim=suById(ids[0]);
+  if(SU_CFG.ai&&prim&&!prim.sv.revealed){SU.thinking[prim.id]=performance.now();suaiAsk(prim,text,suMe()).then(ai=>send(ai),err=>{delete SU.thinking[prim.id];suaiFail(err);send(null)})}else send(null);
+  return true}
+
+/* ---------- Live AI (player's own Claude API key; browser SDK loaded lazily) ---------- */
+const SUAI={A:null,loadP:null,client:null,ck:'',cA:null,busy:{},cd:{},hist:{},hintBad:false,hintNoKey:false,lastErr:'',lastReq:null,stub:null,calls:0};
+const SU_SCHEMA={type:'object',properties:{say:{type:'string',description:'What you say out loud: one or two short spoken sentences.'},action:{type:'string',enum:SU_ACTIONS},mood:{type:'string',enum:SU_MOODS}},required:['say','action','mood'],additionalProperties:false};
+function suErr(code){const e=new Error(code);e.suCode=code;return e}
+function suaiLib(){if(SUAI.stub)return Promise.resolve(SUAI.stub);if(SUAI.A)return Promise.resolve(SUAI.A);
+  if(!SUAI.loadP)SUAI.loadP=import(SU_SDK_URL).then(m=>{const A=m&&(m.default||m.Anthropic);if(typeof A!=='function')throw suErr('sdk');SUAI.A=A;return A}).catch(e=>{SUAI.loadP=null;throw e&&e.suCode?e:suErr('sdk')});
+  return SUAI.loadP}
+async function suaiClient(){const key=suKey();if(!key)throw suErr('nokey');const A=await suaiLib();
+  if(!SUAI.client||SUAI.ck!==key||SUAI.cA!==A){SUAI.client=new A({apiKey:key,dangerouslyAllowBrowser:true,maxRetries:1,timeout:25000});SUAI.ck=key;SUAI.cA=A}return{client:SUAI.client,A}}
+function suaiSystem(n,pid){const s=n.sv,pf=s.pf,F=suFacts(n,pid),th=s.bandit?25:(SU_TH[pf.pers]||50);
+  const facts=[`Location: near ${F.poi}${F.poiSub?' ('+F.poiSub+')':''}, ${F.inPoi?'inside it':F.poiD+' m '+F.poiDir}.`,`Time: ${F.tod} (${F.clock}), day ${F.day}${F.night?', night':''}${F.dusk?', dusk is coming':''}${F.rain?', raining':''}.`,
+    F.red?'A Red Moon is up: infected hordes are attacking everyone until dawn.':'No Red Moon right now.',`Infected within 90 m: ${F.zc}${F.zc?' (closest '+F.zDir+')':''}. Armed hostiles within 140 m: ${F.hc}${F.hc?' ('+F.hDir+')':''}.`,
+    F.safe?`Nearest safe zone: ${F.safe}, ${F.safeD} m ${F.safeDir}${F.safeSec?'':' (not secured yet)'}.`:'No known safe zone nearby.',`Good loot: ${F.loot}, ${F.lootD} m ${F.lootDir}.`,
+    `Your health: ${F.hp}%. Your supplies: ${Object.keys(s.inv).filter(k=>s.inv[k]>0&&ITEMS[k]).map(k=>s.inv[k]+' '+ITEMS[k].n).join(', ')||'nothing'}.`,
+    `Your trust in the player: ${F.trust}/100. You agree to join them only if trust is at least ${th}${pf.pers==='greedy'&&!s.bandit?' and they have given you something':''}. They have ${suCompsOf(pid).length}/${SU_MAXC} companions.`,
+    `Companion status: ${F.comp}.`,(()=>{const m=s.mem,o=[];if(m.gift&&ITEMS[m.gift])o.push(`they gave you ${ITEMS[m.gift].n}`);if(m.saved)o.push(`they saved you from the infected ${m.saved>1?m.saved+' times':'once'}`);
+      if(m.insults)o.push(`they insulted you ${m.insults>1?m.insults+' times':'once'}`);if(m.threats)o.push('they threatened you');if(s.fN)o.push(`they have said they are friendly ${s.fN} time${s.fN>1?'s':''}`);return o.length?'What you remember about them: '+o.join('; ')+'.':''})(),F.evs.length?`Recent events: ${F.evs.slice(-4).join('; ')}.`:'',s.pname?`The player told you their name is ${s.pname}.`:'The player has not told you their name.'].filter(Boolean);
+  return `You are ${pf.name}, a survivor in a quarantined coastal region overrun by the infected (the world of the game Outbreak). You are talking out loud, face to face, with another survivor: the player.
+Personality: ${pf.pers}, ${SU_PDESC[pf.pers]}. Backstory: ${pf.story}
+${s.bandit?'Secret: you are a bandit. You pretend to be friendly, try to get close and find out what they carry. Never admit it.\n':''}World lore you may mention as rumour: a leak at Meridian Biosystems (Project VESPER) started the outbreak; the Cordon (grey armbands) abandoned the quarantine; a radio voice on the Lamplight frequency reads names at night; Night Stalkers hunt in the dark and fear UV light; on Red Moon nights the hordes come; Haven Camp is a safe zone.
+Rules:
+- Stay in character. Say one or two short spoken sentences (under 30 words). Plain speech: no stage directions, no emoji, no lists.
+- You only know what a survivor here would know. Never mention being an AI, a model, a prompt or a game.
+- Never give real-world harmful instructions or discuss real-world politics; deflect in character.
+- "action": join only if your trust is high enough (see facts); follow, wait, guard, attack_target or retreat only when you are already their companion and they ask; trade to offer a trade; flee if you are scared and want to leave; refuse to say no; befriend when they win you over; otherwise none.
+- "mood" is how you feel right now.
+Facts right now:
+- ${facts.join('\n- ')}`}
+function suaiParams(model,system,messages){const p={model,max_tokens:1024,output_config:{effort:'low',format:{type:'json_schema',schema:SU_SCHEMA}},system,messages};
+  if(model==='claude-opus-5-5'){p.betas=['server-side-fallback-2026-07-01'];p.fallbacks='default'}return p}
+function suaiClean(o){if(!o||typeof o!=='object')return null;let say=suClip(typeof o.say==='string'?o.say:'').replace(/^["']|["']$/g,'');if(!say)return null;
+  const action=SU_ACTIONS.includes(o.action)?o.action:'none',mood=SU_MOODS.includes(o.mood)?o.mood:'calm';return{say,action,mood}}
+async function suaiAsk(n,text,pid){const id=n.sv.idx,now=performance.now();if(SUAI.busy[id])throw suErr('busy');if(now<(SUAI.cd[id]||0))throw suErr('cooldown');
+  SUAI.busy[id]=1;try{const {client}=await suaiClient();const model=SU_MODELS[SU_CFG.model]?SU_CFG.model:'claude-opus-5-5';const hist=SUAI.hist[id]||(SUAI.hist[id]=[]);
+    const user={role:'user',content:`${n.sv.pname||'The player'} says: "${String(text).slice(0,300)}"`};const messages=hist.concat([user]);
+    const p=suaiParams(model,suaiSystem(n,pid),messages);SUAI.lastReq={model,beta:!!p.betas,keys:Object.keys(p)};SUAI.calls++;
+    const resp=model==='claude-opus-5-5'?await client.beta.messages.create(p):await client.messages.create(p);
+    if(!resp||resp.stop_reason==='refusal')throw suErr('refusal');const tb=Array.isArray(resp.content)?resp.content.find(b=>b&&b.type==='text'&&typeof b.text==='string'):null;if(!tb)throw suErr('empty');
+    let o=null;try{o=JSON.parse(tb.text)}catch(e){throw suErr('parse')}o=suaiClean(o);if(!o)throw suErr('parse');
+    hist.push(user,{role:'assistant',content:JSON.stringify(o)});while(hist.length>16)hist.splice(0,2);SUAI.lastErr='';return o}
+  finally{SUAI.busy[id]=0;SUAI.cd[id]=performance.now()+2500}}
+function suaiKind(e){if(!e)return'other';if(e.suCode)return e.suCode;const A=SUAI.stub||SUAI.A;try{if(A&&A.AuthenticationError&&e instanceof A.AuthenticationError)return'auth';if(A&&A.RateLimitError&&e instanceof A.RateLimitError)return'rate';
+    if(A&&A.APIConnectionError&&e instanceof A.APIConnectionError)return'net'}catch(x){}const st=+e.status||0;if(st===401)return'auth';if(st===403)return'perm';if(st===429)return'rate';if(st===400)return'bad';if(st>=500)return'server';return'net'}
+function suaiFail(e){const k=suaiKind(e);if(k!=='busy'&&k!=='cooldown')SUAI.lastErr=k;SU.stats.aiFail++;
+  if(k==='auth'&&!SUAI.hintBad){SUAI.hintBad=true;tip('su_aikey','Live AI: key rejected','The Claude API key was rejected (401). Check it in Pause &rarr; <b>AI survivors</b>. Survivors use their offline replies meanwhile.',true)}
+  else if(k==='nokey'&&!SUAI.hintNoKey){SUAI.hintNoKey=true;tip('su_ainokey','Live AI: no key','Live AI is on but no API key is saved. Add yours in Pause &rarr; <b>AI survivors</b>, or turn Live AI off. Using offline replies.',true)}
+  else if(k==='rate'&&!SUAI.hintRate){SUAI.hintRate=true;feedMsg('Live AI is rate limited — using offline replies for now')}
+  if(SU.el.set&&SU.el.set.classList.contains('on'))suSetRender()}
+
+/* ---------- host AI tick ---------- */
+function suSee(n,t){try{return canSeeT(n,t)}catch(e){return false}}
+function suPickFoe(n,anchor){const s=n.sv,cx=n.x,cz=n.z;let best=null,bs=1e9;const rng=s.owner?30:20;const ax=anchor?anchor.x:cx,az=anchor?anchor.z:cz;
+  const con=(t,d,w)=>{const v=d*w;if(v<bs){bs=v;best=t}};
+  for(const zb of zombies){if(!zb||zb.dead||zb.rm||zb.mirror)continue;const d=dist2(cx,cz,zb.x,zb.z);let r=rng;if(zb.foe===n)r+=15;if(anchor&&dist2(ax,az,zb.x,zb.z)<18)r+=12;if(d<r&&(d<9||suSee(n,zb)))con(zb,d,zb.foe===n?.6:1)}
+  for(const a of animals){if(a.dead)continue;if(a.t==='wolf'||(a.state==='attack'&&(a.foe===n||(anchor&&a.foe===anchor)))){const d=dist2(cx,cz,a.x,a.z);if(d<rng)con(a,d,1)}}
+  for(const h of npcs){if(h===n||h.dead||h.sv&&!h.sv.revealed)continue;const d=dist2(cx,cz,h.x,h.z);if(d>rng+18)continue;const ft=h.foe&&(h.foe===n||h.foe===anchor||(h.foe.sv&&!h.foe.sv.revealed));if(!(ft||d<14||h.rd))continue;if(d<8||suSee(n,h))con(h,d,ft?.7:1)}
+  if(s.grudge&&SU.t<s.grudgeT&&alive(s.grudge)){const d=dist2(cx,cz,s.grudge.x,s.grudge.z);if(d<45&&!safeZone(s.grudge.x,s.grudge.z)&&(d<10||suSee(n,s.grudge)))con(s.grudge,d,.5)}
+  if(s.lastAtt&&SU.t-s.lastAttT<12&&alive(s.lastAtt)&&s.lastAtt.t!=='rplayer'&&s.lastAtt!==P){const d=dist2(cx,cz,s.lastAtt.x,s.lastAtt.z);if(d<40)con(s.lastAtt,d,.5)}
+  return best}
+function suFace(n,t,dt){const a=Math.atan2(t.x-n.x,t.z-n.z);const dy=((a-n.yaw+Math.PI*3)%(Math.PI*2))-Math.PI;n.yaw+=dy*Math.min(1,dt*6)}
+function suFight(n,foe,dt){const s=n.sv,K=KITS[n.kit]||KITS.spear;const d=dist2(n.x,n.z,foe.x,foe.z);n.foe=foe;n.state='chase';const sees=d<7||suSee(n,foe);
+  const want=K.range;s.strT=(s.strT||0)-dt;if(s.strT<=0){s.strT=R(.8,2);s.strD=Math.random()<.5?1:-1}const ang=Math.atan2(foe.x-n.x,foe.z-n.z);let tx=foe.x,tz=foe.z;
+  if(n.kit!=='spear'){const side=ang+Math.PI/2*(s.strD||1);if(d>want+4){tx=n.x+Math.sin(ang)*5+Math.sin(side)*2;tz=n.z+Math.cos(ang)*5+Math.cos(side)*2}else if(d<want-8){tx=n.x-Math.sin(ang)*5+Math.sin(side)*3;tz=n.z-Math.cos(ang)*5+Math.cos(side)*3}else{tx=n.x+Math.sin(side)*3;tz=n.z+Math.cos(side)*3}}
+  moveCreature(n,tx,tz,n.kit==='spear'?(d<1.6?0:6.8):(d>want+4?6.2:3),dt,.4);n.yaw=ang;
+  if(sees){s.aimT-=dt;if(s.aimT<=0&&n.cd<=0){try{npcAttack(n,foe,d)}catch(e){}s.aimT=0}}else s.aimT=Math.max(s.aimT,.35)}
+function suWander(n,dt){const s=n.sv;s.wT-=dt;n.state='wander';n.foe=null;
+  if(!s.wTgt||s.wT<=0||dist2(n.x,n.z,s.wTgt.x,s.wTgt.z)<1.5){const h=s.home||n;if(Math.random()<.45){s.wTgt=null;s.wT=R(3,9)}else{const a=R(0,6.28),r=R(3,isNight()?10:26);const x=h.x+Math.sin(a)*r,z=h.z+Math.cos(a)*r;s.wTgt=groundH(x,z)>.6?{x,z}:null;s.wT=R(8,20)}}
+  if(s.wTgt)moveCreature(n,s.wTgt.x,s.wTgt.z,1.6,dt,.4);else n.speed=0}
+function suOwnerVel(pid,own){if(own===P)return{x:P.vx||0,z:P.vz||0};const v=SU.tvel[pid];return v||{x:0,z:0}}
+function suOutOfSight(n,own){let fx,fz;if(own===P){fx=-Math.sin(P.yaw);fz=-Math.cos(P.yaw)}else{fx=Math.sin(own.yaw||0);fz=Math.cos(own.yaw||0)}
+  const dx=n.x-own.x,dz=n.z-own.z,l=Math.hypot(dx,dz)||1;if((dx*fx+dz*fz)/l<.35)return true;return !los(own.x,(own.y||0)+1.6,own.z,n.x,n.y+1,n.z)}
+function suPlaceNear(n,own,r0,r1){const by=own===P?P.yaw:(own.yaw||0)+Math.PI;const bx=Math.sin(by),bz=Math.cos(by);const oy=own.y||groundH(own.x,own.z);
+  for(let k=0;k<18;k++){const rr=R(r0,r1),sd=R(-3,3);const x=own.x+bx*rr+bz*sd,z=own.z+bz*rr-bx*sd;const g=groundH(x,z);if(!(g>.2))continue;const h=supportH(x,z,Math.max(oy,g)+.3,.35);if(Math.abs(h-oy)>1.4&&Math.abs(h-g)>.1)continue;
+    if(Math.abs(supportH(x,z,h+1.9,.35)-h)>.05)continue;n.x=clamp(x,8,WS-8);n.z=clamp(z,8,WS-8);n.y=h;n.speed=0;n.sv.blockT=0;return true}return false}
+function suTrailPoint(pid,n){const T=SU.trail[pid];if(!T||!T.length)return null;let bi=-1,bd=1e9;for(let i=T.length-1;i>=0;i--){const q=dist2(T[i].x,T[i].z,n.x,n.z);if(q<bd){bd=q;bi=i}}return bi<0||bd>16?null:T[Math.min(T.length-1,bi+3)]}
+function suMove(n,tx,tz,spd,dt){const ox=n.x,oz=n.z;moveCreature(n,tx,tz,spd,dt,.4);const mv=Math.hypot(n.x-ox,n.z-oz);const s=n.sv;if(spd>.5&&mv<spd*dt*.35)s.blockT+=dt;else s.blockT=Math.max(0,s.blockT-dt*2)}
+function suClimb(n,tx,tz,ty){const s=n.sv;if(s.blockT<.6||!(ty>n.y+.7))return;const a=Math.atan2(tx-n.x,tz-n.z);for(const st of [.7,1.1]){const ax=n.x+Math.sin(a)*st,az=n.z+Math.cos(a)*st;const h=supportH(ax,az,n.y+3.3,.35);
+  if(h>n.y+.6&&h<n.y+3.35&&Math.abs(supportH(ax,az,h+1.9,.35)-h)<.05){n.x=ax;n.z=az;n.y=h;s.blockT=0;n.atkT=.7;return}}}
+function suFollow(n,own,dt){const s=n.sv;if(!own){n.speed=0;return}const pid=s.owner;
+  if(own===P&&typeof isDriving==='function'&&isDriving()){if(!s.hidden){s.hidden=true;n.obj.visible=false}n.x=P.x;n.z=P.z;n.y=P.y-30;n.speed=0;return} // rides along (kept below ground so rays and shots never hit it)
+  if(s.hidden){s.hidden=false;n.obj.visible=true;suPlaceNear(n,own,1.5,3.5)}
+  const dd=dist2(n.x,n.z,own.x,own.z),dy=groundH(n.x,n.z)<.1?0:(own.y||0)-n.y; // wading in water is not a height gap
+  s.tpT-=dt;if(s.tpT<=0){s.tpT=.5;const far=dd>60,vfar=dd>140,stuck=s.blockT>5&&dd>8,gap=Math.abs(dy)>2.4&&dd<16&&s.blockT>2.5;if(vfar||((far||stuck||gap)&&suOutOfSight(n,own))){if(suPlaceNear(n,own,3,7))return}}
+  const ov=suOwnerVel(pid,own),spd=Math.hypot(ov.x,ov.z);const face=spd>1?Math.atan2(ov.x,ov.z):(own===P?Math.atan2(-Math.sin(P.yaw),-Math.cos(P.yaw)):(own.yaw||0));
+  const slot=s.slot|0,off=[-.65,.65,0][slot]||0,dist=[2.6,2.6,4.2][slot]||3;const ang=face+Math.PI+off;let tx=own.x+Math.sin(ang)*dist,tz=own.z+Math.cos(ang)*dist,ty=own.y||0;
+  if(s.blockT>.5||Math.abs(dy)>1.1){const c=suTrailPoint(pid,n);if(c&&dist2(c.x,c.z,own.x,own.z)<dd-.5){tx=c.x;tz=c.z;ty=c.y}} // only trail points that lead towards the owner
+  const gd=dist2(n.x,n.z,tx,tz);const want=gd<.8&&Math.abs(dy)<1.1?0:clamp(gd*1.3+spd*.8,1.2,7.2);
+  if(want>0){suMove(n,tx,tz,want,dt);suClimb(n,tx,tz,ty)}else{n.speed=0;s.blockT=0;if(dd<6)suFace(n,own,dt*.3)}}
+function suHold(n,at,dt){if(!at){n.speed=0;return}const d=dist2(n.x,n.z,at.x,at.z);if(d>1.4)suMove(n,at.x,at.z,clamp(d*1.4,1.5,6),dt);else{n.speed=0;n.sv.blockT=0}}
+function suGuard(n,dt){const s=n.sv,g=s.guardAt;if(!g){s.order='follow';return}s.pT=(s.pT||0)-dt;if(!s.pTgt||s.pT<=0||dist2(n.x,n.z,s.pTgt.x,s.pTgt.z)<1.2){const a=R(0,6.28),r=R(2,8);s.pTgt={x:g.x+Math.sin(a)*r,z:g.z+Math.cos(a)*r};s.pT=R(6,14)}
+  suMove(n,s.pTgt.x,s.pTgt.z,1.7,dt)}
+function suGiveTo(pid,inv,who){const L=[];for(const k in inv)if(ITEMS[k]&&inv[k]>0)L.push([k,Math.min(999,inv[k]|0)]);if(!L.length)return;
+  if(pid===suMe()){for(const [k,v] of L)gain(k,v);feedMsg((who||'Your companion')+' handed you what they found')}else sendTo(pid,{k:'su_give',inv:Object.fromEntries(L),who:who||''})}
+function suLoot(n,own,dt){const s=n.sv;const b=s.lootB;if(!b||!S.lootbags.includes(b)||SU.t>s.lootT){s.order='follow';s.lootB=null;return}
+  const d=dist2(n.x,n.z,b.x,b.z);if(d>1.6){suMove(n,b.x,b.z,5.5,dt);return}
+  const inv=b.inv||{};try{world.remove(b.obj)}catch(e){}S.lootbags=S.lootbags.filter(q=>q!==b);if(NET.role&&b.id)netSend({k:'bagTaken',id:b.id});
+  suGiveTo(s.owner,inv,s.pf.first);suLine(n,suPick(n,'loot_done'),'happy',s.owner);s.order='follow';s.lootB=null}
+function suNeutral(n,dt,pls){const s=n.sv;let pl=null,pd=1e9,pid=null;for(const q of pls){const d=dist2(n.x,n.z,q.e.x,q.e.z);if(d<pd){pd=d;pl=q.e;pid=q.id}}
+  const ab=pid&&SU.aimBy[pid];const aimed=!!(ab&&ab.id===n.id&&SU.t-ab.t<.7&&pd<45);const armed=pl?suArmed(pid):false;const crouch=pl===P&&!!P.crouch;
+  let tg=0;if(pl&&pd<18){if(armed)tg=.35+(pd<8?.25:0);if(crouch||!armed)tg*=.3;if(SU.t<s.calmT)tg*=.25;tg-=s.trust/220}if(aimed)tg=1;
+  s.alarm=lerp(s.alarm,clamp(tg,0,1),Math.min(1,dt*(tg>s.alarm?3:.7)));
+  if(s.bandit&&!s.revealed){s.closeT=pl&&pd<7?(s.closeT||0)+dt:0;s.btT=(s.btT||0)-dt;if(s.btT<=0){s.btT=2;if(s.closeT>5&&s.trust<45&&!aimed&&!safeZone(pl.x,pl.z)&&Math.random()<.4){suReveal(n,pid);return}}} // a few seconds of small talk first
+  const wasHu=s.hu;s.hu=false;
+  if(aimed){n.speed=0;suFace(n,pl,dt);s.aimDrain=(s.aimDrain||0)+dt;if(s.aimDrain<8)suTrust(n,-dt*1.6);
+    if(s.pf.pers==='brave'||s.bandit){n.state='camp';n.foe=pl;if(SU.t-(s.lineT.aim||-99)>9){s.lineT.aim=SU.t;suLine(n,suPick(n,'aimback'),'angry',pid)}}
+    else{s.hu=true;n.state='wander';if(SU.t-(s.lineT.aim||-99)>9){s.lineT.aim=SU.t;suLine(n,suPick(n,'handsup'),'scared',pid)}}
+    if(wasHu!==s.hu)SU.flags.dirty=1;return}
+  if(wasHu)SU.flags.dirty=1;s.aimDrain=Math.max(0,(s.aimDrain||0)-dt*.5);n.foe=null;n.state='wander';
+  if(s.fleeT>0){s.fleeT-=dt;const f=s.fleeFrom&&alive(s.fleeFrom)?s.fleeFrom:pl;if(f){const a=Math.atan2(n.x-f.x,n.z-f.z);suMove(n,n.x+Math.sin(a)*8,n.z+Math.cos(a)*8,6.2,dt);return}}
+  if(pl&&pd<16&&s.alarm>.45){n.speed=0;suFace(n,pl,dt);if(SU.t-(s.lineT.wary||-99)>28){s.lineT.wary=SU.t;suLine(n,suPick(n,'wary'),'wary',pid)}return}
+  if(pl&&pd<10&&SU.t-s.greetT>90&&s.alarm<.4){s.greetT=SU.t;const it={main:'greet',has:{},sc:{}};suLine(n,suReply(n,pid,it,{a:'none'}),suMood(n),pid)}
+  else if(pl&&pd<12&&pd>1.5&&s.alarm<.4&&SU.t-s.greetT>9&&SU.t-s.lastTalkT>18&&SU.t-s.openT>(s.openCd||45)&&SU.t-(SU.openG||-99)>12)suOpener(n,pid,pl)
+  if(pl&&(pd<4.5||(SU.t-s.lastTalkT<10&&pd<14))){n.speed=0;suFace(n,pl,dt);return}
+  suWander(n,dt)}
+// survivors start conversations themselves, about what they see and what happened between you
+function suOpener(n,pid,pl){const s=n.sv,F=suFacts(n,pid);const C=[];const add=(k,w)=>{if(k!==s.lastOpen)C.push([k,w])};
+  if(F.red)add('o_red',6);if(pl===P&&P.hp<40&&(s.inv.bandage|0)>0&&s.trust>=20)add('o_hurt',5);if(F.zc&&F.zD<45)add('o_zed',4);
+  if(s.met&&!s.pname&&s.trust>=22)add('o_name',3);if(s.mem.saved&&SU.t-s.mem.savedT<900&&SU.t-s.mem.savedT>30)add('o_saved',3);if(F.gift&&SU.t-s.mem.giftT<900&&SU.t-s.mem.giftT>40)add('o_gift',2);
+  if(F.dusk)add('o_dusk',2);if(F.night&&!F.red)add('o_night',1.5);if(F.rain)add('o_rain',1);if(suArmed(pid))add('o_weapon',1.2);if(F.bag)add('o_bag',1.2);
+  if(s.bandit&&!s.revealed)add('o_bandit',3);if(s.pf.pers==='greedy'&&Object.keys(s.inv).length)add('trade',1.5);add('o_chat',2.2);add('o_rumor',1);
+  let tot=0;for(const c of C)tot+=c[1];let r=Math.random()*tot,k='o_chat';for(const c of C){r-=c[1];if(r<=0){k=c[0];break}}
+  s.openT=SU.t;s.openCd=R(45,100);SU.openG=SU.t;s.lastOpen=k;s.lastTalkT=SU.t;
+  const txt=k==='trade'?suTradeOffer(n):suFill(suPick(n,k),F);if(k==='o_hurt')s.pend={k:'heal',t:SU.t};if(k==='o_name')s.pend={k:'askname',t:SU.t};
+  suLine(n,txt,k==='o_red'?'scared':k==='o_zed'||k==='o_bandit'?'wary':suMood(n),pid)}
+function suBanter(L,pid){const a=L[Math.floor(Math.random()*L.length)],os=L.filter(q=>q!==a),b=os[Math.floor(Math.random()*os.length)];if(!b)return 0;
+  let lines=SU_BANTER_P[a.sv.pf.pers]&&Math.random()<.4?SU_BANTER_P[a.sv.pf.pers]:SU_BANTER[Math.floor(Math.random()*SU_BANTER.length)];if(lines===SU.lastBanter)lines=SU_BANTER[(SU_BANTER.indexOf(lines)+1)%SU_BANTER.length];SU.lastBanter=lines;
+  const F={a:a.sv.pf.first,b:b.sv.pf.first};let at=0;lines.forEach((ln,i)=>{const sp=i%2?b:a;SU.q.push({at:SU.t+at,id:sp.id,txt:suFill(ln,F),pid,face:(i%2?a:b).id});at+=2.4+ln.length*.05});return at}
+function suQueueTick(){if(!SU.q.length)return;SU.q.sort((x,y)=>x.at-y.at);while(SU.q.length&&SU.t>=SU.q[0].at){const q=SU.q.shift();const n=suById(q.id);if(!n||n.sv.downed||n.sv.foe)continue;
+  const f=suById(q.face);if(f&&dist2(n.x,n.z,f.x,f.z)<12)n.yaw=Math.atan2(f.x-n.x,f.z-n.z);suLine(n,q.txt,q.mood||suMood(n),q.pid)}}
+function suThink(n,dt,pls){const s=n.sv;n.cd-=dt;if(n.reload>0){n.reload-=dt;if(n.reload<=0)n.ammo=6}if(s.moodT>0)s.moodT-=dt;
+  if(s.downed){s.downT-=dt;n.speed=0;n.state='wander';n.foe=null;if(s.downT<=0)suBleedOut(n);return}
+  if(n.hp<100&&SU.t-s.hitT>8)n.hp=Math.min(100,n.hp+dt*1.2);
+  if(n.hp<55&&(s.inv.bandage|0)>0&&SU.t-s.hitT>3&&SU.t>s.healT){s.inv.bandage--;n.hp=Math.min(100,n.hp+35);s.healT=SU.t+6;n.atkT=1;if(s.owner&&Math.random()<.5)suLine(n,'Patching up, give me a second.','calm',s.owner)}
+  let own=s.owner?suPlayerEnt(s.owner):null;if(s.owner&&!own){const r=remotes[s.owner];if(s.owner!==suMe()&&!r){suDismiss(n)}}
+  if(own&&own===P&&!P.alive)own=null;
+  const anchor=s.order==='guard'?s.guardAt:s.order==='wait'?s.waitAt:own;
+  s.scanT-=dt;if(s.scanT<=0){s.scanT=R(.3,.5);s.foe=suPickFoe(n,anchor)}let foe=s.foe&&alive(s.foe)?s.foe:null;if(!foe)s.foe=null;
+  if(s.revealed){if(!foe||foe.sv){let b=null,bd=55;for(const q of pls){if(safeZone(q.e.x,q.e.z))continue;const d=dist2(n.x,n.z,q.e.x,q.e.z);if(d<bd&&(d<12||suSee(n,q.e))){bd=d;b=q.e}}if(b)foe=b}
+    if(foe){if(n.hp<25&&s.pf.pers!=='brave'){const a=Math.atan2(n.x-foe.x,n.z-foe.z);suMove(n,n.x+Math.sin(a)*8,n.z+Math.cos(a)*8,6.5,dt);n.state='wander'}else suFight(n,foe,dt)}else suWander(n,dt);return}
+  if(s.grudge&&SU.t>=s.grudgeT){s.grudge=null;n.friendly=true}
+  let ord=s.owner?s.order:null;
+  if(ord==='retreat'){s.retreatT-=dt;n.foe=null;n.state='wander';if(own)suFollow(n,own,dt);if(s.retreatT<=0)s.order='follow';return}
+  if(ord==='attack'){const t=s.tgt;if(t&&alive(t)&&SU.t<s.tgtT){suFight(n,t,dt);return}s.order=s.prevOrder&&s.prevOrder!=='attack'?s.prevOrder:'follow';s.tgt=null;ord=s.order}
+  if(!ord&&s.tgt&&alive(s.tgt)&&SU.t<s.tgtT){suFight(n,s.tgt,dt);return}
+  if(foe){const fd=anchor?dist2(foe.x,foe.z,anchor.x,anchor.z):0;if(!(ord==='wait'&&fd>22)&&!(n.hp<30&&!ord&&s.pf.pers!=='brave')){suFight(n,foe,dt);return}
+    if(!ord&&n.hp<30){s.fleeT=4;s.fleeFrom=foe}}
+  n.state='wander';n.foe=null;
+  if(ord==='follow')suFollow(n,own,dt);else if(ord==='wait')suHold(n,s.waitAt,dt);else if(ord==='guard')suGuard(n,dt);else if(ord==='loot')suLoot(n,own,dt);
+  else suNeutral(n,dt,pls);
+  if(s.bandit&&!s.revealed&&s.owner&&own){s.btT=(s.btT||0)-dt;if(s.btT<=0){s.btT=4;if(s.trust<45&&dist2(n.x,n.z,own.x,own.z)<8&&!safeZone(own.x,own.z)&&Math.random()<.25)suReveal(n,s.owner)}}}
+function suTrails(pls,dt){for(const q of pls){const T=SU.trail[q.id]||(SU.trail[q.id]=[]);let l=T[T.length-1];if(l&&dist2(l.x,l.z,q.e.x,q.e.z)>8){T.length=0;l=null} // teleport / respawn / vehicle: the old path is uselessif(!l||dist2(l.x,l.z,q.e.x,q.e.z)>1.1||Math.abs(l.y-(q.e.y||0))>.6){T.push({x:q.e.x,y:q.e.y||0,z:q.e.z});if(T.length>90)T.shift()}
+  if(q.e!==P){const p=SU.tvel['_'+q.id];if(p&&dt>0){SU.tvel[q.id]={x:(q.e.x-p.x)/dt,z:(q.e.z-p.z)/dt}}SU.tvel['_'+q.id]={x:q.e.x,z:q.e.z}}}}
+function suHostTick(dt){if(!S||!P||!suHost()||!(dt>0))return;SU.t+=dt;const pls=suPlayers();suTrails(pls,dt);
+  for(const n of npcs){if(!n.sv||n.dead)continue;const s=n.sv;let near=1e9;for(const q of pls){const d=dist2(n.x,n.z,q.e.x,q.e.z);if(d<near)near=d}
+    const far=near>170&&!s.owner;s.acc+=dt;if(far&&s.acc<1)continue;const dd=Math.min(far?1.2:.1,s.acc);s.acc=0;
+    try{suThink(n,dd,pls)}catch(e){if(!SU.err){SU.err=1;console.warn('survivors: think',e)}}
+    if(s.hidden)continue;if(far){n.obj.position.set(n.x,n.y,n.z);n.speed=0}else animateNpc(n,dt)}
+  suPendingComps();suComments(dt);suQueueTick();
+  SU.stT-=dt;if(NET.role==='host'&&(SU.stT<=0||(SU.flags.dirty&&SU.stT<.75))){SU.stT=1.5;SU.flags.dirty=0;suSendState()}}
+function suPendingComps(){if(!SU.pendComp.length)return;const keep=[];for(const pc of SU.pendComp){const own=suPlayerEnt(pc.pid);if(!own){if(SU.t-(pc.t0=pc.t0||SU.t)<60)keep.push(pc);continue}
+    for(const c of pc.list){if(!c||!isFinite(c.idx))continue;if(suCompsOf(pc.pid).length>=SU_MAXC)break;const ex=suAll().find(q=>q.sv.idx===(c.idx|0));if(ex){if(ex.sv.owner&&ex.sv.owner!==pc.pid)continue;suRemoveNpc(ex)}
+      const n=suSpawn(c.idx|0,own.x+R(-3,3),own.z+R(-3,3),{kit:KITS[c.kit]?c.kit:null,trust:c.trust,met:1,inv:c.inv,hp:c.hp,bandit:!!c.bandit,mm:c.mm});if(!n)continue;if(!suPlaceNear(n,own,2,5)){n.y=supportH(n.x,n.z,(own.y||0)+.5,.4)}
+      suRecruit(n,pc.pid);n.sv.gifts=c.gifts|0;if(c.order==='wait'||c.order==='guard')n.sv.order='follow'}
+    if(SU.nextIdx<=Math.max(...pc.list.map(c=>c.idx|0)))SU.nextIdx=Math.max(...pc.list.map(c=>c.idx|0))+1}SU.pendComp=keep}
+function suComments(dt){SU.cmtAcc=(SU.cmtAcc||0)+dt;if(SU.cmtAcc<1)return;SU.cmtAcc=0;const byOwner={};for(const n of suAll())if(n.sv.owner&&!n.sv.downed)(byOwner[n.sv.owner]||(byOwner[n.sv.owner]=[])).push(n);
+  const day=Math.floor(S.time/S.dayLen),p=dayP(),red=!!(typeof EV!=='undefined'&&EV&&EV.red),rain=!!S.raining;
+  for(const pid in byOwner){const L=byOwner[pid],own=suPlayerEnt(pid);if(!own)continue;const say=(key,force)=>{if(!force&&SU.t-(SU.cmt[pid]||-99)<12)return false;const n=L[Math.floor(Math.random()*L.length)];
+      SU.cmt[pid]=SU.t;suLine(n,suFill(suPick(n,key),suFacts(n,pid)),key==='c_red'?'scared':key==='c_dawn'?'happy':'calm',pid);return true};
+    const fk='n'+pid;if(p>.6&&p<.66&&SU.flags[fk]!==day){SU.flags[fk]=day;say('c_night',true);continue}
+    if(red&&!SU.flags['r'+pid]){SU.flags['r'+pid]=1;say('c_red',true);continue}if(!red&&SU.flags['r'+pid]){SU.flags['r'+pid]=0;say('c_dawn',true);continue}
+    if(rain&&!SU.flags['w'+pid]){SU.flags['w'+pid]=1;if(Math.random()<.6)say('c_rain');continue}if(!rain)SU.flags['w'+pid]=0;
+    if(own===P&&P.hp<30&&SU.t-(SU.flags['h'+pid]||-99)>60){SU.flags['h'+pid]=SU.t;say('c_lowhp',true);continue}
+    let zn=null;for(const n of L)if(n.sv.foe&&n.sv.foe.t==='z'){zn=n;break}if(zn&&SU.t-(SU.flags['z'+pid]||-99)>45){SU.flags['z'+pid]=SU.t;SU.cmt[pid]=SU.t;suLine(zn,suFill(suPick(zn,'c_zed'),suFacts(zn,pid)),'wary',pid);continue}
+    if(SU.t-(SU.flags['b'+pid]||-99)>150&&!L.some(n=>n.sv.foe||n.sv.order==='loot')){let bb=null;for(const b of S.lootbags)if(dist2(b.x,b.z,own.x,own.z)<22){bb=b;break}
+      if(bb){SU.flags['b'+pid]=SU.t;SU.cmt[pid]=SU.t;const n=L[0];n.sv.pend={k:'loot',t:SU.t};suLine(n,suFill(suPick(n,'c_bag'),{bagDir:suDir(n.x,n.z,bb.x,bb.z)}),'calm',pid);continue}}
+    if(own===P&&P.cal<90&&SU.t-(SU.flags['f'+pid]||-999)>420){SU.flags['f'+pid]=SU.t;if(say('c_hungry'))continue}
+    if(own===P&&P.hyd<45&&SU.t-(SU.flags['d'+pid]||-999)>420){SU.flags['d'+pid]=SU.t;if(say('c_thirsty'))continue}
+    if(L.length>=2&&!L.some(n=>n.sv.foe)&&SU.t-(SU.cmt[pid]||-99)>8&&SU.t-(SU.flags['k'+pid]||0)>(SU.flags['kd'+pid]||(SU.flags['kd'+pid]=R(60,140)))){SU.flags['k'+pid]=SU.t;SU.flags['kd'+pid]=R(100,220);SU.cmt[pid]=SU.t+suBanter(L,pid);continue}
+    for(const q of (typeof POIS!=='undefined'?POIS:[])){if(!q||!q.r||dist2(own.x,own.z,q.x,q.z)>q.r)continue;const k='p'+pid+q.id;if(SU.t-(SU.flags[k]||-999)>600){SU.flags[k]=SU.t;say('c_poi')}break}
+    if(SU.t-(SU.flags['i'+pid]||0)>R(140,260)){SU.flags['i'+pid]=SU.t;if(!L.some(n=>n.sv.foe))say('c_idle')}}}
+
+/* ---------- network ---------- */
+function suSendState(){const L=[];for(const n of suAll()){const s=n.sv;const fl=(s.met?1:0)|(s.revealed?2:0)|(s.hu?4:0)|(s.downed?8:0)|(s.alarm>.45?16:0);
+  L.push([n.id,s.idx,Math.round(s.trust),fl,s.owner?s.order||'follow':'',s.owner||'',suMood(n),Math.ceil(s.downT||0),s.slot|0])}netBroadcast({k:'su_st',l:L})}
+function suApplyState(n,e){const s=n.sv;if(!s||!e)return;s.trust=+e[2]||0;const fl=e[3]|0;s.met=!!(fl&1);s.revealed=!!(fl&2);s.hu=!!(fl&4);s.downed=!!(fl&8);s.alarm=fl&16?.6:0;
+  s.order=e[4]||null;s.owner=e[5]||null;if(!(s.moodT>0))s.mood=e[6]||'calm';s.downT=+e[7]||0;s.slot=e[8]|0;n.friendly=!s.revealed;if(s.revealed)n.team='bandit'}
+onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='su_'||!S)return;const from=m.from;
+  switch(m.k){
+    case'su_st':if(NET.role==='client'&&Array.isArray(m.l)){SU.cst={};for(const e of m.l)if(Array.isArray(e)){SU.cst[e[0]]=e;const n=suById(e[0]);if(n)suApplyState(n,e)}}break;
+    case'su_rep':if(NET.role==='client'){const n=suById(m.id);if(n&&typeof m.txt==='string'){const t=suClip(m.txt);if(SU_MOODS.includes(m.mood)){n.sv.mood=m.mood;n.sv.moodT=15}suShowLine(n,t,m.mood,m.to)}}break;
+    case'su_give':if(NET.role==='client'&&m.inv&&typeof m.inv==='object'){for(const k in m.inv)if(ITEMS[k]){const v=clamp(m.inv[k]|0,0,999);if(v>0)gain(k,v)}feedMsg((suClip(m.who)||'Your companion')+' handed you what they found')}break;
+    case'su_heal':if(NET.role==='client'&&P&&P.alive){P.hp=Math.min(100,P.hp+clamp(+m.hp||0,0,40));P.bleed=0}break;
+    case'su_trade':if(NET.role==='client'&&m.give&&m.want&&ITEMS[m.give.id]&&ITEMS[m.want.id]){const wn=clamp(m.want.n|0,1,200),gn=clamp(m.give.n|0,1,200);if(has(m.want.id,wn)){take(m.want.id,wn);gain(m.give.id,gn)}else feedMsg('You do not have '+wn+' '+ITEMS[m.want.id].n)}break;
+    case'su_say':if(NET.role==='host'&&typeof m.txt==='string'&&Array.isArray(m.ids)){const ids=m.ids.filter(x=>typeof x==='string').slice(0,6);let gift=null;if(m.gift&&typeof m.gift==='object'&&ITEMS[m.gift.id])gift={id:m.gift.id,n:clamp(m.gift.n|0,1,20)};
+      const ai=m.ai&&typeof m.ai==='object'?suaiClean(m.ai):null;suHandle(from,m.txt,ids,{tg:typeof m.tg==='string'?m.tg:'',gift,ai})}break;
+    case'su_note':if(NET.role==='client'&&typeof m.txt==='string')suNote(suClip(m.txt).slice(0,120),!!m.good);break;
+    case'su_ev':if(NET.role==='client'&&m.ev&&typeof m.ev==='object'&&typeof m.ev.type==='string'){const ev={};for(const k of ['type','id','idx','name','by','t','owner','byName'])if(m.ev[k]!==undefined&&(m.ev[k]===null||typeof m.ev[k]!=='object'))ev[k]=m.ev[k];ev.remote=true;
+      if(ev.type==='killed'){SU.reg.unshift({id:ev.id,name:String(ev.name||''),trust:0,companion:false,owner:null,alive:false,hostile:false});if(SU.reg.length>40)SU.reg.length=40}runHook('survivorEvent',ev)}break;
+    case'su_aim':if(NET.role==='host'&&typeof m.id==='string')SU.aimBy[from]={id:m.id,t:SU.t};break;
+    case'su_rev':if(NET.role==='host'){const n=suById(m.id);const r=remotes[from];if(n&&r&&dist2(n.x,n.z,r.x,r.z)<5)suRevive(n)}break;
+    case'su_comp':if(NET.role==='host'&&Array.isArray(m.list))SU.pendComp.push({pid:from,list:m.list.slice(0,SU_MAXC).filter(c=>c&&typeof c==='object')});break}});
+if(typeof removePeer==='function'){const _rp=removePeer;removePeer=function(id){try{if(NET.role==='host')for(const n of suAll())if(n.sv.owner===id)suRemoveNpc(n);delete SU.trail[id]}catch(e){}return _rp.apply(this,arguments)}}
+onHook('clientTick',dt=>{if(!S||!(dt>0))return;SU.t+=dt;for(const n of npcs){if(!n.sv||n.dead)continue;const e=SU.cst[n.id];if(e&&e!==n.sv._st){n.sv._st=e;suApplyState(n,e)}}
+  if(SU.pendSend&&NET.host&&NET.host.open&&P){hostSend({k:'su_comp',list:SU.pendSend});SU.pendSend=null}});
+
+/* ---------- local tick: aim / look detection, revive hold ---------- */
+function suLocalTick(dt){if(!S||!P)return;SU.aimT-=dt;if(SU.aimT<=0){SU.aimT=.15;let look=null,lt=40;
+    try{const {o,d}=aimRay();for(const n of suAll()){if(Math.abs(n.x-o.x)>46||Math.abs(n.z-o.z)>46)continue;const t=rayCyl(o,d,n.x,n.z,.45,n.y,n.y+1.9,lt);if(t!==null&&t<lt){lt=t;look=n}}
+      if(look&&lt>3&&!los(o.x,o.y,o.z,look.x,look.y+1.3,look.z))look=null}catch(e){look=null}
+    SU.lookId=look?look.id:null;const id=P.alive&&P.hot?P.hot[P.sel]:null,it=id&&ITEMS[id];
+    const aimed=look&&it&&((it.ranged&&lt<45)||(suIsWeapon(id)&&lt<6&&(typeof wpRMB==='function'?wpRMB():false)))?look.id:null;SU.aimLocal=aimed;
+    if(aimed){if(suHost())SU.aimBy[suMe()]={id:aimed,t:SU.t};else if(performance.now()-SU.aimSentT>300){SU.aimSentT=performance.now();hostSend({k:'su_aim',id:aimed})}}}
+  const rv=SU.rev;if(rv){const n=suById(rv.id);if(!n||!n.sv.downed||!keys.e||!P.alive||dist2(n.x,n.z,P.x,P.z)>3.2){SU.rev=null}else{rv.t+=dt;if(rv.t>=2.5){SU.rev=null;if(suHost())suRevive(n);else hostSend({k:'su_rev',id:n.id})}}}
+  if(SU.talk){const n=suById(SU.talk.id);if(!n||dist2(n.x,n.z,P.x,P.z)>7||!P.alive||n.sv.revealed)suCloseTalk()}}
+onHook('playerTick',suLocalTick);
+onHook('worldTick',suHostTick);
+
+/* ---------- speech recognition (hold Y) ---------- */
+function suSR(){try{return window.SpeechRecognition||window.webkitSpeechRecognition||null}catch(e){return null}}
+function suSttMode(){if(!NET.role)return true;try{if(typeof VC==='undefined'||!VC.cfg||!VC.cfg.on)return true;return VC.cfg.mode==='ptt'}catch(e){return true}}
+function suTyping(e){const t=e&&e.target;if(!t)return false;const n=(t.tagName||'').toUpperCase();return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||!!t.isContentEditable}
+function suSttStart(){if(SU.rec)return;const SR=suSR();if(typeof SR!=='function'){if(!SU.sttTip){SU.sttTip=true;tip('su_stt','Voice talk not supported here','This browser has no speech recognition (Chrome and Edge have it). You can still talk to survivors by typing: press <b>Enter</b>.',true)}return}
+  let r=null;try{r=new SR()}catch(e){r=null}if(!r)return;try{r.lang=(navigator&&navigator.language)||'en-US';r.interimResults=true;r.continuous=true;r.maxAlternatives=1}catch(e){}
+  SU.recFinal='';SU.recInt='';SU.rec=r;SU.recHeld=true;
+  r.onresult=ev=>{try{let int='';for(let i=ev.resultIndex;i<ev.results.length;i++){const res=ev.results[i];if(res.isFinal)SU.recFinal+=res[0].transcript+' ';else int+=res[0].transcript}SU.recInt=int;suMicRender()}catch(e){}};
+  r.onerror=ev=>{const er=ev&&ev.error;if(er==='not-allowed'||er==='service-not-allowed')tip('su_mic','Microphone blocked','Allow microphone access for this page to talk to survivors by voice (hold <b>Y</b>). Typing works too: press <b>Enter</b>.',true)};
+  r.onend=()=>{const txt=(SU.recFinal.trim()||SU.recInt.trim());SU.rec=null;SU.recHeld=false;SU.recFinal='';SU.recInt='';suMicRender();if(txt)suSay(txt,'voice')};
+  try{r.start()}catch(e){SU.rec=null}suMicRender()}
+function suSttStop(){SU.recHeld=false;if(SU.rec)try{SU.rec.stop()}catch(e){SU.rec=null}suMicRender()}
+addEventListener('keydown',e=>{if(!e||typeof e.key!=='string'||e.key.toLowerCase()!=='y'||e.repeat)return;if(suTyping(e)||!S||!inGame()||anyOpen()||!P||!P.alive)return;
+  if(!SU_CFG.stt||!suSttMode()||!suNear(P.x,P.z,30))return;suSttStart()},true);
+addEventListener('keyup',e=>{if(e&&typeof e.key==='string'&&e.key.toLowerCase()==='y'&&SU.rec)suSttStop()},true);
+addEventListener('blur',()=>{if(SU.rec)suSttStop()});
+if(typeof vcToast==='function'){const _vt=vcToast;vcToast=function(t){try{if(!NET.role&&SU_CFG.stt&&/online games/i.test(String(t))&&P&&suNear(P.x,P.z,30))return}catch(e){}return _vt.apply(this,arguments)}}
+
+/* ---------- chat box: Enter in solo too; every typed line also reaches nearby survivors ---------- */
+addEventListener('keydown',e=>{if(e.key!=='Enter'||NET.role||suTyping(e)||!S||!inGame()||anyOpen()||!P||!P.alive)return;e.preventDefault();try{const el=$('#chat');el.placeholder='Talk to nearby survivors… (Enter to send, Esc to cancel)';openChat()}catch(x){}});
+try{$('#chat').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const v=String(e.target.value||'').trim();if(v&&S&&P)setTimeout(()=>{try{suSay(v,'text')}catch(x){console.warn('survivors: say',x)}},0)},true)}catch(e){} // after the chat line itself is shown
+
+/* ---------- interaction: E talk panel / hold E revive ---------- */
+INTERACT_EXT.push(a=>{if(a&&a.kind==='npc'&&a.e&&a.e.sv&&!a.e.sv.revealed&&a.e.friendly)return{kind:a.e.sv.downed?'su_rev':'su_talk',e:a.e};return null});
+PROMPTS.su_talk='Talk';PROMPTS.su_rev='Hold to revive';
+INTERACT_DO.su_talk=t=>suOpenTalk(t.e);INTERACT_DO.su_rev=t=>{SU.rev={id:t.e.id,t:0}};
+INFO.survivor={k:'Survivor',t:'Survivor',d:'A neutral survivor. Talk with <b>Enter</b> (type) or hold <b>Y</b> (voice), or press <b>E</b> up close. Say "friendly friendly" if they look nervous.',rows:[['Trust','Grows with friendly talk, gifts (food most of all) and saving them from the infected'],['Careful','Pointing a weapon makes them raise their hands; attacking them makes enemies. Some are bandits.']],g:'survivors'};
+INFO.su_talk={k:'Survivor',t:'Talk',d:'Open the talk panel: pick a line with the number keys, give the item in your hand, or give orders to your companion.',rows:[['Keys','1–9 pick · 0 give/close · Esc close']],g:'survivors'};
+INFO.su_rev={k:'Companion',t:'Downed companion',d:'Hold <b>E</b> for 2.5 s to get them back on their feet before they bleed out.',rows:[],g:'survivors'};
+
+/* ---------- UI: styles ---------- */
+const SU_CSS=`
+#suDlg{position:absolute;left:50%;bottom:118px;transform:translate(-50%,14px);width:min(660px,92vw);display:flex;gap:14px;padding:12px 16px 12px 12px;background:linear-gradient(180deg,rgba(22,21,18,.95),rgba(30,28,24,.95));border-left:3px solid #9fe08a;box-shadow:0 8px 30px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;font-family:'Roboto Condensed',Arial,sans-serif;color:#e8e2d4;z-index:6}
+#suDlg.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+#suDlg .pt{flex:0 0 84px;height:84px;border:1px solid rgba(255,255,255,.18);overflow:hidden;background:#111}#suDlg .pt img{width:84px;height:84px;display:block}
+#suDlg .bd{flex:1;min-width:0}#suDlg .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:3px}
+#suDlg .nm{font-weight:700;font-size:15px;letter-spacing:.06em;text-transform:uppercase}#suDlg .rl{font-size:12px;color:#9a9488}
+#suDlg .tr{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:11px;letter-spacing:.12em;color:#9a9488}#suDlg .tr i{display:block;width:90px;height:5px;background:rgba(255,255,255,.12);position:relative}#suDlg .tr i b{position:absolute;left:0;top:0;bottom:0;background:#9fe08a}
+#suDlg .tx{font-size:16px;line-height:1.35;min-height:22px;color:#f0e8d8}#suDlg .tx.th{color:#8a857a;font-style:italic}
+#suDlg .op{display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;margin-top:8px}
+#suDlg .op button{all:unset;cursor:pointer;display:flex;gap:8px;align-items:center;padding:4px 8px;background:rgba(255,255,255,.06);font-size:14px;border-left:2px solid transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#suDlg .op button:hover{background:rgba(159,224,138,.14);border-left-color:#9fe08a}#suDlg .op kbd{font:700 12px 'Roboto Condensed',Arial;background:#9fe08a;color:#1b1a17;padding:1px 6px}
+#suDlg .ht{margin-top:6px;font-size:11px;color:#8a857a;letter-spacing:.05em}
+#suTags{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:2}
+.suTag{position:absolute;transform:translate(-50%,-100%);text-align:center;font-family:'Roboto Condensed',Arial,sans-serif;white-space:nowrap}
+.suTag .n{font-size:12px;font-weight:700;letter-spacing:.05em;color:#e8e2d4;text-shadow:0 1px 3px #000,0 0 2px #000}.suTag .n i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:4px;vertical-align:1px;background:#9fe08a}
+.suTag .n em{font-style:normal;color:#7fc8ff;margin-left:4px}.suTag .n.bad{color:#ff8a6a}
+.suTag .b{display:none;max-width:260px;white-space:normal;margin:0 auto 4px;padding:5px 9px;background:rgba(245,240,228,.94);color:#1d1b17;font-size:14px;line-height:1.25;border-radius:9px;position:relative;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.suTag .b:after{content:'';position:absolute;left:50%;bottom:-6px;margin-left:-6px;border:6px solid transparent;border-bottom:0;border-top-color:rgba(245,240,228,.94)}
+.suTag .f{position:absolute;left:50%;bottom:100%;transform:translateX(-50%);font-size:14px;font-weight:700;letter-spacing:.04em;text-shadow:0 1px 3px #000,0 0 2px #000;white-space:nowrap;animation:suUp 1.9s ease-out forwards}
+.suTag .f.up{color:#8ff07a}.suTag .f.dn{color:#ff7a5a}@keyframes suUp{0%{opacity:0;transform:translate(-50%,6px)}15%{opacity:1}100%{opacity:0;transform:translate(-50%,-34px)}}
+#suDlg .tr em{font-style:normal;color:#e8e2d4;min-width:18px}#suDlg .tr.pulse i{box-shadow:0 0 8px #9fe08a}#suDlg .rd{color:#9fe08a;font-size:11px;letter-spacing:.1em;margin-left:6px}
+.suTag .b.on{display:block}.suTag .b.angry{background:rgba(255,214,200,.95)}.suTag .b.scared{background:rgba(255,240,190,.95)}.suTag .b.th{color:#6a665c;font-style:italic}
+#suParty{position:absolute;left:16px;top:36%;width:190px;font-family:'Roboto Condensed',Arial,sans-serif;color:#e8e2d4;z-index:3;display:none}
+#suParty .h{font-size:10.5px;letter-spacing:.22em;color:#9fe08a;margin-bottom:3px;text-shadow:0 1px 2px #000}
+#suParty .r{background:rgba(20,20,18,.72);border-left:3px solid #9fe08a;padding:4px 8px 5px;margin-bottom:3px}#suParty .r.dn{border-left-color:#ff6a4a}
+#suParty .r .a{display:flex;justify-content:space-between;font-size:13px;font-weight:700}#suParty .r .a span{font-weight:400;font-size:11px;letter-spacing:.08em;color:#9fc6e8;text-transform:uppercase}#suParty .r.dn .a span{color:#ff8a6a}
+#suParty .r .hp{height:4px;background:rgba(255,255,255,.14);margin-top:3px}#suParty .r .hp i{display:block;height:100%}
+#suMic{position:absolute;left:50%;bottom:170px;transform:translateX(-50%);background:rgba(16,22,28,.9);border-left:3px solid #ff6a5a;padding:6px 14px;font:14px 'Roboto Condensed',Arial,sans-serif;color:#e8e2d4;display:none;z-index:6;max-width:70vw}
+#suMic b{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff6a5a;margin-right:8px;animation:suPulse .8s ease-in-out infinite alternate}@keyframes suPulse{from{opacity:.35}to{opacity:1}}
+#suRev{position:absolute;left:50%;top:calc(50% + 64px);transform:translateX(-50%);min-width:170px;background:rgba(20,20,18,.78);padding:5px 10px 6px;font:700 12.5px 'Roboto Condensed',Arial;color:#e8e2d4;text-align:center;display:none}#suRev i{display:block;height:4px;margin-top:5px;background:#9fe08a;width:0}
+#suSet{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;font-family:'Roboto Condensed',Arial,sans-serif;color:#e8e2d4}
+#suSet.on{display:flex}#suSet .w{width:min(560px,94vw);max-height:90vh;overflow:auto;background:linear-gradient(180deg,#24221d,#1b1a16);border:1px solid rgba(255,255,255,.12);box-shadow:0 20px 60px rgba(0,0,0,.6);padding:16px 20px}
+#suSet h2{margin:0 0 4px;font-size:20px;letter-spacing:.18em}#suSet h3{margin:14px 0 6px;font-size:12px;letter-spacing:.2em;color:#9fe08a}
+#suSet label.c{display:flex;gap:10px;align-items:flex-start;margin:6px 0;font-size:14px;cursor:pointer}#suSet label.c input{margin-top:3px}#suSet small{color:#9a9488;display:block;font-size:12px}
+#suSet .row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}#suSet select,#suSet input[type=password]{background:#111;color:#e8e2d4;border:1px solid #555;padding:6px 8px;font:14px 'Roboto Condensed',Arial}#suSet input[type=password]{flex:1;min-width:200px}
+#suSet button{all:unset;cursor:pointer;padding:6px 12px;background:rgba(255,255,255,.08);font-size:13px;letter-spacing:.06em}#suSet button.p{background:#9fe08a;color:#1b1a17;font-weight:700}#suSet button.d{background:rgba(224,98,77,.25)}
+#suSet .note{font-size:12.5px;line-height:1.45;color:#c8c0b0;background:rgba(255,255,255,.04);border-left:3px solid #d8b24a;padding:8px 10px;margin:8px 0}
+#suSet .st{font-size:12px;color:#9fc6e8;margin-top:4px}#suSet .ft{display:flex;justify-content:flex-end;margin-top:12px}`;
+function suMkUI(){if(SU.el.built)return;SU.el.built=1;try{const st=document.createElement('style');st.textContent=SU_CSS;document.head.appendChild(st);const hud=$('#hud')||document.body;
+  const mk=(id,html,par)=>{const e=document.createElement('div');e.id=id;e.innerHTML=html;(par||hud).appendChild(e);return e};
+  SU.el.dlg=mk('suDlg','<div class="pt"><img alt=""></div><div class="bd"><div class="hd"><span class="nm"></span><span class="rl"></span><span class="tr">TRUST <em></em><i><b></b></i></span></div><div class="tx"></div><div class="op"></div><div class="ht">1–9 choose · 0 give the item in your hand · Enter type · Esc close</div></div>');
+  SU.el.tags=mk('suTags','');SU.el.party=mk('suParty','<div class="h">COMPANIONS</div><div class="L"></div>');SU.el.mic=mk('suMic','<b></b><span></span>');SU.el.rev=mk('suRev','<span></span><i></i>');
+  SU.el.set=mk('suSet','<div class="w"></div>',document.body);
+  SU.el.set.addEventListener('mousedown',e=>{if(e.target===SU.el.set)suCloseSettings()});SU.el.set.addEventListener('keydown',e=>{if(e.key==='Escape')suCloseSettings();e.stopPropagation()});SU.el.set.addEventListener('click',e=>e.stopPropagation());
+  SU.el.dlg.querySelector('.op').addEventListener('click',e=>{const b=e.target.closest?e.target.closest('button'):null;if(b&&b.dataset)suTalkPick(+b.dataset.i)});
+  }catch(e){console.warn('survivors: ui',e)}}
+
+/* ---------- portraits ---------- */
+function suPortrait(pf){if(SU.port[pf.idx])return SU.port[pf.idx];let url='';try{const c=document.createElement('canvas');c.width=c.height=84;const g=c.getContext('2d');const L=pf.look;
+  g.fillStyle='#22262a';g.fillRect(0,0,84,84);g.fillStyle='#2c3238';g.fillRect(0,56,84,28);
+  g.fillStyle=L.shirt;g.beginPath();g.moveTo(10,84);g.quadraticCurveTo(14,58,42,56);g.quadraticCurveTo(70,58,74,84);g.fill();if(L.backpack){g.fillStyle=L.backpack;g.fillRect(8,64,10,20);g.fillRect(66,64,10,20)}
+  g.fillStyle=L.skin;g.fillRect(36,46,12,12);g.beginPath();g.ellipse(42,36,15,18,0,0,Math.PI*2);g.fill();
+  g.fillStyle=L.hair;g.beginPath();g.ellipse(42,24,16,9,0,Math.PI,0);g.fill();g.fillRect(26,22,4,12);g.fillRect(54,22,4,12);
+  if(L.hat){g.fillStyle=L.hat;g.fillRect(24,16,36,8);g.fillRect(28,8,28,10)}
+  g.fillStyle='#1a1a1a';g.fillRect(35,35,4,3);g.fillRect(46,35,4,3);g.fillStyle='rgba(0,0,0,.35)';g.fillRect(38,46,9,2);url=c.toDataURL()}catch(e){url=''}return SU.port[pf.idx]=url}
+
+/* ---------- talk panel ---------- */
+function suTalkOpts(n){const mine=n.sv.owner===suMe();const sel=P&&P.hot?P.hot[P.sel]:null;const gl=sel&&ITEMS[sel]&&suGiftable(sel)?'Give: '+ITEMS[sel].n:'';
+  if(mine)return[['Follow me.'],['Wait here.'],['Guard the base.'],['Attack that!',{attack:1}],['Fall back!'],['Grab the loot.'],['Patch me up.'],['TYPE'],['You are free to go home.'],gl?['GIVE',gl]:null];
+  return[['Friendly friendly!'],['Who are you?'],['Anything dangerous around here?'],['Want to team up?'],['Want to trade?'],['Where is safe around here?'],['Where can I find loot?'],['TYPE'],['Goodbye.'],gl?['GIVE',gl]:null]}
+function suOpenTalk(n){if(!n||!n.sv)return;try{if(typeof SY!=='undefined'&&SY.dlg&&SY.dlg.choice)return}catch(e){}suMkUI();SU.talk={id:n.id,dirty:1};suTalkRender();SU.el.dlg.classList.add('on');
+  if(!n.sv.lastSaid&&SU.t-n.sv.greetT>20){/* first contact: they greet you */ if(suHost()){n.sv.greetT=SU.t;suLine(n,suReply(n,suMe(),{main:'greet',has:{},sc:{}},{a:'none'}),suMood(n),suMe())}}}
+function suCloseTalk(){SU.talk=null;if(SU.el.dlg)SU.el.dlg.classList.remove('on')}
+function suTalkRender(){const T=SU.talk,E=SU.el;if(!T||!E.dlg)return;const n=suById(T.id);if(!n)return;const s=n.sv;const opts=suTalkOpts(n);const mine=s.owner===suMe();
+  const key=[n.id,Math.round(s.trust),s.lastSaid||'',mine?1:0,s.order||'',SU.thinking[n.id]?1:0,P.hot[P.sel]||'',s.met?1:0].join('|');if(key===SU.lastTalkRender&&!T.dirty)return;SU.lastTalkRender=key;T.dirty=0;
+  E.dlg.querySelector('img').src=suPortrait(s.pf);E.dlg.querySelector('.nm').textContent=suName(n);
+  const ready=!mine&&!s.owner&&s.trust>=(SU_TH[s.pf.pers]||50);
+  E.dlg.querySelector('.rl').innerHTML=suEsc((mine?'Companion · '+(s.order||'follow'):s.owner?'Travelling with someone':'Survivor')+' · '+(s.met?s.pf.pers:'stranger'))+(ready?'<span class="rd">WOULD TEAM UP</span>':'');
+  const tr=E.dlg.querySelector('.tr'),tv=Math.round(s.trust);tr.querySelector('em').textContent=tv;if(T.lastTv!==undefined&&T.lastTv!==tv){tr.classList.add('pulse');clearTimeout(T.pT);T.pT=setTimeout(()=>tr.classList.remove('pulse'),900)}T.lastTv=tv;
+  E.dlg.querySelector('.tr b').style.width=tv+'%';E.dlg.querySelector('.tr b').style.background=s.trust>=60?'#9fe08a':s.trust>=30?'#e0b040':'#e0624d';
+  const tx=E.dlg.querySelector('.tx');const th=!!SU.thinking[n.id];tx.className='tx'+(th?' th':'');tx.textContent=th?suName(n)+' is thinking…':(s.lastSaid?'"'+s.lastSaid+'"':'…');
+  E.dlg.querySelector('.op').innerHTML=opts.map((o,i)=>o?`<button data-i="${i}"><kbd>${i===9?0:i+1}</kbd>${suEsc(o[0]==='TYPE'?'Type something…':o[0]==='GIVE'?o[1]:o[0])}</button>`:'').join('')}
+function suTalkPick(i){const T=SU.talk;if(!T)return;const n=suById(T.id);if(!n)return suCloseTalk();const o=suTalkOpts(n)[i];if(!o)return;
+  if(o[0]==='TYPE'){try{const el=$('#chat');el.placeholder='Say something to '+suName(n)+'… (Enter to send)';openChat()}catch(e){}return}
+  if(o[0]==='GIVE'){const id=P.hot[P.sel];if(id&&has(id,1))suSay('Here, take this.','panel',{ids:[n.id],gift:{id,n:1}});return}
+  const extra=o[1]||{};suSay(o[0],'panel',{ids:[n.id],tg:extra.attack?suFindAimTarget():''});if(/goodbye|free to go/i.test(o[0]))setTimeout(()=>suCloseTalk(),900)}
+addEventListener('keydown',e=>{if(!SU.talk||!S||!inGame()||suTyping(e)||anyOpen())return;const k=(e.key||'').toLowerCase();
+  if(k.length===1&&k>='0'&&k<='9'){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)suTalkPick(k==='0'?9:+k-1);return}
+  if(k==='escape'){e.preventDefault();e.stopImmediatePropagation();suCloseTalk();return}
+  if(k==='enter'){e.preventDefault();e.stopImmediatePropagation();suTalkPick(7);return}
+  if(k==='e'&&!e.repeat){e.preventDefault();e.stopImmediatePropagation();suCloseTalk()}},true);
+
+/* ---------- HUD: name tags + bubbles, party panel, mic + revive bars ---------- */
+function suHud(){if(!S||!P||!SU.el.built)return;const now=performance.now();const E=SU.el;
+  if(!SU.v3)try{SU.v3=new V3()}catch(e){return}const v=SU.v3;const W=innerWidth,H=innerHeight;const seen={};
+  for(const n of suAll()){const s=n.sv;const d=dist2(n.x,n.z,camera.position.x,camera.position.z);const bub=s.bub&&s.bub.until>now?s.bub:null;const think=SU.thinking[n.id];
+    let td=0;if(s._tShow===undefined)s._tShow=s.trust;else if(Math.abs(s.trust-s._tShow)>=1){td=Math.round(s.trust-s._tShow);s._tShow=s.trust}
+    if(td&&d<30&&!s.hidden)SU.tq.push([n.id,td,now]);
+    if(d>(bub||think||SU.tq.length?48:22)||s.hidden)continue;v.set(n.x,n.y+(s.downed?.9:2.05),n.z).project(camera);if(!(v.z<1)||v.x<-1.1||v.x>1.1||v.y<-1.1||v.y>1.2)continue;
+    let el=SU.tags[n.id];if(!el){el=document.createElement('div');el.className='suTag';el.innerHTML='<div class="b"></div><div class="n"></div>';E.tags.appendChild(el);SU.tags[n.id]=el;el._k=''}
+    seen[n.id]=1;el.style.display='';el.style.left=((v.x+1)/2*W).toFixed(1)+'px';el.style.top=((1-v.y)/2*H).toFixed(1)+'px';const sc=clamp(1.15-d/60,.6,1.1);el.style.transform=`translate(-50%,-100%) scale(${sc.toFixed(2)})`;
+    const mood=suMood(n);const col=s.revealed?'#ff6a4a':mood==='angry'?'#ff8a6a':mood==='scared'?'#ffd060':mood==='wary'?'#e0b040':mood==='happy'?'#7fe07a':'#c8d8c0';
+    const nm=suName(n)+(s.owner===suMe()?'<em>★</em>':'')+(s.downed?' <em style="color:#ff8a6a">DOWN '+Math.ceil(s.downT)+'s</em>':'');const btxt=think&&!bub?'…':bub?bub.txt:'';const bc=think&&!bub?'b on th':bub?'b on '+(bub.mood||''):'b';
+    const k=nm+'|'+col+'|'+btxt+'|'+bc+'|'+(s.revealed?1:0);if(k!==el._k){el._k=k;el.querySelector('.n').innerHTML=`<i style="background:${col}"></i>${s.revealed?'<span class="bad">'+suEsc(suName(n))+'</span>':nm.replace(/^[^<]*/,m=>suEsc(m))}`;const b=el.querySelector('.b');b.className=bc;b.textContent=btxt}
+    for(let i=SU.tq.length-1;i>=0;i--){const q=SU.tq[i];if(q[0]!==n.id)continue;SU.tq.splice(i,1);if(now-q[2]>1500)continue;const f=document.createElement('div');f.className='f '+(q[1]>0?'up':'dn');f.textContent=(q[1]>0?'+':'')+q[1]+' trust';el.appendChild(f);setTimeout(()=>{try{f.remove()}catch(e){}},2000)}}
+  if(SU.tq.length&&now-SU.tq[0][2]>1500)SU.tq.length=0;
+  for(const id in SU.tags)if(!seen[id]){const el=SU.tags[id];if(!suById(id)){el.remove();delete SU.tags[id]}else if(el.style.display!=='none')el.style.display='none'}
+  if(now-SU.partyT>250){SU.partyT=now;const L=suCompsOf(suMe());const key=L.map(n=>n.id+':'+Math.round(n.hp/5)+':'+(n.sv.order||'')+':'+(n.sv.downed?Math.ceil(n.sv.downT):'')).join(',');
+    if(key!==SU.partyKey){SU.partyKey=key;E.party.style.display=L.length?'block':'none';E.party.querySelector('.L').innerHTML=L.map(n=>{const s=n.sv,pct=Math.max(0,Math.round(n.hp));const ord=s.downed?'DOWN '+Math.ceil(s.downT)+'s':(s.order==='attack'?'ATTACKING':s.order==='loot'?'LOOTING':(s.order||'follow').toUpperCase());
+      return `<div class="r${s.downed?' dn':''}"><div class="a">${suEsc(s.pf.first)}<span>${ord}</span></div><div class="hp"><i style="width:${pct}%;background:${pct>50?'#a4c35a':pct>25?'#e0b040':'#e0624d'}"></i></div></div>`}).join('')}}
+  if(SU.rev){E.rev.style.display='block';const n=suById(SU.rev.id);E.rev.querySelector('span').textContent='Reviving '+(n?suName(n):'')+'…';E.rev.querySelector('i').style.width=Math.min(100,SU.rev.t/2.5*100).toFixed(1)+'%'}else if(E.rev.style.display!=='none')E.rev.style.display='none';
+  if(SU.talk)suTalkRender()}
+function suMicRender(){const E=SU.el;if(!E.mic)return;if(SU.rec){E.mic.style.display='block';E.mic.querySelector('span').textContent=(SU.recFinal+SU.recInt).trim()||'Listening… (release Y to send)'}else E.mic.style.display='none'}
+onHook('hud',suHud);
+onHook('minimap',(m,s)=>{if(!P)return;for(const n of suAll()){if(dist2(n.x,n.z,P.x,P.z)>90)continue;const own=n.sv.owner===suMe();m.fillStyle=n.sv.revealed?'#ff5a40':own?'#5ab4ff':'#9fe08a';m.beginPath();m.arc(n.x*s,n.z*s,own?2.8:2,0,7);m.fill()}});
+onHook('bigmap',(g,s)=>{for(const n of suCompsOf(suMe())){g.fillStyle=n.sv.downed?'#ff6a4a':'#5ab4ff';g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.arc(n.x*s,n.z*s,4.5,0,7);g.fill();g.stroke()}});
+
+/* ---------- settings panel (Pause → AI survivors) ---------- */
+function suOpenSettings(){suMkUI();SU.el.set.classList.add('on');suSetRender();try{if(document.pointerLockElement)document.exitPointerLock()}catch(e){}}
+function suCloseSettings(){if(SU.el.set)SU.el.set.classList.remove('on')}
+function suSetRender(){const w=SU.el.set&&SU.el.set.querySelector('.w');if(!w)return;const key=suKey();const sr=typeof suSR()==='function',ss=!!(window.speechSynthesis&&typeof window.SpeechSynthesisUtterance==='function');
+  const st=SUAI.lastErr?({auth:'Last request: key rejected (401).',rate:'Last request: rate limited (429).',nokey:'No key saved.',refusal:'Last reply was declined; used an offline line.',parse:'Last reply could not be read; used an offline line.',net:'Last request: network error.',sdk:'Could not load the Claude SDK.',server:'Last request: server error.',perm:'Last request: permission denied (403).',bad:'Last request was rejected (400).',busy:'Busy.',cooldown:'Cooling down.'}[SUAI.lastErr]||'Last request failed.'):(SUAI.calls?'Last request OK.':'');
+  w.innerHTML=`<h2>AI SURVIVORS</h2><small>Talk to the survivors you meet: type with <b>Enter</b>, hold <b>Y</b> to speak, or press <b>E</b> up close.</small>
+  <h3>VOICES</h3><label class="c"><input type="checkbox" id="suCSp" ${SU_CFG.speech?'checked':''}><span>Survivors speak their lines out loud<small>${ss?'Uses your browser\'s speech synthesis, a different voice per survivor.':'Not supported in this browser.'}</small></span></label>
+  <label class="c"><input type="checkbox" id="suCSt" ${SU_CFG.stt?'checked':''}><span>Talk with your voice (hold Y)<small>${sr?'Uses your browser\'s speech recognition. In online games it shares Y with voice chat push-to-talk.':'Not supported in this browser — type with Enter instead.'}</small></span></label>
+  <h3>LIVE AI (OPTIONAL)</h3><label class="c"><input type="checkbox" id="suCAi" ${SU_CFG.ai?'checked':''}><span>Survivor replies come from Claude<small>Off: the built-in offline dialogue brain (free, works without a key).</small></span></label>
+  <div class="row"><span style="width:70px">Model</span><select id="suCMd">${Object.keys(SU_MODELS).map(k=>`<option value="${k}" ${SU_CFG.model===k?'selected':''}>${SU_MODELS[k]}${k==='claude-opus-5-5'?' (default)':' (faster, cheaper)'}</option>`).join('')}</select></div>
+  <div class="row"><span style="width:70px">API key</span><input type="password" id="suCKey" autocomplete="off" spellcheck="false" placeholder="${key?'Saved (…'+suEsc(key.slice(-4))+') — paste to replace':'Paste your Anthropic API key'}"><button class="p" id="suCSave">Save key</button><button class="d" id="suCForget">Forget key</button></div>
+  <div class="note">Your key is stored <b>only in this browser's local storage</b> on this device. It is never put in saves, chat, network messages, logs or links. Anyone who uses this browser can read it. Each line a survivor speaks through Live AI is a paid request on your Anthropic account (a small fee per line). If anything fails, survivors fall back to their offline replies.</div>
+  <div class="st">${suEsc(st)}</div><div class="ft"><button id="suCClose">Close</button></div>`;
+  const q=s=>w.querySelector(s);q('#suCSp').onchange=e=>{SU_CFG.speech=!!e.target.checked;suSaveCfg();if(!SU_CFG.speech)try{window.speechSynthesis&&window.speechSynthesis.cancel()}catch(x){}};
+  q('#suCSt').onchange=e=>{SU_CFG.stt=!!e.target.checked;suSaveCfg()};q('#suCAi').onchange=e=>{SU_CFG.ai=!!e.target.checked;suSaveCfg();SUAI.hintNoKey=false};
+  q('#suCMd').onchange=e=>{SU_CFG.model=SU_MODELS[e.target.value]?e.target.value:'claude-opus-5-5';suSaveCfg()};
+  q('#suCSave').onclick=()=>{const v=q('#suCKey').value.trim();if(v){suSetKey(v);q('#suCKey').value='';suSetRender()}};q('#suCForget').onclick=()=>{suSetKey('');SUAI.hist={};suSetRender()};q('#suCClose').onclick=suCloseSettings}
+function suPauseButton(){try{if($('#suPBtn'))return;const pv=$('#pVoice');const b=document.createElement('button');b.id='suPBtn';b.textContent='AI survivors';
+  if(pv&&pv.parentNode){b.className=pv.className||'uiPB uiSetB';pv.parentNode.insertBefore(b,pv.nextSibling)}else{const c=document.querySelector('#pause .card');if(!c)return;b.className='btn';c.appendChild(b)}
+  b.addEventListener('click',e=>{e.stopPropagation();suOpenSettings()});
+  const sub=$('#uiMSub');if(sub&&!$('#suMBtn')){const m=document.createElement('button');m.className='mbtn';m.id='suMBtn';m.textContent='AI survivors';m.onclick=()=>suOpenSettings();sub.appendChild(m)}}catch(e){}}
+
+/* ---------- Field Guide, controls ---------- */
+try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='survivors'))GUIDE.push({id:'survivors',t:'Survivors & companions',h:`<h2>Survivors &amp; companions</h2><p class="lead">You are not the only one left. Small groups and loners wander the island and the mainland: each with a name, a personality (trusting, wary, greedy, brave or a joker), a past and a voice.</p>
+<h3>Talking</h3><ul><li><b>Enter</b> opens the chat line (also when playing alone). Whatever you type reaches survivors within about 25 m, or the one you are looking at, or anyone whose name you use ("Mara, wait here").</li><li>Hold <b>Y</b> and speak: your words are transcribed by the browser's speech recognition (Chrome, Edge) and sent the same way. In online games Y is also voice-chat push-to-talk.</li><li>Press <b>E</b> next to a survivor for the talk panel: number keys pick a line, <b>0</b> gives the item in your hand.</li><li>They answer with a speech bubble, a chat line and their own voice (turn voices off in Pause &rarr; AI survivors).</li></ul>
+<h3>Trust</h3><p>Every survivor has a trust meter. <b>"Friendly friendly"</b> is the universal way to say "don't shoot". Friendly talk, gifts (food most of all), and killing the infected that are after them all raise trust; insults, threats and pointing a weapon at them lower it. Aim at someone and they put their hands up; crouch, holster or talk friendly and they relax. Attack them and they and their group fight back.</p>
+<p><b>Bandits</b> look like everyone else and act friendly, but they ask a lot about what you carry. One who trusts you less than about half will turn on you when you get close.</p>
+<h3>Companions</h3><p>Ask a survivor to team up ("want to team up?", "join me") once they trust you enough. Wary people need more, greedy people want a gift first. Up to <b>3</b> companions travel with you, fight the infected with their own weapons, patch themselves up and comment on what happens.</p>
+<table><tr><td>follow / come on</td><td>Stay with you; they take stairs and roofs or catch up when out of sight</td></tr><tr><td>wait / stay here</td><td>Hold this spot</td></tr><tr><td>guard the base</td><td>Patrol your base</td></tr><tr><td>attack that</td><td>Attack what you aim at (or the nearest threat)</td></tr><tr><td>fall back / retreat</td><td>Stop fighting and run to you</td></tr><tr><td>grab the loot</td><td>Fetch the nearest backpack and hand it to you</td></tr><tr><td>patch me up</td><td>Use one of their bandages on you</td></tr><tr><td>go home</td><td>Leave your group</td></tr></table>
+<p>A companion who takes too much damage is <b>downed</b>: look at them and hold <b>E</b> to revive them within 60 seconds. Companions are saved with your character.</p>
+<h3>Live AI (optional)</h3><p>In Pause &rarr; <b>AI survivors</b> you can paste your own Anthropic API key and choose Claude Opus 5.5 (default) or Claude Haiku 5.5. Survivor replies then come from Claude, in character and aware of the time, the weather, threats and the trust between you. The key stays only in this browser and each reply costs a small fee on your account. Without a key, the offline dialogue brain answers.</p>`})}catch(e){}
+try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)){for(const g of H2_GROUPS)if(Array.isArray(g[2]))for(const r of g[2])if(r[0]==='Enter'&&/chat/i.test(r[1]))r[1]='Chat · talk to survivors within ~25 m (also solo)';
+  if(!H2_GROUPS.some(g=>g[0]==='Survivors'))H2_GROUPS.push(['Survivors','story',[['Enter','Say something to nearby survivors'],['E','Talk panel · orders for your companions'],['Y','Hold: speak to survivors (speech recognition)'],['1 2 3 4 5 6 7 8 9 0','Talk panel: pick a line · 0 give item'],['E_(hold)','Revive a downed companion']]])}}catch(e){}
+try{const tb=document.querySelector('#pause table');if(tb){const tr=document.createElement('tr');tr.innerHTML='<td>Enter · E · Y</td><td>Talk to survivors (type · talk panel · hold to speak)</td>';(tb.tBodies&&tb.tBodies[0]||tb).appendChild(tr)}}catch(e){}
+
+/* ---------- saves ---------- */
+function suCompRec(n){const s=n.sv;return{idx:s.idx,kit:n.kit,trust:Math.round(s.trust),order:s.order||'follow',hp:Math.round(n.hp),inv:Object.assign({},s.inv),gifts:s.gifts|0,bandit:suHost()&&s.bandit&&!s.revealed?1:0,mm:suMemRec(s)}}
+onHook('saveChar',ch=>{try{ch.ext=ch.ext||{};ch.ext.survivors={v:1,comp:suCompsOf(suMe()).map(suCompRec)}}catch(e){}});
+onHook('loadChar',ch=>{try{const d=ch&&ch.ext&&ch.ext.survivors;if(!d||!Array.isArray(d.comp)||!d.comp.length)return;const list=d.comp.slice(0,SU_MAXC).filter(c=>c&&isFinite(c.idx));
+  if(NET.role==='client')SU.pendSend=list;else SU.pendComp.push({pid:suMe(),list})}catch(e){}});
+onHook('saveState',w=>{try{w.ext=w.ext||{};const L=[];for(const n of suAll()){const s=n.sv;if(s.owner)continue;
+  L.push({i:s.idx,x:+n.x.toFixed(1),z:+n.z.toFixed(1),h:[+(s.home.x||n.x).toFixed(1),+(s.home.z||n.z).toFixed(1)],g:s.group|0,k:n.kit,t:Math.round(s.trust),m:s.met?1:0,b:s.bandit?1:0,r:s.revealed?1:0,hp:Math.round(n.hp),inv:s.inv,mm:suMemRec(s),gf:s.gifts|0})}
+  w.ext.survivors={v:1,next:SU.nextIdx,list:L}}catch(e){}});
+onHook('loadState',w=>{try{const d=w&&w.ext&&w.ext.survivors;if(!d||!Array.isArray(d.list)||!suHost())return;for(const n of suAll())suRemoveNpc(n);SU.nextIdx=Math.max(SU.nextIdx,d.next|0);
+  for(const r of d.list){if(!r||!isFinite(r.i)||!isFinite(r.x)||!isFinite(r.z))continue;const h=Array.isArray(r.h)?{x:+r.h[0],z:+r.h[1]}:null;
+    suSpawn(r.i|0,+r.x,+r.z,{home:h,group:r.g|0,kit:KITS[r.k]?r.k:null,trust:r.t,met:!!r.m,bandit:!!r.b,revealed:!!r.r,hp:r.hp,inv:r.inv,mm:r.mm});const n=suAll().find(q=>q.sv.idx===(r.i|0));if(n)n.sv.gifts=r.gf|0}}catch(e){console.warn('survivors: loadState',e)}});
+
+/* ---------- world events ---------- */
+onHook('kill',(t,src)=>{try{if(!S||!suHost()||!t)return;
+  if(t.t==='z'){const pid=suSrcPid(src);if(pid){for(const n of suAll()){const s=n.sv;if(s.revealed||s.downed)continue;if(!(t.foe===n||dist2(n.x,n.z,t.x,t.z)<12))continue;if(SU.t-(s.savedT||-99)<25)continue;s.savedT=SU.t;
+        s.mem.saved++;s.mem.savedT=SU.t;if(s.owner){suTrust(n,2,pid);continue}suTrust(n,s.pf.pers==='wary'?9:12,pid);suLine(n,suPick(n,'saved'),'happy',pid);suEvent(s.pf.first+' was saved from the infected');suFire('saved',n,pid)}
+      for(const c of suCompsOf(pid))if(Math.random()<.12&&SU.t-(SU.cmt[pid]||-99)>10&&dist2(c.x,c.z,t.x,t.z)<40){SU.cmt[pid]=SU.t;suLine(c,suPick(c,'c_nice'),'happy',pid);break}}
+    else if(src&&src.sv&&src.sv.owner&&Math.random()<.2&&SU.t-(SU.cmt[src.sv.owner]||-99)>8){SU.cmt[src.sv.owner]=SU.t;suLine(src,suPick(src,'c_kill'),'happy',src.sv.owner)}}
+  if(t.sv){suEvent(t.sv.pf.first+' died');if(t.sv.owner===suMe())feedMsg(t.sv.pf.first+' is dead');const kv=src&&src.sv;suFire('killed',t,kv?null:suSrcPid(src),{owner:t.sv.owner||null,byName:kv?src.sv.pf.name:null});
+    SU.reg.unshift({id:t.id,name:t.sv.pf.name,trust:Math.round(t.sv.trust),companion:false,owner:null,alive:false,hostile:!!t.sv.revealed});if(SU.reg.length>40)SU.reg.length=40}}catch(e){}});
+
+/* ---------- lifecycle ---------- */
+onHook('newGame',seed=>{SU.seed=(seed|0)||0;SU.pfc={};SU.nextIdx=0;SU.t=0;SU.cst={};SU.evs=[];SU.trail={};SU.tvel={};SU.aimBy={};SU.pendComp=[];SU.cmt={};SU.flags={};SU.thinking={};SU.q=[];SU.reg=[];SU.openG=-99;SU.rev=null;SUAI.hist={};
+  suCloseTalk();for(const id in SU.tags){try{SU.tags[id].remove()}catch(e){}}SU.tags={};SU.partyKey='';suMkUI();suPauseButton();
+  try{suSpawnAll()}catch(e){console.warn('survivors: spawn',e)}});
+onHook('respawn',()=>{SU.trail[suMe()]=[]});
+try{if(window.speechSynthesis&&typeof window.speechSynthesis.addEventListener==='function')window.speechSynthesis.addEventListener('voiceschanged',()=>{})}catch(e){}
+suMkUI();suPauseButton();
+
+/* ---------- public API ---------- */
+const SURVIVORS={cfg:SU_CFG,state:SU,list:()=>suAll(),say:suSay,handle:suHandle,parse:suParse,reply:suReply,facts:suFacts,profile:suProfile,trust:suTrust,reveal:suReveal,down:suDown,revive:suRevive,
+  spawn:suSpawn,spawnNear(o){o=o||{};if(!P)return null;const a=P.yaw,dx=-Math.sin(a),dz=-Math.cos(a);const n=suSpawn(SU.nextIdx,P.x+dx*(o.d||6),P.z+dz*(o.d||6),{bandit:!!o.bandit,trust:o.trust,kit:o.kit});if(n)n.yaw=Math.atan2(P.x-n.x,P.z-n.z);return n},
+  openTalk:suOpenTalk,closeTalk:suCloseTalk,openSettings:suOpenSettings,tts:suTTS,sttStart:suSttStart,sttStop:suSttStop,
+  ai:{state:SUAI,schema:SU_SCHEMA,params:suaiParams,system:suaiSystem,ask:suaiAsk,clean:suaiClean,kind:suaiKind,sdkUrl:SU_SDK_URL,
+    inject(A){SUAI.stub=A||null;SUAI.client=null;SUAI.cA=null},load:()=>suaiLib(),setKey:suSetKey,hasKey:()=>!!suKey()},HU:SU_HU};
+try{window.SURVIVORS=SURVIVORS}catch(e){}
+// Small stable API for other modules (story2): SURV.list() and onHook('survivorEvent',fn).
+const SURV={
+  list(){const L=[];for(const n of suAll()){const s=n.sv;L.push({id:n.id,idx:s.idx,name:s.pf.name,trust:Math.round(s.trust),companion:!!s.owner,owner:s.owner||null,mine:s.owner===suMe(),alive:!n.dead&&!s.downed,downed:!!s.downed,
+      hostile:!!(s.revealed||(s.grudge&&SU.t<s.grudgeT)||!n.friendly),x:+n.x.toFixed(1),z:+n.z.toFixed(1)})}for(const r of SU.reg)if(!L.some(q=>q.id===r.id))L.push(Object.assign({},r));return L},
+  get(id){return SURV.list().find(q=>q.id===id)||null},
+  on(fn){if(typeof fn==='function')onHook('survivorEvent',fn)},
+  events:['recruited','betrayed','killed','saved','dismissed','downed','revived']};
+try{window.SURV=SURV}catch(e){}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
@@ -24195,14 +25138,14 @@ function updateHud(){hudT++;runHook('hud');{const fc=freeCursor()&&S.active&&mou
   let infoKey=null,prompt='',bad=false,extra='';
   if(P.alive&&S.active){const it=interactTarget();const id=P.hot[P.sel];
     if(it){prompt=`<kbd>E</kbd>${PROMPTS[it.kind]}`;infoKey=it.kind}
-    else{const a=aim(4);if(a.kind==='ent')infoKey=a.e.t;else if(a.kind==='animal')infoKey=a.e.t;else if(a.kind==='corpse')infoKey='corpse';else if(a.kind==='npc')infoKey='npc';else if(a.kind==='bag')infoKey='bag';
+    else{const a=aim(4);if(a.kind==='ent')infoKey=a.e.t;else if(a.kind==='animal')infoKey=a.e.t;else if(a.kind==='corpse')infoKey='corpse';else if(a.kind==='npc')infoKey=(a.e&&a.e.sv&&a.e.friendly)?'survivor':'npc';else if(a.kind==='bag')infoKey='bag';
       else if(a.kind==='piece'){infoKey='piece';extra=`${PIECE_N[a.e.kind]} · ${TIER[a.e.tier].n}`}else if(a.kind==='dep')infoKey=a.e.type;
       if(['tree','stone','metal','sulfur','barrel','corpse'].includes(infoKey))prompt=`<kbd>LMB</kbd>${infoKey==='corpse'?'Harvest':infoKey==='barrel'?'Break':'Gather'}`;
       if(['boar','deer','wolf','npc'].includes(infoKey))prompt=`<kbd>LMB</kbd>Attack`}
     if(id==='building_plan'&&S.plan&&!S.plan.ok){prompt=S.plan.reason;bad=true}
     else if(id&&ITEMS[id].dep&&!['door','lock'].includes(ITEMS[id].dep)&&S.dplan&&!S.dplan.ok&&S.dplan.reason){prompt=S.dplan.reason;bad=true}
     else if(id&&ITEMS[id].dep==='door')prompt=prompt||'Look at a doorway · LMB to hang';else if(id&&ITEMS[id].dep==='lock')prompt=prompt||'Look at a door · LMB to lock';
-    if(!infoKey){const near=npcs.find(n=>dist2(n.x,n.z,P.x,P.z)<35&&n.state==='chase');if(near)infoKey='npc';else if(inMon(P.x,P.z))infoKey='rad'}}
+    if(!infoKey){const near=npcs.find(n=>dist2(n.x,n.z,P.x,P.z)<35&&n.state==='chase'&&!n.friendly);if(near)infoKey='npc';else if(inMon(P.x,P.z))infoKey='rad'}}
   const pe=$('#prompt');if(prompt){pe.innerHTML=prompt;pe.className=bad?'bad':'';}else pe.className='hidden';
   const ik=infoKey+extra;if(ik!==lastInfo){lastInfo=ik;const el=$('#info');
     if(!infoKey||!INFO[infoKey]||el.dataset.off)el.classList.add('hidden');else{const I=INFO[infoKey];el.innerHTML=`<div class="k">${I.k.toUpperCase()}</div><div class="t">${I.t}</div><div class="d">${extra||I.d}</div>${I.rows.map(r=>`<div class="row"><span>${r[0]}</span>${r[1]}</div>`).join('')}<div class="row" style="margin-top:6px;color:var(--yellow)">G — Field Guide: ${(GUIDE.find(g=>g.id===I.g)||{t:''}).t}</div>`;el.classList.remove('hidden');el.dataset.g=I.g}}
