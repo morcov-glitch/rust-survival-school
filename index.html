@@ -20150,9 +20150,9 @@ function h2RenderOv(){const p=UIM.el&&UIM.el.pane&&UIM.el.pane.ov;if(!p||!P||!S)
    <div style="--c:#b06cf0"><b>${bps}</b><span>Blueprints known</span></div><div style="--c:#7ed957"><b>${bases}</b><span>Bases</span></div></div>`;
   // story
   let sy='<div class="h2dim">No story campaign in this build.</div>';
-  try{if(typeof SY!=='undefined'&&SY.st&&typeof syMis==='function'){const m=syMis();const n=typeof SY_MS!=='undefined'?SY_MS.length:0;
+  try{if(typeof SY!=='undefined'&&SY.st&&typeof syMis==='function'){const m=syMis();const n=typeof SY_MS!=='undefined'?(typeof s2MisCount==='function'?s2MisCount():SY_MS.length):0;
     if(SY.st.fin||!m)sy=`<div class="h2story"><div class="k">STORY · COMPLETE</div><div class="t">The campaign is finished</div><div class="d">Replay chapters from the journal (L).</div></div>`;
-    else sy=`<div class="h2story"><div class="k">STORY · ACT ${m.act||1} · MISSION ${SY.st.mi+1}${n?' OF '+n:''}</div><div class="t">${h2Esc(m.t)}</div><div class="d">${h2Esc(m.brief||'')}</div>${SY.st.on?'':'<div class="h2dim" style="margin-top:6px">Not started yet: answer the radio to begin.</div>'}<div class="h2dim" style="margin-top:6px">Journal: <kbd>L</kbd></div></div>`}}catch(e){}
+    else sy=`<div class="h2story"><div class="k">STORY · ACT ${m.act||1} · MISSION ${typeof s2MisNo==='function'?s2MisNo():SY.st.mi+1}${n?' OF '+n:''}</div><div class="t">${h2Esc(m.t)}</div><div class="d">${h2Esc(m.brief||'')}</div>${SY.st.on?'':'<div class="h2dim" style="margin-top:6px">Not started yet: answer the radio to begin.</div>'}<div class="h2dim" style="margin-top:6px">Journal: <kbd>L</kbd></div></div>`}}catch(e){}
   let lvl=0;try{lvl=tot}catch(e){}
   const night=typeof isNight==='function'&&isNight();
   p.innerHTML=`<div><div class="h2oc"><div class="h2who"><div class="av">${h2Ic('mate')}</div><div><small>Survivor${NET&&NET.role?' · '+(NET.role==='host'?'Host':'Co-op'):''}</small><h3>Level ${lvl}</h3><small>${typeof clockStr==='function'?clockStr():''}${night?' · night':''}</small></div></div><div class="sec">Vitals</div>${vit}</div></div>
@@ -25422,6 +25422,729 @@ function bowClearance(){const U=vmCur&&vmCur.userData,s=U&&U.fpBow;if(!s||!s.arr
   return out}
 return{setBody:on=>{ST.bodyOn=!!on;try{localStorage.setItem('fpb_body',on?'1':'0')}catch(e){}if(!on)bodyHide();return ST.bodyOn},body:()=>({on:ST.bodyOn,shown:ST.shown,mode:ST.mode}),
   bowClearance,gloveify,glKind,BW,BD,ST,_bowPose:bowPose}})();
+
+/* ================= STORY 2: REACTIVE CAMPAIGN, BRANCHES, REPUTATION AND ENDINGS ================= */
+// Wave-5b module "story2". "The Lamplight Frequency" now reacts to what the players decide. It extends the story module (SY).
+// · Choice tracking: every story dialogue choice, plus key actions (Cordon / Cinder Dog surrenders spared or executed, raiders,
+//   wardens, bandits and innocents killed, faction caches looted, supplies shared, survivors recruited, safe zones held or
+//   lost, night heroics, deaths) feed a hidden reputation per faction (Lamplighters, Dockers, Cordon, Cinder Dogs, the
+//   Drift) and per character, plus a path (Lampbearer / Reckoner / Salvager). Derived flags (s2_*, s2c_*) are written into
+//   SY.st.fl so the story's own {if} dialogue nodes branch on them.
+// · Branches. New missions are APPENDED to SY_MS (old indices and saves stay valid) and syMissionDone routes the next one:
+//   B1 The Toll (m3): break the checkpoint, or pay Rook with Dell's keycard → Skeleton Key (x_card) before the lab.
+//   B2 Slack Water (x_fuel, after m6): stand with the Dockers (Breakwater, x_break: Dock Nine fortified) or take the Cinder
+//      Dogs' deal (Low Tide, x_tide: Juno leaves, Dock Nine closes to you, the Dogs stop raiding while the pact holds).
+//   B3 The sample (m10): Vale (m11 → m12: Lamplight / Undertow), Rook (The Grey Ledger, x_ledger: Vale dies, Pike Hollow goes
+//      dark, Rook may sell you too) or keep it (Cold Box, x_hearth: Vale leaves; Hearthfire or Embers by what still stands).
+// · World: safe-zone sieges (go and relight the lamps, or the zone falls and its people die), fortified zones, Cordon patrols
+//   when they hate you, Cinder Dog raid frequency (RAIDS.cfg / RAIDS.setOn), survivor friendliness (survivors module),
+//   Mags' prices, refusals (beds, stashes, side jobs) and better or worse rewards by standing.
+// · Co-op: host authoritative. In a story choice the FIRST player to answer decides; everyone sees who chose.
+// · Journal: a Decisions tab (choices with consequences, vague standings, people, the path, world changes); the Missions tab
+//   follows the route actually taken. Saves: world.ext.story2 (host) and ch.ext.story2; older saves get default flags.
+// Net: s2_s s2_sg s2_fx s2_by s2_lt (host→) · s2_a s2_req s2_pick (→host). Public: STORY2, s2Debug(cmd,a,b).
+const S2={st:null,me:null,L:null,built:false,rt:{dirty:false,sendT:0,beat:0,chk:0,raidT:0,sgT:0,sur:[],wave:[]},rc:{sur:[],set:new Set()},
+ inter:[],interT:0,chan:null,aimLbl:'',spLbl:'',by:'',pend:{},bar:{},cm:{},lastStd:null,sgKey:'',zIn:null,zT:0,reqT:0,err:0,css:false};
+const S2_FAC={lamp:{n:'The Lamplighters',d:"Wren's radio collective on the Ironvale roof",c:'#7fc8ff'},
+ dock:{n:'The Dockers',d:"Bram Kessler's crew at Dock Nine",c:'#e08a4a'},
+ cordon:{n:'The Cordon',d:"Marshal Rook's quarantine wardens",c:'#e0533b'},
+ dogs:{n:'The Cinder Dogs',d:"Harrow's raider crew",c:'#e07a32'},
+ drift:{n:'The Drift',d:'road survivors, Haven Camp and the farm folk',c:'#a8c870'}};
+const S2_CHF={wren:'lamp',tamsin:'lamp',bram:'dock',juno:'dock',ada:'drift',vale:'drift',rook:'cordon',harrow:'dogs'};
+const S2_PATH={m:['Lampbearer',"They say you keep the lights on for people who can't."],w:['Reckoner','They say you settle things. Permanently.'],
+ g:['Salvager','They say you always come out ahead. People count their pockets after.'],'':['Unwritten','Nobody on the coast has made up their mind about you yet.']};
+const S2_END={a:'Lamplight',b:'Undertow',c:'Grey Ledger',d:'Hearthfire',e:'Embers'};
+const S2_STDN={'1':'Trusted','0':'Wary','-1':'Hostile'};
+function s2NewSt(){return{v:1,rep:{lamp:0,dock:0,cordon:-10,dogs:0,drift:0},tr:{},pth:{m:0,w:0,g:0},dec:[],ev:[],
+ cnt:{deaths:0,spared:0,exec:0,dogsK:0,cordonK:0,bandits:0,innocents:0,night:0,stalkers:0,loot:0,shared:0,recruit:0,held:0,fell:0},
+ ch:{},zs:{},caches:{},done:[],started:{},fl:{},sg:null,nextSG:0,nextPat:0,shareD:{},end:''}}
+function s2NewMe(){return{deaths:0}}
+S2.st=s2NewSt();S2.me=s2NewMe();
+
+/* ---- new characters ---- */
+SY_CH.harrow={n:'Harrow',r:'The Cinder Dogs',c:'#e07a32',bg:'#3a2210',look:{skin:'#c99d7b',shirt:'#4a3b30',pants:'#2f2c28',hat:'#a3401c',hair:'#3a2a1c',build:{h:1.02,w:1.1}},
+ bio:'Runs the Cinder Dogs, a raider crew in rust-orange bandanas. Polite on the radio. Less polite in person.'};
+SY_CH.marrin={n:'Flight Seven',r:'Meridian Biosystems',c:'#9fe0c8',bg:'#10262a',bio:"The voice of Meridian's retrieval flight. Nobody has seen the pilot's face."};
+SY_CH.rook.look={skin:'#b88a6a',shirt:'#4a4c50',pants:'#2e2e33',hat:'#3a3c40',hair:'#2a2420',backpack:'#3a3c3a',build:{h:1.06,w:1.12}};
+SY_CH.rook.bio='Commander of the Cordon. Keeps a ledger of everything he trades, and everyone.';
+
+/* ---- choice consequences (rep per faction, tr per character, m/w/g = path) ---- */
+const S2_CHOICES={
+ m1_card:{t:'The keycard',o:[{lamp:4,tr:{wren:6},m:.5,note:'Wren knows about the keycard.'},{tr:{wren:-4},g:.5,note:'You kept the keycard from the Lamplighters.'}]},
+ m4_sleeper:{t:'Sleepers',o:[{tr:{tamsin:2}},{tr:{tamsin:3}}]},
+ m5_read:{t:'Drive M-7',o:[{},{}]},
+ m6_deal:{t:"Juno's price",o:[{dock:6,tr:{bram:8},m:1,note:"You promised Bram you'd bring Juno home."},{tr:{bram:-6},g:1,note:"You made Bram pay for his sister's rescue."}]},
+ m7_truth:{t:'The truth about VESPER',o:[{tr:{wren:2}},{w:.5}]},
+ m8_ada:{t:'Safehouse C',o:[{tr:{ada:-4},w:.5,note:'You came at Ada Cobb hard.'},{tr:{ada:6},m:.5,note:'Ada decided you had kind eyes.'}]},
+ m9_vale:{t:'The Lucid',o:[{tr:{vale:-4},w:.5},{tr:{vale:4},m:.5}]},
+ m11_rook:{t:"Rook's last stand",o:[{w:.5},{m:.5}]},
+ end:{t:'Open Frequency',o:[{lamp:10,drift:10,m:2,note:'You put the formula on every band.'},{tr:{vale:20},lamp:-5,m:1,w:.5,note:'You gave the serum to Corin Vale.'}]},
+ b1_toll:{t:'The toll bridge',o:[{cordon:-15,w:1,tr:{wren:3},note:'You broke the Cordon checkpoint. The Cordon remembers faces.'},
+  {cordon:22,lamp:-8,tr:{wren:-8,juno:-8},g:1.5,note:"You paid Rook's toll with Dell's keycard. The lab door will need another key."}]},
+ b2_fuel:{t:'Slack Water',o:[{dock:12,dogs:-18,tr:{bram:10,juno:8,harrow:-10},m:1,note:'You stood with the Dockers against the Cinder Dogs.'},
+  {dock:-35,dogs:30,lamp:-8,tr:{bram:-45,juno:-45,harrow:20},g:2,note:"You took Harrow's deal behind Bram's back."}]},
+ b3_sample:{t:'The marrow sample',o:[{tr:{vale:12},lamp:5,m:1,note:'You brought the sample to Dr. Vale.'},
+  {cordon:30,lamp:-30,drift:-12,tr:{vale:-60,wren:-25,tamsin:-20},g:3,note:'You sold the cure to Marshal Rook.'},
+  {lamp:10,drift:8,tr:{vale:-20,tamsin:10},m:1,g:.5,note:'You kept the sample for the camps.'}]},
+ b4_seats:{t:'Seats on the flight',o:[{lamp:8,m:1.5,note:'You bargained a seat for every Lamplighter.'},{lamp:-10,g:2,note:'You bargained for one seat: yours.'}]},
+ end_l:{t:'Flight Seven',o:[{g:1,note:'You boarded Meridian Flight Seven.'},{m:1,lamp:5,note:'You watched the flight leave without you.'}]}};
+const S2_DONE={m1:{lamp:5,tr:{wren:5}},m2:{lamp:3,tr:{wren:3}},m4:{lamp:10,tr:{tamsin:8,wren:4}},m5:{lamp:4},m6:{dock:20,tr:{bram:10,juno:15}},m7:{lamp:4},
+ m8:{drift:10,tr:{ada:15}},m9:{tr:{vale:10}},m10:{lamp:4,tr:{vale:6}},m11:{cordon:-30,lamp:5},x_break:{dock:15,tr:{bram:8,juno:6}},x_tide:{dogs:20,dock:-15,tr:{harrow:15}},
+ x_card:{cordon:-8},x_ledger:{cordon:15},x_hearth:{lamp:10,drift:10}};
+
+/* ---- dialogue: new scripts ---- */
+Object.assign(SY_DLG,{
+ x_fuel_call:[['harrow~',"Sleeper. Name's Harrow. I run the Cinder Dogs. Don't hang up, it's rude."],
+  ['harrow~',"Dock Nine is sitting on a barge full of diesel. Enough to keep my Dogs fed and moving all winter."],
+  ['harrow~',"Open their valves for me one night. Do that, and the Dogs never touch a wall of yours again."],
+  ['harrow~',"Say no, and we take it anyway. Louder."],
+  {if:'s2_dock',eq:1,then:[['wren~',"Bram trusts you. Don't make me regret saying that. Get to Dock Nine."]],else:[['wren~',"Bram needs to hear about this. Get to Dock Nine."]]}],
+ x_fuel_bram:[['bram',"Harrow called you too? Course he did. He's been circling the yards for a week."],
+  ['bram',"That barge fuel runs our floods. No fuel, no lights. No lights, no Dock Nine."],
+  ['juno',"I can rig the jetty floods to cut out on a switch. Let them walk in thinking we're asleep."],
+  {if:'s2_dogs',eq:1,then:[['bram',"I hear the Dogs like you. So. Whose side are you on?"]],else:[['bram',"Stand with us on the jetty tonight. Or don't. But choose."]]},
+  {c:'b2_fuel',o:[["\"We hold the jetty.\"",[['bram',"Good. Get a gun and a good spot. Juno, kill the floods."],['juno',"Floods dying in three, two..."]]],
+   ["Say nothing. Take Harrow's deal later.",[['you',"I need to think."],['bram',"Think fast. They won't."],['harrow~',"Smart. Tank farm, east side of the yard. Two valves. After dark."]]]]}],
+ x_break_go:[['juno~',"Floods are off. They're coming along the shore. Six, maybe more."],['bram~',"Nobody touches that barge. Hold the jetty, Sleeper."]],
+ x_break_end:[['bram',"That's the last we'll see of the Dogs for a while."],
+  {if:'s2_harrow',eq:1,then:[['bram',"You let Harrow walk. I'd have dropped him in the harbour."],['juno',"He had his hands up, Bram."],['bram',"...Yeah. Fine."]],
+   else:[{if:'s2_harrow',eq:2,then:[['bram',"Harrow's done. Hands up or not. The Dogs will want blood for that."],['juno',"Let them come. We've got fences now."]],
+    else:[['bram',"Harrow's down. The Dogs will be leaderless for a while."]]}]},
+  ['juno',"I'm welding spikes on the yard side. Proper fences. Dock Nine just got harder to kill."],
+  ['bram',"You're one of ours now. That means something on the water."]],
+ x_tide_brief:[['harrow~',"Clever Sleeper. Tank farm, east side of Dock Nine. Two valves."],['harrow~',"Wait for dark. The Dockers sleep sound when the floods are on."],
+  ['harrow~',"Then meet my boys at the landing south of the yards. Don't run. Running looks guilty."]],
+ x_tide_end:[['harrow~',"Diesel's flowing. You just bought the Dogs a winter."],['harrow~',"My word's good: no Dog touches your walls. Break faith with us and that changes."],
+  ['bram~',"...Juno saw you at the tanks. Don't come back to Dock Nine."],['juno~',"I'm done. Done with the yards, done with all of it. Don't look for me."]],
+ x_card_brief:[['wren~',"The lab under the depot needs a Meridian card. We had one. Rook has it now."],
+  ['tamsin~',"He keeps his tolls in a strongbox at the bridge checkpoint. Three wardens on it, day and night."],['wren~',"Get Dell's card back. However you like."]],
+ x_card_end:[['wren~',"That's Dell's card. Back where it belongs."],['vale~',"Then the lab is open to us. Come to the depot."]],
+ x_ledger_brief:[['rook~',"A sensible decision, Sleeper. Bring the sample to the depot yard. The flight lands at first light."],
+  ['wren~',"The Cordon hit Pike Hollow an hour ago. The chapel lamps are out. Corin... Corin's gone."],
+  {if:'s2_lamp',eq:-1,then:[['wren~',"I hope the seat's worth it."]],else:[['wren~',"It's not too late to turn around. Please."]]},
+  ['rook~',"Leave the radio girl to her lamps."]],
+ x_ledger_rook:[['rook',"So the Sleeper does arithmetic. Hand it over."],
+  {if:'s2_cordon',eq:1,then:[['rook',"You've been useful. I remember useful."]],else:[['rook',"Don't look at me like that. You came to me."]]},
+  ['rook',"Meridian pays in seats. How many am I buying with this?"],
+  {c:'b4_seats',o:[["\"Seats for the Lamplighters. All twelve.\"",[['rook',"Generous. With someone else's cure. Fine."]]],["\"One. Mine.\"",[['rook',"Now that's the Sleeper I was told about."]]]]},
+  ['rook',"Hold the yard. The rotors will pull in every dead thing for a mile."]],
+ x_ledger_flight:[['marrin~',"Meridian Flight Seven to Cordon ground. We have you visual. Sample first, then passengers."],
+  {if:'s2betray',eq:1,then:[['marrin~',"Correction. Our manifest lists one Sleeper, batch four. Retrieve it."],['rook~',"Nothing personal, Sleeper. You're worth more in a crate. Wardens!"]],
+   else:[['rook~',"A deal's a deal. Even with you. Get aboard when they call it."]]}],
+ x_ledger_end:[{if:'s2betray',eq:1,then:[['marrin~',"Ground's gone quiet. ...Sleeper? Our offer stands. The sample's aboard. So is a seat."]],else:[['marrin~',"Sample secured. Doors close in sixty seconds."]]},
+  {if:'s2_lamp',eq:-1,then:[],else:[['wren~',"Whatever you do now, I'll keep the frequency on. That's what it's for."]]},
+  {c:'end_l',o:[["Board the flight.",[['you',"Save me a window."],['marrin~',"Welcome aboard, batch four."]]],["Stay on the coast.",[['you',"Go. I'm staying."],['marrin~',"Your loss. Flight Seven, wheels up."]]]]}],
+ x_hearth_brief:[['tamsin~',"Bring that sample home. No lab, no doctor. Just us, a cold box and too many car batteries."],
+  {if:'s2_juno_gone',eq:1,then:[['tamsin~',"I built the box myself. Juno would have done it better. Juno isn't here."]],else:[['juno~',"I built the cold box out of a chest freezer. Don't laugh. It holds four degrees."]]},
+  ['wren~',"Corin left the chapel at dusk. He said to tell you he understands. Then he walked into the hollow."]],
+ x_hearth_mid:[['tamsin~',"It's taking. Not as clean as Corin's would have been. But it's ours."],
+  ['tamsin~',"Every camp needs a vial in the cold and a lamp over it. Carry them out. Every camp that's still standing."]],
+ x_hearth_end:[{if:'s2hearth',eq:1,then:[['tamsin~',"Every camp is checking in. Every lamp on the coast has a vial under it."],['wren~',"This is Lamplight. If you can hear this, there's a cure. It isn't pretty. Come and get it."]],
+  else:[['tamsin~',"Half the bands are dead air. Too many camps went dark before we got there."],['wren~',"This is Lamplight. If anyone's still out there... we have a cure. We just don't have you."]]}]});
+
+/* ---- dialogue: branch and reputation lines woven into the existing scripts ---- */
+function s2Idx(id,pred){const a=SY_DLG[id];if(!Array.isArray(a))return -1;return a.findIndex(pred)}
+function s2Ins(id,at,nodes){const a=SY_DLG[id];if(!Array.isArray(a))return;a.splice(clamp(at,0,a.length),0,...nodes)}
+(function(){try{
+ SY_DLG.m3_rook=[['rook~',"Attention, Sleeper. This is Marshal Rook of the Cordon. You are approaching a quarantine line."],
+  ['rook~',"Turn back to the island and nobody has to bleed. Meridian will be along for you soon enough. They always come back for their own."],
+  ['rook~',"Or pay the toll. That white card in your pocket is Meridian property. Slide it under the barrier and walk across."],
+  {if:'m1_card',eq:0,then:[['wren~',"That's Dell's card. We need it. Don't you dare."]],else:[['wren~',"What card? ...What is he talking about?"]]},
+  {c:'b1_toll',o:[["Break the checkpoint.",[['you',"Come and take it."],['rook~',"Wardens. Weapons free."],['wren~',"He called you a Sleeper. I'll explain later. Use the cars for cover!"]]],
+   ["Pay the toll: hand over the keycard.",[['you',"Fine. Take it."],['rook~',"Sensible. Wardens, lift the barrier. Let the Sleeper pass."],['wren~',"...We needed that card."]]]]}];
+ SY_DLG.m10_after=[['vale~',"It's done, then. Thank you. He was in a great deal of pain for a very long time."],['wren~',"Corin. I'm so sorry."],
+  ['rook~',"Sleeper. You're holding the only cure on this coast. Meridian pays in seats on the last flight. Name your price."],
+  ['tamsin~',"Or bring it home. We don't need a lab to keep it cold. We need it in our hands, not his."],
+  ['vale~',"Or bring it to me, as we agreed. The lab, the serum, and an end to this."],
+  {c:'b3_sample',o:[["Bring the sample to Vale.",[['you',"Hold on, doctor. I'm coming."],['vale~',"Go to the depot, quickly. By now Rook knows the Bellwether has gone quiet."]]],
+   ["Sell it to Rook for seats on the flight.",[['you',"Rook. Let's talk price."],['rook~',"Finally, someone reasonable."],['wren~',"No. No, no, no."]]],
+   ["Keep it. The camps grow it themselves.",[['you',"Nobody gets it. It goes home to the roof."],['vale~',"...I see. Perhaps that's wiser than I am."],['tamsin~',"Then get it here in one piece."]]]]}];
+ const i9=s2Idx('m9_plan',n=>n&&n.if==='m1_card');
+ if(i9>=0){const orig=SY_DLG.m9_plan[i9];SY_DLG.m9_plan[i9]={if:'b1_toll',eq:1,then:[['vale',"The lab door needs a Meridian keycard."],['wren~',"Which Rook has. Because we paid his toll with it. I'll find a way."]],else:[orig]}}
+ s2Ins('m4_meet',3,[{if:'b1_toll',eq:1,then:[['tamsin',"Wren says you bought your way over the bridge with Dell's card."],['tamsin',"Rook's toll. Hope it was worth it."]]}]);
+ s2Ins('m6_bram',s2Idx('m6_bram',n=>n&&n.c==='m6_deal'),[{if:'b1_toll',eq:1,then:[['bram',"Word is you paid Rook's toll on the bridge. I'll let that go. Once."]]}]);
+ s2Ins('m6_juno',1,[{if:'b1_toll',eq:1,then:[['juno',"Wait. You're the one who paid the Cordon at the bridge? ...Get me out first. We'll talk after."]]}]);
+ s2Ins('m8_ada',1,[{if:'s2_drift',eq:1,then:[['ada',"Mind you, the road folk say you share what you've got. That counts for something."]],
+  else:[{if:'s2_drift',eq:-1,then:[['ada',"Road folk say you take more than you give. I'll be watching your hands."]]}]}]);
+ s2Ins('m9_vale',2,[{if:'s2_deaths3',eq:1,then:[['vale',"How many times has the sea given you back now? Don't answer. I can see it on you."]]}]);
+ s2Ins('m7_truth',4,[{if:'s2_deaths3',eq:1,then:[['wren~',"That's why you keep walking out of the surf. Every time. God."]]}]);
+ s2Ins('m5_brief',99,[{if:'s2_lamp',eq:1,then:[['tamsin~',"And take the good batteries. You've earned the good batteries."]]}]);
+ s2Ins('m11_rook',s2Idx('m11_rook',n=>n&&n.c==='m11_rook'),[{if:'b1_toll',eq:1,then:[['rook~',"You stole my toll back. I'd admire it, if it wasn't mine."]]},
+  {if:'s2_harrow',eq:1,then:[['rook~',"Even the Dogs say you're soft. Let's test that."]]},
+  {if:'s2_deaths3',eq:1,then:[['rook~',"How many times has the sea spat you back? Meridian will want the number."]]}]);
+ s2Ins('m12_final',1,[{if:'s2_farm_fell',eq:1,then:[['wren~',"Cobb Farm is still dark. Ada's band has been static for days."]]},
+  {if:'b2_fuel',eq:1,then:[['wren~',"Bram won't come on the air. Not since the tanks."]]},
+  {if:'s2_lamp',eq:-1,then:[['wren~',"I don't know if I trust you anymore. But I'm still here. I'm always here."]]}]);
+}catch(e){console.warn('story2: dialogue patch',e)}})();
+Object.assign(SY_AMB,{
+ s2_sg_dock:[['bram~',"Dock Nine to anyone on this band! They're through the north fence and the floods are down!"]],
+ s2_sg_farm:[['ada~',"This is Ada Cobb. They're at the barn and my lamps are out. I could use that kindness now."]],
+ s2_sg_pike:[['wren~',"Pike Hollow's lamps just went out. Something is in the chapel yard. Someone get over there."]],
+ s2_win_dock:[['bram~',"Floods are back! You came. You actually came."]],
+ s2_win_farm:[['ada~',"Well. The barn's still standing. So am I."]],
+ s2_win_pike:[['wren~',"Pike Hollow is lit again. Thank you."]],
+ s2_fall_dock:[['wren~',"Dock Nine's gone dark. I can't raise Bram. I can't raise anyone."]],
+ s2_fall_farm:[['wren~',"Cobb Farm's gone quiet. Ada... Ada isn't answering."]],
+ s2_fall_pike:[['wren~',"Pike Hollow is dark. Whatever was in the chapel yard won."]],
+ s2_pact_off:[['harrow~',"You've been killing my Dogs, Sleeper. Deal's off. Lock your doors."]],
+ s2_patrol:[['wren~',"Grey armbands on my scanner, close to you. A Cordon patrol. They're not out for a walk."]]});
+Object.assign(SY_LORE,{
+ dogs:{t:'The Cinder Dogs',b:"A raider crew in rust-orange bandanas, led by a man called Harrow. They hit bases for loot, and they want Dock Nine's barge fuel."},
+ ledger:{t:'The Grey Ledger',b:"Rook's bargain with Meridian: Sleepers and samples for seats on the last flight off the coast."},
+ coldbox:{t:'The cold box',b:"A chest freezer, a bank of car batteries and stubbornness. The Lamplighters' answer to a lab."},
+ end_c:{t:'Ending: Grey Ledger',b:'You sold the marrow sample to Marshal Rook. Meridian Flight Seven took the cure off the coast.'},
+ end_d:{t:'Ending: Hearthfire',b:'You kept the sample. The camps grew a crude serum together, and enough of them were still standing to share it.'},
+ end_e:{t:'Ending: Embers',b:'You kept the sample, but too many camps had gone dark to carry it. The cure spoiled in cold boxes.'}});
+
+/* ---- new missions (appended; ids route through s2Next) ---- */
+SY_MS.push(
+ {id:'x_fuel',act:2,t:'Slack Water',g:'bram',brief:"The Cinder Dogs want Dock Nine's barge fuel, and they've asked you to help them take it.",
+  sum:"Harrow of the Cinder Dogs offered you a pact for Dock Nine's diesel. Bram asked you to stand with the Dockers instead.",
+  steps:[{t:'radio',dlg:'x_fuel_call',x:'Listen to the stranger on the band',log:'dogs'},{t:'goto',at:'dock',r:20,x:'Get to Dock Nine'},{t:'talk',npc:'bram',dlg:'x_fuel_bram',x:'Talk to Bram'}],
+  rw:{xp:[['survivor',150]],it:{bandage:2}}},
+ {id:'x_break',act:2,t:'Breakwater',g:'bram',brief:'Hold the Dock Nine shore against the Cinder Dogs.',
+  sum:'You held the Dock Nine shore with the Dockers and broke the Cinder Dog assault. Juno put up proper fences: Dock Nine is fortified.',
+  steps:[{t:'radio',dlg:'x_break_go',x:'Listen'},{t:'goto',at:'s2jetty',r:14,x:'Take position on the Dock Nine shore'},{t:'kill',sq:'dogs',x:'Break the Cinder Dog assault'},
+   {t:'talk',npc:'bram',dlg:'x_break_end',x:'Report to Bram'}],
+  rw:{xp:[['power',300]],it:{scrap:60,pistol_ammo:12},bp:['revolver','crossbow']}},
+ {id:'x_tide',act:2,t:'Low Tide',g:'harrow',brief:"Open Dock Nine's fuel valves for the Cinder Dogs after dark.",
+  sum:"You opened Dock Nine's fuel valves for the Cinder Dogs. Juno left the yards, and Dock Nine closed its gates to you.",
+  steps:[{t:'radio',dlg:'x_tide_brief',x:'Listen to Harrow'},{t:'night',x:'Wait for nightfall (rest in a safe-zone bed to skip ahead)'},{t:'goto',at:'s2tanks',r:9,x:'Slip into the Dock Nine tank farm'},
+   {t:'use',props:['s2valve1','s2valve2'],x:'Open the fuel valves',ambush:'stalk'},{t:'goto',at:'s2camp',r:14,x:'Meet the Cinder Dogs at their landing'},{t:'radio',dlg:'x_tide_end',x:'Talk to Harrow'}],
+  rw:{xp:[['agility',250]],it:{scrap:150,pistol_ammo:20}}},
+ {id:'x_card',act:3,t:'Skeleton Key',g:'wren',brief:"Take Dell's keycard back from Rook's strongbox at the bridge checkpoint.",
+  sum:"You took Dell's keycard back out of Rook's strongbox at the east bridge.",
+  steps:[{t:'radio',dlg:'x_card_brief',x:'Listen'},{t:'goto',at:'bsq',r:30,x:'Reach the Cordon checkpoint at the east bridge'},{t:'kill',sq:'box',x:'Deal with the strongbox guards'},
+   {t:'use',props:['s2box'],x:"Open Rook's strongbox",ev:['keycard']},{t:'radio',dlg:'x_card_end',x:'Listen'}],
+  rw:{xp:[['agility',200]],it:{scrap:40}}},
+ {id:'x_ledger',act:3,t:'The Grey Ledger',g:'rook',brief:'Bring the marrow sample to Marshal Rook at the depot yard and wait for the Meridian flight.',
+  sum:'You sold the marrow sample to Marshal Rook and waited for Meridian Flight Seven on the depot yard.',
+  steps:[{t:'radio',dlg:'x_ledger_brief',x:'Listen',log:'ledger'},{t:'goto',at:'depot',r:75,x:'Bring the sample to the depot yard'},{t:'talk',npc:'rook',dlg:'x_ledger_rook',x:'Hand the sample to Marshal Rook'},
+   {t:'defend',at:'s2lz',r:26,dur:70,x:'Hold the yard while the flight comes in',waves:[[0,[['runner',3],['shambler',3]]],[22,[['runner',3],['burster',1]]],[45,[['brute',1],['shambler',4]]]]},
+   {t:'radio',dlg:'x_ledger_flight',x:'Listen'},{t:'kill',sq:'lz',cond:'s2betray',x:'Survive the Cordon'},{t:'radio',dlg:'x_ledger_end',x:'Decide whether to board the flight'}],
+  rw:{xp:[['survivor',300]],it:{scrap:120,pistol_ammo:24}}},
+ {id:'x_hearth',act:3,t:'Cold Box',g:'tamsin',brief:'Bring the sample home to the Lamplight Roof and grow a cure without a lab.',
+  sum:'The Lamplighters cultured the sample in a cold box on the roof, and you carried vials to every camp still standing.',
+  steps:[{t:'radio',dlg:'x_hearth_brief',x:'Listen',log:'coldbox'},{t:'goto',at:'roof',x:'Bring the sample to the Lamplight Roof'},{t:'use',props:['s2cold'],x:'Seal the sample in the cold box'},
+   {t:'defend',at:'roofAcc',r:20,dur:80,x:'Hold the block while the culture takes (the lamps are down)',waves:[[0,[['runner',3],['shambler',4]]],[20,[['runner',3],['burster',2]]],[45,[['brute',1],['runner',3],['shambler',3]]]]},
+   {t:'radio',dlg:'x_hearth_mid',x:'Listen to Tamsin'},{t:'use',props:['s2vial:dock','s2vial:farm','s2vial:pike'],x:'Carry a vial to every standing safe zone'},
+   {t:'radio',dlg:'x_hearth_end',x:'Listen to the camps check in'}],
+  rw:{xp:[['survivor',300]],it:{medical_syringe:2,uv_flare:2}}});
+Object.assign(SY_SQUADS,{dogs:{at:'s2dogs',n:5,kits:['revolver','bow','revolver','spear','bow'],leader:1},box:{at:'bsq',n:3,kits:['revolver','bow','spear']},
+ lz:{at:'s2lz',n:4,kits:['revolver','revolver','bow','spear'],leader:1}});
+const S2_SQSTY={dogs:{team:'rd',name:'Cinder Dog',lead:'Harrow',hp:220},box:{team:'cordon',name:'Cordon Warden'},lz:{team:'cordon',name:'Cordon Warden',lead:'Marshal Silas Rook',hp:260}};
+const S2_SUM={m3:()=>SY.st.fl.b1_toll===1?"The Cordon stopped you at the east bridge. You paid Marshal Rook's toll with Dell's keycard and walked into Ironvale.":null,
+ m10:()=>{const b=SY.st.fl.b3_sample;return b===1?'You put down the Bellwether and sold its marrow to the highest bidder.':b===2?'You put down the Bellwether and kept its marrow for the camps.':null}};
+
+/* ---- props (meshes built by the story module) ---- */
+function s2Valve(q){q.cyl(.35,1.6,'#6a6e72',0,.8,0).cyl(.1,1.1,'#5a5e62',0,.9,.5,Math.PI/2,0).cyl(.26,.06,'#c03a2a',0,1.0,1.08,Math.PI/2,0,12).box(.05,.46,.05,'#c03a2a',0,1.0,1.1)}
+function s2Strong(q){q.box(.8,.5,.55,'#3a3e42',0,.25,0).box(.82,.06,.57,'#5a5e62',0,.52,0).box(.14,.14,.04,'#c8b060',0,.32,-.29).box(.9,.05,.6,'#2a2a2a',0,.02,0)}
+function s2Cold(q){q.box(1.1,.85,.7,'#e4e4dc',0,.43,0).box(1.12,.05,.72,'#9fd8ff',0,.86,0).box(.35,.25,.25,'#2a2a2a',.78,.13,0).box(.06,.06,.4,'#c03a2a',.62,.3,0)}
+function s2VialM(q){q.box(.5,.3,.36,'#d8d8d2',0,.15,0).box(.52,.04,.38,'#2fb0a0',0,.31,0).cyl(.04,.18,'#7fffd0',0,.42,0,0,0,6)}
+Object.assign(SY_PROPDEF,{s2valve1:{f:s2Valve,l:'Open the fuel valve',d:3},s2valve2:{f:s2Valve,l:'Open the fuel valve',d:3},s2box:{f:s2Strong,l:"Open Rook's strongbox",d:4},
+ s2cold:{f:s2Cold,l:'Seal the sample in the cold box',d:4},'s2vial:dock':{f:s2VialM,l:'Leave a vial in the cold store',d:2.5},'s2vial:farm':{f:s2VialM,l:'Leave a vial in the cold store',d:2.5},
+ 's2vial:pike':{f:s2VialM,l:'Leave a vial in the cold store',d:2.5}});
+
+/* ---- faction caches (looting them costs standing) ---- */
+const S2_CACHE={cordon:{n:'Cordon supply crate',f:'cordon',at:'cCordon',it:{pistol_ammo:14,bandage:3,scrap:45}},
+ dock:{n:"Dockers' tool locker",f:'dock',at:'cDock',it:{metal_frag:120,scrap:35,lgf:20}},
+ dogs:{n:'Cinder Dog stash',f:'dogs',at:'cDogs',it:{scrap:70,pistol_ammo:10,gunpowder:30}}};
+
+/* ---- remarks: characters remember ---- */
+const s2Fell=z=>!!(S2.st.zs[z]&&S2.st.zs[z].fell);
+const s2Looted=id=>!!(S2.st.fl['lt_'+id]);
+const S2_REM=[
+ ['wren',()=>SY.st.fl.b1_toll===1,"You handed Dell's card to Rook. I still think about that."],
+ ['wren',()=>S2.st.cnt.deaths>=3,()=>"That's "+S2.st.cnt.deaths+" times the sea has given you back. Stop testing it."],
+ ['wren',()=>(S2.st.fl.night|0)>=1,"Tamsin says you held the streets after dark. She doesn't say that about anyone."],
+ ['wren',()=>s2Fell('farm'),"Cobb Farm's dark. I keep calling Ada's band anyway."],
+ ['wren',()=>S2.st.cnt.recruit>0,"You keep picking up strays. Good. Otherwise the list of names only gets shorter."],
+ ['tamsin',()=>S2.st.cnt.shared>=2,"You keep turning up with food for my people. I notice."],
+ ['tamsin',()=>S2.st.cnt.exec>0,"Heard you shot someone with their hands up. Don't bring that up my fire escape."],
+ ['tamsin',()=>S2.st.cnt.spared>0,"You let one walk. Out here that's either stupid or brave. I'm still deciding which."],
+ ['tamsin',()=>S2.st.cnt.held>0,"You went when a camp called for help. That's the whole job, Sleeper."],
+ ['bram',()=>S2.st.done.includes('x_break'),"You stood on the shore with us. Dock Nine won't forget."],
+ ['bram',()=>S2.st.fl.harrow===1,"You let Harrow walk. I'd have dropped him in the harbour. Maybe you're right."],
+ ['bram',()=>S2.st.fl.harrow===2,"Harrow begged, I heard. You didn't listen. Can't say I would have."],
+ ['bram',()=>s2Looted('dock'),"Somebody cleaned out our tool locker. Smelled of salt and Sleeper."],
+ ['juno',()=>SY.st.fl.b1_toll===1,"You paid the Cordon at the bridge. The same Cordon that put me in a box."],
+ ['juno',()=>S2.st.done.includes('x_break'),"I welded spikes on the yard fence. Ugly. Works."],
+ ['juno',()=>S2.st.cnt.cordonK>=8,"Grey armbands are scared of you now. Good."],
+ ['ada',()=>S2.st.cnt.shared>=1,"You feed people. My husband would have liked you."],
+ ['ada',()=>S2.st.cnt.innocents>0,"There's blood on your boots that isn't from the infected. Wipe them before my porch."],
+ ['ada',()=>!!(S2.st.zs.farm&&S2.st.zs.farm.fort),"The fences you saved are holding. The hens are laying again."],
+ ['vale',()=>S2.st.cnt.deaths>=3,"How many times now? Each return costs something. You just can't see the bill yet."],
+ ['vale',()=>S2.st.cnt.exec>0,"Mercy is a muscle. You've stopped using it."],
+ ['vale',()=>s2Looted('cordon'),"Robbing the Cordon. I can't fault the target."]];
+const S2_HOST={wren:["I'm not talking to you right now. Find another frequency.","Don't. Just don't."],tamsin:["You don't get my lamps, my bed or my time. Off my roof.","Twelve people sleep here. You make that harder."],
+ bram:["Turn around. Dock Nine's closed to you.","I trade fair. You don't. We're done."],juno:["Ninety-one bolts in that cage. I'm counting yours now.","Walk away while I'm still pretending you're not here."],
+ ada:["Get off my land before I remember where I put the shells.","The hens don't like you. Neither do I."],vale:["Please go. The voices like you more than I do.","I have nothing left to give you."],rook:['Keep walking, Sleeper.']};
+const S2_IDLE_T={wren:["I saved you a spot by the radio. Nobody else gets that spot.","When I read the names at night, I check yours isn't on the list."],
+ tamsin:["Bed's made. Lamps are hot. Stay a while, for once.","If you need batteries, ask. For you, I'll find some."],
+ bram:["Anything Dock Nine has, you can have at cost. Don't tell the others.","Juno named a winch after you. It's the reliable one."],
+ juno:["Bring me something broken. I'm bored and I like you.","Bram pretends he isn't proud of you. He's terrible at it."],
+ ada:["Sit. Eat. You look like the sea chewed on you.","Corin asks after you. In his way."],
+ vale:["You give me hope, which is unkind of you. I'd stopped needing it.","The voices go quiet when you're here. I don't know why."]};
+const S2_THANK=["That'll feed someone tonight. Thank you.","You didn't have to. That's why it matters.","I'll make sure it goes to someone who needs it.","Generous. I'll remember."];
+
+/* ---- core helpers ---- */
+function s2MeName(){return NET.role?(NET.name||'Host'):'You'}
+function s2NameOf(from){if(!from||from==='me'||from===NET.myId)return s2MeName();return NET.names[from]||'Friend'}
+function s2Day(){return S?Math.floor(S.time/(S.dayLen||600))+1:1}
+const s2Std=v=>v>=25?1:v<=-25?-1:0;
+function s2FacStd(f){return s2Std(S2.st.rep[f]||0)}
+function s2ChStd(id){const f=S2_CHF[id];return s2Std((S2.st.tr[id]||0)+(f?(S2.st.rep[f]||0)*.6:0))}
+function s2Pick(a){return Array.isArray(a)&&a.length?a[Math.floor(Math.random()*a.length)]:''}
+function s2PathId(){const p=S2.st.pth,L=[['m',p.m||0],['w',p.w||0],['g',p.g||0]].sort((a,b)=>b[1]-a[1]);return L[0][1]>=4&&L[0][1]>=L[1][1]*1.25?L[0][0]:''}
+function s2Dirty(){S2.rt.dirty=true}
+function s2Apply(fx){if(!fx||!S2.st)return;const st=S2.st;for(const f in S2_FAC)if(fx[f])st.rep[f]=clamp((st.rep[f]||0)+fx[f],-100,100);
+ if(fx.tr)for(const c in fx.tr)st.tr[c]=clamp((st.tr[c]||0)+fx.tr[c],-100,100);for(const a of['m','w','g'])if(fx[a])st.pth[a]=+((st.pth[a]||0)+fx[a]).toFixed(2);s2Dirty()}
+function s2Event(t,kind){const st=S2.st;st.ev.push({t:String(t),k:kind||'',d:s2Day()});if(st.ev.length>40)st.ev.splice(0,st.ev.length-40);s2Dirty()}
+function s2Note(key,t){const e=S2.st.dec.find(d=>d.k===key);if(e&&!e.fx.includes(t))e.fx.push(t);s2Dirty()}
+function s2Decide(key,i,txt,by,quiet){const st=S2.st,C=S2_CHOICES[key];const e={k:key,i,t:C?C.t:key,c:String(txt||'').replace(/^"|"$/g,''),by:by||'',d:s2Day(),fx:[]};
+ st.dec=st.dec.filter(d=>d.k!==key);st.dec.push(e);const o=C&&C.o&&C.o[i];if(o){s2Apply(o);if(o.note)e.fx.push(o.note)}
+ if(key==='b1_toll'&&i===1){SY.st.ev=SY.st.ev.filter(k=>k!=='keycard')}
+ s2Dirty();if(!quiet)s2Derive()}
+function s2Fx(e){s2PlayFx(e);if(NET.role==='host')netBroadcast({k:'s2_fx',e})}
+function s2Act(a,d){d=d||{};if(syHost())s2Handle(a,d,NET.myId||'me');else hostSend(Object.assign({k:'s2_a',a},d))}
+function s2Known(f){const st=SY.st,s=S2.st;if(!st.on&&!st.fin&&!s.done.length)return false;
+ switch(f){case'lamp':return !!st.met.wren;case'dock':return !!st.met.bram;case'cordon':return !!st.met.rook||s.done.includes('m3')||s.cnt.cordonK>0;
+  case'dogs':return !!st.met.harrow||s.cnt.dogsK>0;default:return true}}
+function s2Closed(zid){const zs=S2.st.zs[zid];if(zs&&zs.closed)return true;const Z=syZone(zid);return !!(Z&&Z.npc&&!S2.st.ch[Z.npc]&&s2ChStd(Z.npc)<0)}
+function s2Standing(zid){return !!SY.st.zn[zid]&&!s2Fell(zid)&&!s2Closed(zid)}
+function s2GainAll(it,nm){let any=false;for(const k in it)if(ITEMS[k]&&it[k]>0){gain(k,it[k]|0);any=true}if(any){try{updateHotbar()}catch(e){}if(nm)feedMsg('Took the '+nm)}}
+
+/* ---- derived flags for dialogue (host) and standing-change notices ---- */
+function s2Derive(){if(!SY.st||!S2.st)return;const fl=SY.st.fl,st=S2.st;let ch=false;const set=(k,v)=>{if(fl[k]!==v){fl[k]=v;ch=true}};
+ for(const f in S2_FAC)set('s2_'+f,s2FacStd(f));for(const c in S2_CHF)set('s2c_'+c,s2ChStd(c));
+ set('s2_deaths3',st.cnt.deaths>=3?1:0);set('s2_harrow',st.fl.harrow|0);set('s2_rook',st.fl.rook|0);set('s2_juno_gone',st.ch.juno?1:0);set('s2_vale_gone',st.ch.vale?1:0);
+ for(const z of['dock','farm','pike'])set('s2_'+z+'_fell',s2Fell(z)?1:0);set('s2_path',s2PathId());set('s2_night',st.fl.night|0);
+ if(ch&&syHost())syDirty();if(syHost())s2StdCheck()}
+function s2StdCheck(){const cur={};for(const f in S2_FAC)cur[f]=s2FacStd(f);const last=S2.lastStd;S2.lastStd=cur;if(!last)return;const st=S2.st;
+ for(const f in cur){if(cur[f]===last[f])continue;
+  if(s2Known(f)){const n=S2_FAC[f].n;s2Fx({t:'toast',s:cur[f]>last[f]?(cur[f]===1?n+' trust you now.':n+' are willing to hear you out again.'):(cur[f]===-1?n+' want nothing to do with you.':n+' are wary of you now.')})}
+  if(f==='drift')s2SurvNudge(cur[f]-last[f]);
+  if(f==='dogs'&&cur[f]===-1&&SY.st.fl.b2_fuel===1&&!st.fl.pactBroken){st.fl.pactBroken=1;s2Event('The Cinder Dogs called off their pact. Raids are back on.','bad');s2Note('b2_fuel','You broke faith with the Dogs. The pact is off.');s2Fx({t:'amb',id:'s2_pact_off'})}}}
+
+/* ---- locations (deterministic, from static terrain and the story's locations) ---- */
+function s2Land(cx,cz,dmin,dmax,a0,outside){for(let k=0;k<64;k++){const a=a0+k*2.39996,d=dmin+((k*7)%5)/4*(dmax-dmin);const x=cx+Math.sin(a)*d,z=cz+Math.cos(a)*d;
+  if(!(groundH(x,z)>.9))continue;if(!syClear(x,z,.8))continue;if(outside){let bad=false;for(const Z of SY_ZONES)if(dist2(x,z,Z.x,Z.z)<Z.r+5){bad=true;break}if(bad)continue}return{x,z,y:groundH(x,z)}}
+ return{x:cx,z:cz,y:groundH(cx,cz)}}
+function s2Locs(){const L={},Y=SY.L;const dock=syZone('dock')||{x:Y.dock.x,z:Y.dock.z,r:26};
+ L.s2jetty=s2Land(dock.x,dock.z,dock.r*.55,dock.r*.85,1.1);L.s2dogs=s2Land(dock.x,dock.z,dock.r+20,dock.r+40,1.3,true);
+ L.s2tanks=s2Land(dock.x,dock.z,8,16,2.6);L.s2v1=s2Land(L.s2tanks.x,L.s2tanks.z,1.5,3,0);L.s2v2=s2Land(L.s2tanks.x,L.s2tanks.z,3.2,5,2.2);
+ L.s2camp=s2Land(dock.x,dock.z,110,160,3.9,true);L.cDock=s2Land(dock.x,dock.z,5,10,4.4);L.cDogs=s2Land(L.s2camp.x,L.s2camp.z,3,8,.7,true);
+ L.cCordon=s2Land(Y.bsq.x,Y.bsq.z,7,15,5.1,true);L.s2boxP=s2Land(Y.bsq.x,Y.bsq.z,3,7,2.2,true);
+ L.s2lz={x:Y.dsq.x,z:Y.dsq.z,y:groundH(Y.dsq.x,Y.dsq.z)};L.s2rookP=s2Land(Y.dsq.x,Y.dsq.z,2,5,1.7);
+ const roof=syZone('roof');if(roof){const o=roof.radio||roof.stash||roof;L.s2coldP={x:o.x+(roof.radio?-1.4:1.4),z:o.z+(roof.radio?.6:1.2),y:roof.y}}else L.s2coldP=Object.assign({},Y.roof);
+ for(const z of['dock','farm','pike']){const Z=syZone(z);if(!Z)continue;const o=Z.stash||Z;const y=o.y!==undefined?o.y:groundH(o.x,o.z);L['s2vial:'+z]={x:o.x+1.3,z:o.z,y:groundH(o.x+1.3,o.z)||y}}
+ return L}
+function s2L(){if(S2.L)return S2.L;if(!SY.L||!SY_ZONES.length)return null;try{S2.L=s2Locs()}catch(e){S2.L=null;if(S2.err++<3)console.warn('story2: locations',e)}return S2.L}
+
+/* ---- one-time scene build: barricades for fortified zones ---- */
+function s2BuildOnce(){S2.built=true;for(const Z of SY_ZONES){if(Z.r0===undefined)Z.r0=Z.r;if(Z.roof)continue;const p=syP();let n=0;
+  for(let k=0;k<8;k++){const a=k/8*Math.PI*2+.4,rr=Z.r0*.86;const x=Z.x+Math.sin(a)*rr,z=Z.z+Math.cos(a)*rr;const g=groundH(x,z);if(!(g>.3))continue;n++;
+   syAt(p,x,g,z,a,q=>{syBags(q,0,0,3,0);for(const sx of[-1.2,0,1.2])q.stick(sx,0,-.5,sx+.15,1.5,.6,.06,'#5a4630');q.box(3,.12,.12,'#6a5236',0,.95,.15)})}
+  if(!n)continue;try{const m=new THREE.Mesh(p.geo(),MAT.vc);m.castShadow=true;m.receiveShadow=true;m.visible=false;scene.add(m);S2.bar[Z.id]=m}catch(e){}}}
+function s2MakeCaches(){S2.cm={};const L=s2L();if(!L)return;for(const id in S2_CACHE){const p0=L[S2_CACHE[id].at];if(!p0)continue;
+  try{const p=syP();syAt(p,p0.x,p0.y,p0.z,(p0.x*7+p0.z)%6,q=>{if(id==='cordon'){q.box(1.2,.7,.8,'#5a5e58',0,.35,0).box(1.22,.08,.82,'#8a8c8e',0,.72,0).box(.6,.12,.02,'#c03a2a',0,.45,-.41).box(.9,.5,.7,'#4a4e48',.2,1.0,0)}
+    else if(id==='dock'){q.box(.9,1.9,.55,'#33503f',0,.95,0).box(.92,.05,.57,'#e08a4a',0,1.9,0).box(.04,.5,.04,'#c8c8c0',.3,1.0,-.29).box(.8,.08,.5,'#2a2a2a',0,.04,0)}
+    else{q.box(1.4,.5,1,'#6a4a2a',0,.25,0).box(1.5,.35,1.1,'#c26a1e',0,.62,0,.1).box(.5,.3,.4,'#3a3a3a',.4,.95,.1)}});
+   const m=new THREE.Mesh(p.geo(),MAT.vc);m.castShadow=true;m.receiveShadow=true;world.add(m);S2.cm[id]=m}catch(e){}}}
+
+/* ---- world state application (all peers) ---- */
+function s2OnState(){if(!S2.st)return;try{
+ for(const Z of SY_ZONES){if(Z.r0===undefined)Z.r0=Z.r;const zs=S2.st.zs[Z.id]||{};Z.r=Z.r0+(zs.fort&&!zs.fell?6:0);const b=S2.bar[Z.id];if(b)b.visible=!!(zs.fort&&!zs.fell)}
+ const H=typeof syHUD==='function'?syHUD():null,sg=S2.st.sg,k=sg?sg.z+sg.ph:'';
+ if(k!==S2.sgKey){S2.sgKey=k;if(H&&typeof H.setWaypoint==='function'){try{if(sg){const Z=syZone(sg.z);if(Z)H.setWaypoint('s2sg',{x:Z.x,z:Z.z,label:(sg.ph==='warn'?'Siege: ':'Relight: ')+Z.n,color:'#ff7a5a'})}else if(typeof H.clearWaypoint==='function')H.clearWaypoint('s2sg')}catch(e){}}}
+ if(SY.jOpen)syJRender()}catch(e){if(S2.err++<4)console.warn('story2: state',e)}}
+
+/* ---- routing ---- */
+function s2Next(id){const f=SY.st.fl;switch(id){
+ case'm6':return'x_fuel';case'x_fuel':return f.b2_fuel===1?'x_tide':'x_break';case'x_break':case'x_tide':return'm7';
+ case'm10':{const b=f.b3_sample|0;if(b===1)return'x_ledger';if(b===2)return'x_hearth';return(f.b1_toll===1&&!f.s2card)?'x_card':'m11'}
+ case'x_card':return'm11';case'm12':case'x_ledger':case'x_hearth':return null;
+ default:{const i=SY_MS.findIndex(m=>m.id===id);const n=SY_MS[i+1];return n&&/^m\d+$/.test(n.id)?n.id:null}}}
+function s2Route(stop){const out=[];let id='m1';for(let k=0;k<30&&id;k++){if(id===stop)break;out.push(id);id=s2Next(id)}return out}
+function s2MisNo(){return(S2.st?S2.st.done.length:0)+1}
+function s2MisCount(){try{const L=s2Route(null);return L.length}catch(e){return SY_MS.length}}
+function s2Finish(e){const st=SY.st;st.end=e;S2.st.end=e;const lk='end_'+e;if(!st.log.includes(lk))st.log.push(lk);
+ const rw={a:{xp:[['survivor',600]],it:{medical_syringe:3,uv_flare:3}},b:{xp:[['power',600]],it:{scrap:150,uv_flare:2}},c:{xp:[['survivor',400]],it:{scrap:300,pistol_ammo:30}},
+  d:{xp:[['survivor',700]],it:{medical_syringe:4,uv_flare:3}},e:{xp:[['survivor',300]],it:{uv_flare:2}}}[e];
+ if(e==='b'&&!S2.st.ch.vale){S2.st.ch.vale='left'}
+ s2Event('Ending: '+S2_END[e]+'.','end');syReward(lk,rw);syFx({t:'epi',e});st.fin=1;st.mi=SY_MS.length;st.si=0;st.sd={b:0,u:{}};s2Dirty();s2Derive();syDirty();syOnState()}
+function s2HearthOK(){const n=['dock','farm','pike'].filter(s2Standing).length;const sc=n+(s2FacStd('lamp')>0?1:0)+(s2FacStd('drift')>0?1:0)+(s2FacStd('dock')>0?1:0)+(s2PathId()==='m'?1:0);return n>=2&&sc>=4}
+function s2MissionStart(id){const st=S2.st;if(st.started[id])return;st.started[id]=1;
+ if(id==='x_ledger'){SY.st.fl.s2betray=s2FacStd('cordon')>0?0:1;if(!st.ch.vale){st.ch.vale='dead';s2ZoneFall('pike',true);s2Event('The Cordon raided Pike Hollow. Dr. Corin Vale is dead.','bad');s2Note('b3_sample','The Cordon raided Pike Hollow. Vale died there.')}}
+ if(id==='x_hearth'&&!st.ch.vale){st.ch.vale='left';s2Event('Dr. Corin Vale left the chapel and walked into the hollow.','');s2Note('b3_sample','Vale walked out of Pike Hollow and did not come back.')}
+ s2Dirty();s2Derive()}
+function s2OnDone(id){const st=S2.st;s2Apply(S2_DONE[id]);
+ if(id==='m3'&&SY.st.fl.b1_toll===1)s2Note('b1_toll','The Cordon let you pass. Rook kept the card.');
+ if(id==='x_break'){const zs=st.zs.dock||(st.zs.dock={});zs.fort=1;s2Event('Dock Nine is fortified: spiked fences and a wider safe zone.','good');s2Note('b2_fuel','Dock Nine is fortified.')}
+ if(id==='x_tide'){if(!st.ch.juno){st.ch.juno='left'}const zs=st.zs.dock||(st.zs.dock={});zs.closed=1;s2Event('Juno Kessler left Saltreach. Dock Nine closed its gates to you.','bad');
+  s2Note('b2_fuel','Juno left the yards. Dock Nine is closed to you.');s2Note('b2_fuel','The Cinder Dogs swore off raiding your bases.')}
+ if(id==='x_card'){SY.st.fl.s2card=1;s2Note('b1_toll',"You took Dell's card back from Rook's strongbox.")}
+ if(id==='m11'&&st.fl.rook!==1&&!st.ch.rook)st.ch.rook='dead';
+ s2Dirty();s2Derive()}
+
+/* ---- surrender: Cordon wardens and Cinder Dogs (not raid crews or survivors) ---- */
+function s2CanSurr(n){return !!(n&&n.t==='npc'&&!n.dead&&!n.friendly&&!n.rd&&!n.sv&&!n.s2Sur&&!n.s2Flee&&(n.team==='rd'||n.team==='cordon'))}
+function s2SurIds(){return S2.rt.sur.filter(n=>n.s2Sur&&!n.dead).map(n=>n.id)}
+function s2Surrender(n){n.s2Sur=1;n.s2SurT=45;n.state='wander';n.foe=null;n.speed=0;n.target=null;if(!S2.rt.sur.includes(n))S2.rt.sur.push(n);
+ s2Fx({t:'sur',nm:n.name||'They',x:+n.x.toFixed(1),z:+n.z.toFixed(1)});s2Dirty()}
+function s2SurFx(n,good){const tm=n.team,L=n.s2Lead,st=S2.st;
+ if(good){st.cnt.spared++;s2Apply(tm==='rd'?{dogs:6,m:1}:{cordon:5,m:1});
+  if(L==='harrow'){st.fl.harrow=1;s2Apply({dogs:15,tr:{harrow:25},m:1.5});s2Event('You let Harrow walk away from the Dock Nine shore.','good');s2Note('b2_fuel','You let Harrow walk.')}
+  else if(L==='rook'){st.fl.rook=1;s2Apply({cordon:12,tr:{rook:20},m:1.5});s2Event('You let Marshal Rook walk away with his hands up.','good')}
+  else if(st.cnt.spared===1)s2Event('You let a beaten '+(tm==='rd'?'Cinder Dog':'Cordon warden')+' walk away.','good')}
+ else{st.cnt.exec++;s2Apply(tm==='rd'?{dogs:-10,w:2,lamp:-3}:{cordon:-8,w:2,lamp:-3});
+  if(L==='harrow'){st.fl.harrow=2;s2Apply({dogs:-25,tr:{harrow:-50},w:2.5});s2Event('You shot Harrow with his hands up.','bad');s2Note('b2_fuel','You shot Harrow while he surrendered.')}
+  else if(L==='rook'){st.fl.rook=2;s2Event('You shot Marshal Rook with his hands up.','bad')}
+  else if(st.cnt.exec===1)s2Event('You shot someone who had surrendered.','bad')}
+ if(L)try{SY.st.sd.lk=1}catch(e){}s2Dirty();s2Derive()}
+function s2Spare(n,by,timeout){if(!n||!n.s2Sur)return;n.s2Sur=0;n.s2Flee={t:7};if(!timeout){s2SurFx(n,true);s2Fx({t:'toast',s:(by&&by!=='You'?by+' let ':'You let ')+(n.name||'them')+' go.'})}else{if(n.s2Lead==='harrow'&&!S2.st.fl.harrow)S2.st.fl.harrow=3}s2Dirty()}
+function s2RemoveNpc(n){n.dead=true;n.rmv=true;npcs=npcs.filter(q=>q!==n);try{world.remove(n.obj)}catch(e){}}
+function s2SurTick(dt){const L=S2.rt.sur;for(let i=L.length-1;i>=0;i--){const n=L[i];if(n.dead||!npcs.includes(n)){L.splice(i,1);s2Dirty();continue}
+ if(n.s2Sur){n.s2SurT-=dt;n.speed=0;const p=syNearestP(n.x,n.z);if(p)n.yaw=Math.atan2(p.x-n.x,p.z-n.z);if(n.s2SurT<=0)s2Spare(n,'',true)}
+ else if(n.s2Flee){const f=n.s2Flee;f.t-=dt;const p=syNearestP(n.x,n.z)||P;const a=Math.atan2(n.x-p.x,n.z-p.z);try{moveCreature(n,n.x+Math.sin(a)*8,n.z+Math.cos(a)*8,6.2,dt,.4)}catch(e){}if(f.t<=0){s2RemoveNpc(n);L.splice(i,1);s2Dirty();continue}}
+ try{animateNpc(n,dt)}catch(e){}}}
+{const _u=updateNpcs;updateNpcs=function(dt){if(!S2.rt.sur.length)return _u.apply(this,arguments);const hid=S2.rt.sur.slice();npcs=npcs.filter(n=>!(n.s2Sur||n.s2Flee));
+  try{return _u.apply(this,arguments)}finally{for(const n of hid)if(!n.dead&&!n.rmv&&!npcs.includes(n))npcs.push(n)}}}
+{const _i=idleNpcs;idleNpcs=function(dt){if(!S2.rt.sur.length)return _i.apply(this,arguments);const hid=S2.rt.sur.slice();npcs=npcs.filter(n=>!(n.s2Sur||n.s2Flee));
+  try{return _i.apply(this,arguments)}finally{for(const n of hid)if(!n.dead&&!n.rmv&&!npcs.includes(n))npcs.push(n)}}}
+{const _h=hostile;hostile=function(n,t){if(t&&(t.s2Sur||t.s2Flee))return false;return _h.apply(this,arguments)}}
+{const _d=damageNpc;damageNpc=function(n,dmg,att,head,wname){try{if(NET.role!=='client'&&s2CanSurr(n)&&!n.s2Roll&&(att==='player'||att===P||(att&&att.t==='rplayer'))){
+  const lead=!!n.s2Lead,after=n.hp-dmg;if(after<=(lead?70:32)){n.s2Roll=1;if(lead||Math.random()<.42){if(after<=0)dmg=Math.max(0,n.hp-(lead?12:6));const r=_d.call(this,n,dmg,att,head,wname);if(!n.dead)s2Surrender(n);return r}}}}catch(e){}
+ return _d.apply(this,arguments)}}
+INTERACT_EXT.unshift(a=>{if(a&&a.kind==='npc'&&a.e&&a.e.s2Sur&&!a.e.dead){S2.spLbl='Let '+(a.e.name||'them')+' go';return{kind:'s2sp',e:a.e}}return null});
+INTERACT_DO.s2sp=t=>{if(t&&t.e)s2Act('spare',{id:t.e.id})};
+try{Object.defineProperty(PROMPTS,'s2sp',{get(){return S2.spLbl||'Let them go'},enumerable:true,configurable:true})}catch(e){PROMPTS.s2sp='Let them go'}
+
+/* ---- kills, night heroics, deaths ---- */
+function s2ByP(src){return src==='player'||src===P||!!(src&&typeof src==='object'&&src.t==='rplayer')}
+function s2OnKill(t,src){const st=S2.st,c=st.cnt,byP=s2ByP(src);
+ if(t.t==='npc'){
+  if(t.s2Sur){t.s2Sur=0;if(byP)s2SurFx(t,false);return}
+  if(t.s2Lead==='harrow'&&!st.fl.harrow){st.fl.harrow=3}if(t.s2Lead==='rook'&&!st.fl.rook){st.fl.rook=3}
+  if(!byP)return;
+  if(t.team==='rd'||t.role==='raider'||t.rdc){c.dogsK++;s2Apply({dogs:-1.2,w:.15})}
+  else if(t.team==='cordon'){c.cordonK++;s2Apply({cordon:-1,w:.1})}
+  else if(t.sv){if(t.sv.bandit||t.sv.revealed||t.team==='bandit'){c.bandits++;s2Apply({drift:.6})}
+   else{c.innocents++;s2Apply({drift:-15,w:2.5,lamp:-4});s2Event('You killed '+(t.name||'a survivor')+', who had done nothing to you.','bad')}}
+  s2Dirty();return}
+ if(t.t==='z'&&byP&&isNight()){c.night++;if(t.kind==='stalker')c.stalkers++;const score=c.night+c.stalkers*3;const lv=score>=90?3:score>=40?2:score>=15?1:0;
+  if(lv>(st.fl.night|0)){st.fl.night=lv;s2Apply({lamp:4,drift:3,m:.5});s2Event(['','Night heroics: you held the streets after dark.','Night heroics: the Lamplighters talk about your nights.','Night heroics: the dark has started to avoid you.'][lv],'good');s2Fx({t:'toast',s:'Night heroics. Word gets around.'})}
+  if(c.night%5===0)s2Dirty()}}
+onHook('kill',(t,src)=>{if(!t||NET.role==='client'||!S2.st)return;try{s2OnKill(t,src)}catch(e){}});
+onHook('death',()=>{if(!S2.st)return;S2.me.deaths=(S2.me.deaths|0)+1;s2Act('death')});
+
+/* ---- sharing, looting, relighting (host) ---- */
+function s2Handle(a,d,from){const st=S2.st;if(!st)return;switch(a){
+ case'share':{const id=String(d.npc||''),n=clamp(d.n|0,0,10);if(!SY_CH[id]||!n)return;const key=id+':'+s2Day();const k=st.shareD[key]=(st.shareD[key]|0)+1;const g=3/k;const f=S2_CHF[id];
+  const fx={tr:{},m:.3};fx.tr[id]=g*2;if(f)fx[f]=g;s2Apply(fx);st.cnt.shared+=n;if(st.cnt.shared===n)s2Event(s2NameOf(from)+' shared supplies with '+SY_CH[id].n+'.','good');
+  for(const k2 in st.shareD)if(!k2.endsWith(':'+s2Day()))delete st.shareD[k2];s2Derive();break}
+ case'loot':{const id=String(d.id||''),C=S2_CACHE[id];if(!C||s2CacheLooted(id))return;st.caches[id]=S.time;st.cnt.loot++;st.fl['lt_'+id]=1;const fx={g:1};fx[C.f]=-12;s2Apply(fx);
+  s2Event(s2NameOf(from)+' looted the '+C.n+'. '+S2_FAC[C.f].n+' will hear about it.','bad');const it={};for(const k in C.it)if(ITEMS[k])it[k]=C.it[k];
+  if(!from||from==='me'||from===NET.myId)s2GainAll(it,C.n);else sendTo(from,{k:'s2_lt',it,nm:C.n});s2Derive();break}
+ case'spare':{const n=npcs.find(q=>q.id===d.id);if(n&&n.s2Sur)s2Spare(n,s2NameOf(from));break}
+ case'relight':s2DoRelight(String(d.z||''),d.i|0);break;
+ case'death':st.cnt.deaths++;s2Dirty();s2Derive();break}}
+function s2CacheLooted(id){const t=S2.st.caches[id];return typeof t==='number'&&S&&S.time-t<S.dayLen*2&&S.time>=t}
+function s2ShareTake(){const L=[];for(const id in P.inv){const it=ITEMS[id];if(!it||!(P.inv[id]>0))continue;if(it.cat!=='Food'&&it.cat!=='Medical')continue;if(/raw|salt|seed|spoil|rot|empty/.test(id))continue;if(P.hot.indexOf(id)>=0&&P.inv[id]<2&&it.cat==='Medical')continue;L.push(id)}
+ L.sort((a,b)=>(ITEMS[b].cat==='Food')-(ITEMS[a].cat==='Food'));const got=[];let n=0;for(const id of L){if(n>=3)break;take(id,1);got.push(ITEMS[id].n);n++}
+ if(n){try{updateHotbar()}catch(e){}feedMsg('Shared: '+got.join(', '))}return n}
+
+/* ---- safe-zone sieges ---- */
+const S2_SG={warn:150,fight:150};
+function s2SiegeElig(){const st=S2.st,y=SY.st,d=st.done,m=syMis(),s=syStep();const busy=!!(s&&['kill','defend','boss','escort','run'].includes(s.t));if(busy)return[];
+ const L=[];const ok=z=>{const zs=st.zs[z]||{};return !!y.zn[z]&&!zs.fell&&(zs.held|0)<2};
+ if(ok('dock')&&(d.includes('x_break')||d.includes('x_tide')||(d.includes('m6')&&y.fl.b2_fuel===-1))&&!(m&&['x_fuel','x_break','x_tide'].includes(m.id)))L.push('dock');
+ if(ok('farm')&&d.includes('m8')&&!(m&&m.id==='m9'))L.push('farm');if(ok('pike')&&y.fin)L.push('pike');
+ return L.filter(z=>!((st.zs[z]||{}).fort&&Math.random()<.5))}
+function s2SiegeSched(){const st=S2.st;if(st.sg||!S.active)return;if(!st.nextSG||st.nextSG>S.time+S.dayLen*4){st.nextSG=S.time+S.dayLen*R(1,1.6);return}if(S.time<st.nextSG)return;
+ let red=false;try{red=typeof redMoon==='function'&&redMoon()}catch(e){}if(red){st.nextSG=S.time+S.dayLen*.3;return}
+ const L=s2SiegeElig();if(!L.length){st.nextSG=S.time+S.dayLen*.5;return}s2SiegeStart(pick(L))}
+function s2SiegeStart(z,fast){const st=S2.st,Z=syZone(z);if(!Z)return;st.sg={z,ph:'warn',left:fast?20:S2_SG.warn,wt:0};
+ s2Fx({t:'amb',id:'s2_sg_'+z});s2Fx({t:'toast',s:Z.n+' is under attack! Get there before it falls.'});s2Dirty()}
+function s2ZoneDark(z){SY.st.zn[z]=0;for(let i=0;i<4;i++)delete SY.st.lit[z+':l'+i];syDirty();syOnState()}
+function s2ZoneLit(z){SY.st.zn[z]=1;for(let i=0;i<4;i++)SY.st.lit[z+':l'+i]=1;syDirty();syOnState()}
+function s2SiegeWave(Z,n){const night=isNight();const kinds=night?['shambler','runner','runner','burster','stalker']:['shambler','shambler','runner','runner','burster'];
+ for(let i=0;i<n;i++){let kind=pick(kinds);if(i===0&&Math.random()<.3)kind='brute';let x=0,z=0,ok=false;for(let k=0;k<14&&!ok;k++){const a=R(0,6.283),d=R(Z.r0+8,Z.r0+22);x=Z.x+Math.sin(a)*d;z=Z.z+Math.cos(a)*d;ok=groundH(x,z)>.6}
+  if(!ok)continue;const tgt=syNearestP(x,z);let zb=null;try{zb=spawnZombie(kind,x,z,{state:tgt?'hunt':'idle',hunt:tgt||null,sy:1})}catch(e){zb=null}if(zb){zb.s2W=1;S2.rt.wave.push(zb)}}}
+function s2SiegeTick(dt){const st=S2.st,sg=st.sg;if(!sg)return;const Z=syZone(sg.z);if(!Z){st.sg=null;s2Dirty();return}
+ let near=false;for(const p of syPlayers())if(dist2(p.x,p.z,Z.x,Z.z)<Z.r0+20){near=true;break}
+ const sec=Math.floor(sg.left);sg.left-=dt;
+ if(sg.ph==='warn'){if(near){sg.ph='fight';sg.left=S2_SG.fight;sg.wt=0;s2ZoneDark(Z.id);s2Fx({t:'toast',s:'The lamps are out! Relight all four UV lamps at '+Z.n+'.'});s2Dirty()}else if(sg.left<=0){s2ZoneFall(Z.id);return}}
+ else{sg.wt-=dt;if(sg.wt<=0){sg.wt=22;s2SiegeWave(Z,3+Math.min(4,syPlayers().length*2))}
+  let lit=0;for(let i=0;i<Z.lamps.length;i++)if(SY.st.lit[Z.id+':l'+i])lit++;if(lit>=Math.max(1,Z.lamps.length)){s2SiegeWin(Z);return}if(sg.left<=0){s2ZoneFall(Z.id);return}}
+ if(Math.floor(sg.left)!==sec&&NET.role==='host')netBroadcast({k:'s2_sg',sg})}
+function s2SiegeWin(Z){const st=S2.st,zs=st.zs[Z.id]||(st.zs[Z.id]={});const night=isNight();st.sg=null;s2ZoneLit(Z.id);zs.held=(zs.held|0)+1;st.cnt.held++;const first=!zs.fort;zs.fort=1;
+ const f=Z.id==='dock'?'dock':'drift';const fx={drift:5,m:2,lamp:3};fx[f]=(fx[f]||0)+12;if(Z.npc)fx.tr={[Z.npc]:12};s2Apply(fx);
+ s2Event('You held '+Z.n+(night?' through the night':'')+'.'+(first?' Its fences went up higher after.':''),'good');if(night){st.fl.night=Math.max(st.fl.night|0,1)}
+ s2Fx({t:'amb',id:'s2_win_'+Z.id});st.nextSG=S.time+S.dayLen*R(1.4,2.2);for(const zb of S2.rt.wave)if(zb&&!zb.dead)zb.state='investigate';S2.rt.wave.length=0;s2Dirty();s2Derive()}
+function s2ZoneFall(z,quiet){const st=S2.st,zs=st.zs[z]||(st.zs[z]={});const Z=syZone(z);if(st.sg&&st.sg.z===z)st.sg=null;s2ZoneDark(z);zs.fell=1;st.cnt.fell++;
+ const who=[];if(z==='dock'){if(!st.ch.bram){st.ch.bram='dead';who.push('Bram Kessler died with the floods.')}if(!st.ch.juno){st.ch.juno='left';who.push('Juno got out and never came back.')}}
+ if(z==='farm'&&!st.ch.ada){st.ch.ada='dead';who.push('Ada Cobb died on her porch.')}if(z==='pike'&&!st.ch.vale){st.ch.vale='dead';who.push('Corin Vale died in the chapel.')}
+ if(!quiet){const fx={lamp:-4,drift:-6};if(z==='dock')fx.dock=-10;s2Apply(fx);s2Event((Z?Z.n:z)+' fell. '+who.join(' '),'bad');s2Fx({t:'amb',id:'s2_fall_'+z})}
+ st.nextSG=S.time+S.dayLen*R(1.2,2);S2.rt.wave.length=0;s2Dirty();s2Derive()}
+function s2DoRelight(z,i){const Z=syZone(z);if(!Z||i<0||i>=Z.lamps.length)return;const st=S2.st,sg=st.sg,zs=st.zs[z]||{};const active=(sg&&sg.z===z&&sg.ph==='fight')||(zs.fell&&!SY.st.zn[z]);if(!active)return;
+ SY.st.lit[z+':l'+i]=1;syDirty();syOnState();let lit=0;for(let k=0;k<Z.lamps.length;k++)if(SY.st.lit[z+':l'+k])lit++;s2Fx({t:'toast',s:'UV lamp relit · '+lit+'/'+Z.lamps.length});
+ if(!sg&&zs.fell&&lit>=Z.lamps.length){zs.fell=0;zs.retaken=1;s2ZoneLit(z);s2Apply({lamp:6,drift:6,m:1.5});s2Event('You relit '+Z.n+'. It is a safe zone again, but the people who kept it are gone.','good');s2Dirty();s2Derive()}}
+
+/* ---- Cordon patrols (when the Cordon hates you) and raid frequency ---- */
+function s2PatrolTick(){const st=S2.st;if(s2FacStd('cordon')>=0||!st.done.includes('m3')||!S.active)return;if(!st.nextPat||st.nextPat>S.time+S.dayLen*4){st.nextPat=S.time+S.dayLen*R(.6,1);return}
+ if(S.time<st.nextPat)return;st.nextPat=S.time+S.dayLen*R(.9,1.5)*(st.ch.rook==='dead'?1.6:1);
+ if(npcs.filter(n=>n.s2Pat&&!n.dead).length>=2)return;const pl=syPlayers().filter(p=>(p.x>1440||p.z>1450)&&!safeZone(p.x,p.z));if(!pl.length)return;const p=pick(pl);
+ let c=null;for(let k=0;k<20&&!c;k++){const a=R(0,6.283),d=R(70,95);const x=p.x+Math.sin(a)*d,z=p.z+Math.cos(a)*d;if(groundH(x,z)>1&&!safeZone(x,z)&&!(typeof inMon==='function'&&inMon(x,z,10)))c={x,z}}if(!c)return;
+ const N=RI(2,3);S.npcOn=true;for(let i=0;i<N;i++){let n=null;try{n=spawnNpc(c.x+R(-3,3),c.z+R(-3,3),'hunter',pick(['revolver','bow','revolver','spear']))}catch(e){n=null}if(!n)continue;
+  n.name='Cordon Warden';n.team='cordon';n.s2Pat=1;n.state='investigate';n.target={x:p.x+R(-12,12),z:p.z+R(-12,12)};n.searchT=40}
+ s2Fx({t:'amb',id:'s2_patrol'})}
+function s2RaidSync(){if(typeof RAIDS==='undefined'||!RAIDS||!RAIDS.cfg)return;try{const c=RAIDS.cfg,st=S2.st;if(c.s2Base===undefined)c.s2Base=c.everyDays;
+ const pact=SY.st.fl.b2_fuel===1&&S2.st.done.includes('x_tide')&&!st.fl.pactBroken;
+ if(pact){if(c.on!==false&&typeof RAIDS.setOn==='function'){RAIDS.setOn(false);S2.rdOff=true}}else s2RaidRestore();
+ const sd=s2FacStd('dogs');let mul=sd<0?.6:sd>0?1.8:1;if(st.fl.harrow===1)mul*=1.25;else if(st.fl.harrow===2)mul*=.85;c.everyDays=+(c.s2Base*mul).toFixed(2)}catch(e){}}
+// the pact switch lives in the page (RAIDS.cfg), not the save: undo it whenever the pact does not hold, or a new world starts
+function s2RaidRestore(){if(!S2.rdOff)return;S2.rdOff=false;try{if(typeof RAIDS!=='undefined'&&RAIDS&&typeof RAIDS.setOn==='function')RAIDS.setOn(true)}catch(e){}}
+function s2Restore(){const fl=S2.st.fl,m=syMis(),s=syStep();const dimNow=!!(m&&m.id==='x_hearth'&&s&&s.t==='defend');if(fl.roofDim&&!dimNow){fl.roofDim=0;s2ZoneLit('roof');s2Dirty()}}
+
+/* ---- survivors module (guarded) ---- */
+function s2SurvNudge(d){if(!d||typeof SURVIVORS==='undefined'||!SURVIVORS||typeof SURVIVORS.list!=='function')return;try{for(const n of SURVIVORS.list())if(n&&n.sv&&!n.sv.owner&&typeof SURVIVORS.trust==='function')SURVIVORS.trust(n,d>0?8:-8)}catch(e){}}
+if(typeof suSpawn==='function'){const _f=suSpawn;suSpawn=function(idx,x,z,o){o=o||{};let adj=0;try{if(S2.st&&syHost()&&o.trust==null&&!o.revealed){const sd=s2FacStd('drift'),pth=s2PathId();
+  if(sd>0){if(o.bandit&&Math.random()<.5)o=Object.assign({},o,{bandit:false});adj=12}else if(sd<0){if(!o.bandit&&Math.random()<.2)o=Object.assign({},o,{bandit:true});adj=-10}if(pth==='m')adj+=5;else if(pth==='w')adj-=5}}catch(e){}
+  const n=_f.call(this,idx,x,z,o);try{if(n&&n.sv&&adj)n.sv.trust=clamp((n.sv.trust||0)+adj,0,100)}catch(e){}return n}}
+if(typeof suRecruit==='function'){const _f=suRecruit;suRecruit=function(n,pid){const was=!!(n&&n.sv&&n.sv.owner);const r=_f.apply(this,arguments);try{if(!was&&S2.st&&syHost()&&n&&n.sv&&n.sv.owner){S2.st.cnt.recruit++;s2Apply({drift:4,m:.5});
+  if(S2.st.cnt.recruit<=3)s2Event(s2NameOf(pid)+' took in a survivor: '+(n.name||'a stranger')+'.','good');s2Derive()}}catch(e){}return r}}
+if(typeof suTakeGift==='function'){const _f=suTakeGift;suTakeGift=function(n,pid,g){const r=_f.apply(this,arguments);try{if(r&&S2.st&&syHost()){S2.st.cnt.shared++;s2Apply({drift:2,m:.3});s2Derive()}}catch(e){}return r}}
+
+/* ---- trader prices (Mags at Haven Camp) ---- */
+function s2PriceMul(){if(!S2.st)return{b:1,s:1};const sd=s2FacStd('drift');let b=sd>0?.85:sd<0?1.3:1,s=sd>0?1.15:sd<0?.8:1;if(S2.st.cnt.innocents>0){b*=1.1;s*=.95}return{b,s}}
+function s2Prices(){const k=s2PriceMul();try{if(typeof DF_BUY!=='undefined'&&Array.isArray(DF_BUY))for(const b of DF_BUY){if(b.p0===undefined)b.p0=b.p;b.p=Math.max(1,Math.round(b.p*k.b))}
+ if(typeof DF_SELL!=='undefined'&&Array.isArray(DF_SELL))for(const x of DF_SELL){if(x.p0===undefined)x.p0=x.p;x.p=Math.max(1,Math.round(x.p*k.s))}}catch(e){}}
+if(typeof sk2Prices==='function'){const _f=sk2Prices;sk2Prices=function(){const r=_f.apply(this,arguments);s2Prices();return r}}
+else if(typeof DF_BUY!=='undefined'&&typeof dfBuy==='function'&&typeof dfSell==='function'&&typeof dfRenderTrader==='function'){
+ const base=()=>{try{for(const b of DF_BUY){if(b.p0===undefined)b.p0=b.p;b.p=b.p0}for(const x of DF_SELL){if(x.p0===undefined)x.p0=x.p;x.p=x.p0}}catch(e){}s2Prices()};
+ const _b=dfBuy,_s=dfSell,_r=dfRenderTrader;dfBuy=function(){base();return _b.apply(this,arguments)};dfSell=function(){base();return _s.apply(this,arguments)};dfRenderTrader=function(){base();return _r.apply(this,arguments)}}
+if(typeof dfRenderTrader==='function'){const _f=dfRenderTrader;dfRenderTrader=function(){const r=_f.apply(this,arguments);try{const k=s2PriceMul();if(k.b!==1){const f=document.querySelector('#panelBody .dft-foot')||document.querySelector('#panelBody');
+  if(f&&!f.querySelector('.s2mg'))f.insertAdjacentHTML('beforeend',k.b<1?' <b class="s2mg" style="color:#a8e08a">· Word travels: Mags gives friends of the road a better rate.</b>':' <b class="s2mg" style="color:#ff9a84">· Mags has heard about you. Her prices are steeper.</b>')}}catch(e){}return r}}
+
+/* ---- story engine wrappers ---- */
+{const _f=syLoc;syLoc=function(id){if(typeof id==='string'&&id.slice(0,2)==='s2'){const L=s2L();if(L&&L[id])return L[id]}return _f.apply(this,arguments)}}
+{const _f=syPropPos;syPropPos=function(id){if(typeof id==='string'&&id.slice(0,2)==='s2'){const L=s2L();if(!L)return null;switch(id){case's2valve1':return L.s2v1;case's2valve2':return L.s2v2;case's2box':return L.s2boxP;case's2cold':return L.s2coldP;default:return L[id]||null}}return _f.apply(this,arguments)}}
+{const _f=syMakeNpcs;syMakeNpcs=function(){const r=_f.apply(this,arguments);try{let rg=null;try{rg=makeRig(SY_CH.rook.look)}catch(e){rg=null}if(rg&&rg.g){try{shadowAll(rg.g)}catch(e){}rg.g.visible=false;world.add(rg.g);
+  SY.npc.rook={id:'rook',rig:rg,g:rg.g,x:0,y:0,z:0,yaw:0,s:{speed:0,idle:true,lookYaw:0,lookPitch:0,stagger:0,staggerDir:1,attack:0,attackStyle:'use',aim:0,carry:0,crouch:0},home:null,vis:false,talkT:0}}}catch(e){}return r}}
+{const _f=syNpcHome;syNpcHome=function(id){try{if(S2.st&&S2.st.ch[id])return null;if(id==='rook'){const m=syMis();if(m&&m.id==='x_ledger'&&!SY.st.fin&&(SY.st.si<=4||!SY.st.fl.s2betray)){const p=s2L();return p?Object.assign({ry:0},p.s2rookP):null}return null}}catch(e){}return _f.apply(this,arguments)}}
+{const _f=sySpawnSquad;sySpawnSquad=function(id){const r=_f.apply(this,arguments);try{const sty=S2_SQSTY[id];for(const n of SY.rt.sq){if(!n||n.s2Sq)continue;n.s2Sq=id;if(n.syLead)n.s2Lead=id==='dogs'?'harrow':'rook';
+  if(sty){n.team=sty.team;if(n.syLead){n.name=sty.lead;if(sty.hp)n.hp=sty.hp}else n.name=sty.name}}}catch(e){}return r}}
+const S2_GONE={dead:true};
+{const _f=syKillTick;syKillTick=function(s,dt){const rt=SY.rt,o=rt.sq;if(!o.some(n=>n&&(n.s2Sur||n.s2Flee)))return _f.apply(this,arguments);const m=o.map(n=>n&&(n.s2Sur||n.s2Flee)?S2_GONE:n);rt.sq=m;
+  try{return _f.apply(this,arguments)}finally{if(rt.sq===m)rt.sq=o}}}
+{const _f=syStepBegin;syStepBegin=function(){try{const st=SY.st,s=syStep(),m=syMis();if(s&&m&&syHost()){
+  if(st.si===0)s2MissionStart(m.id);
+  if(s.t==='kill'&&s.sq==='bridge'&&st.fl.b1_toll===1){syFx({t:'toast',s:'The barrier lifts. The wardens watch you walk past.'});syAdvance();return}
+  if(s.cond&&!st.fl[s.cond]){syAdvance();return}
+  if(s.t==='defend'&&m.id==='x_hearth'){S2.st.fl.roofDim=1;s2ZoneDark('roof');s2Dirty()}
+  if(s.t==='radio'&&s.dlg==='x_hearth_end'){st.fl.s2hearth=s2HearthOK()?1:0}
+  if(s.t==='use'&&s.props.some(p=>/^s2vial:/.test(p))){st.sd.u=st.sd.u||{};for(const p of s.props){const z=p.split(':')[1];if(!s2Standing(z))st.sd.u[p]=1}const n=Object.keys(st.sd.u).length;st.sd.n=n;
+   if(n>=s.props.length){syFx({t:'toast',s:'No camps left standing to take a vial.'});syAdvance();return}}}}catch(e){if(S2.err++<4)console.warn('story2: step',e)}
+ return _f.apply(this,arguments)}}
+syMissionDone=function(){const st=SY.st,m=syMis();if(!m)return;try{s2MissionStart(m.id)}catch(e){}syReward(m.id,m.rw);syFx({t:'done',m:st.mi});try{s2OnDone(m.id)}catch(e){}if(!S2.st.done.includes(m.id))S2.st.done.push(m.id);
+ if(m.id==='m12'||m.id==='x_ledger'||m.id==='x_hearth'){s2Finish(m.id==='m12'?(st.fl.end===1?'b':'a'):m.id==='x_ledger'?'c':(s2HearthOK()?'d':'e'));return}
+ const nid=s2Next(m.id),ni=SY_MS.findIndex(x=>x.id===nid);st.mi=ni>=0?ni:st.mi+1;st.si=0;st.sd={b:0,u:{}};const nm=syMis();SY.rt.beginT=7;
+ if(nm&&nm.act!==m.act){syFx({t:'card',act:nm.act});SY.rt.beginT=12}s2Dirty();syDirty();syOnState()};
+{const _f=syReward;syReward=function(key,rw){try{if(syHost()&&rw&&S2.st&&!(SY.me&&SY.me.cl&&SY.me.cl[key])){const m=SY_MS.find(x=>x.id===key),q=SY_SQ.find(x=>x.id===key);const g=m?m.g:q?q.npc:null;
+  if(q&&S2_CHF[q.npc]){const fx={tr:{[q.npc]:8},m:.3};fx[S2_CHF[q.npc]]=6;s2Apply(fx)}
+  if(g&&SY_CH[g]&&!S2.st.ch[g]){const sd=s2ChStd(g);if(sd!==0){rw=s2AdjRw(rw,sd);const nm=SY_CH[g].n.split(' ')[0];syFx({t:'toast',s:sd>0?nm+' adds a little extra. You have earned it.':nm+' hands over half of what was promised.'})}}}}catch(e){}
+ return _f.call(this,key,rw)}}
+function s2AdjRw(rw,sd){const o=JSON.parse(JSON.stringify(rw));o.it=o.it||{};if(sd>0){o.it.bandage=(o.it.bandage|0)+2;o.it.scrap=(o.it.scrap|0)+25;if(o.xp)o.xp=o.xp.map(x=>[x[0],Math.round(x[1]*1.2)])}
+ else{for(const k in o.it)o.it[k]=Math.floor(o.it[k]/2);delete o.bp}return o}
+{const _f=syChat;syChat=function(id){try{if(!S2.st||!SY_CH[id])return _f.apply(this,arguments);if(S2.st.ch[id])return;const sd=s2ChStd(id);
+  if(id==='rook'){syLocalDlg([['rook',sd<0?s2Pick(S2_HOST.rook):'Hold the yard, Sleeper. The flight is coming.']]);return}
+  if(sd<0){syLocalDlg([[id,s2Pick(S2_HOST[id]||['...'])]]);return}
+  const st=SY.st;const q=SY_SQ.find(q=>q.npc===id&&st.sq[q.id]&&st.sq[q.id].s===1)||SY_SQ.find(q=>q.npc===id&&sySqAvail(q));if(q)return _f.apply(this,arguments);
+  const rem=S2_REM.filter(r=>r[0]===id&&(()=>{try{return r[1]()}catch(e){return false}})());let line='';if(rem.length&&Math.random()<.7){const r=s2Pick(rem);line=typeof r[2]==='function'?r[2]():r[2]}
+  if(!line)line=sd>0&&S2_IDLE_T[id]&&Math.random()<.6?s2Pick(S2_IDLE_T[id]):s2Pick(SY_CH[id].idle||['...']);
+  syLocalDlg([[id,line],{o:[['Share supplies (food, water, medicine).',[]],["\"Where do we stand?\"",[]],["\"Take care.\"",[]]]}],i=>{const D=SY.dlg;if(!D)return;
+   if(i===0){const n=s2ShareTake();if(!n)D.q.push([id,"You've nothing to spare. Keep it. Come back when you do."]);else{D.q.push([id,s2Pick(S2_THANK)]);s2Act('share',{npc:id,n})}}
+   else if(i===1){const s=s2ChStd(id);D.q.push([id,s>0?"You've earned a place at our fire. Don't waste it.":s<0?"Nowhere good.":"I'm still making up my mind about you."])}
+   else D.q.push([id,s2Pick(['You too.','Watch the roofs.','Keep the lamp side of the street.'])])});return}catch(e){}return _f.apply(this,arguments)}}
+{const _f=sySqAvail;sySqAvail=function(q){try{if(S2.st&&q&&(S2.st.ch[q.npc]||s2ChStd(q.npc)<0))return false}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syInteract;syInteract=function(e){try{if(e&&(e.k==='bed'||e.k==='stash')&&s2Closed(e.z)){const Z=syZone(e.z);syToast((Z?Z.n:'They')+' will not take you in. Not after what you did.');return}}catch(x){}return _f.apply(this,arguments)}}
+{const _f=respawn;respawn=function(i){try{if(typeof i==='number'&&i<=-20&&i>-20-SY_ZONES.length){const Z=SY_ZONES[-20-i];if(Z&&s2Closed(Z.id)){feedMsg(Z.n+' will not take you in.');return _f.call(this,-1)}}}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syTrackInfo;syTrackInfo=function(){const r=_f.apply(this,arguments);try{if(r&&SY.st.fin){r.step='Campaign complete · '+(S2_END[SY.st.end]||'Lamplight');r.text='Side jobs are still open, and the coast still remembers you (journal: L).'}
+  else if(!r&&S2.st&&S2.st.sg){const Z=syZone(S2.st.sg.z);if(Z)return{title:'SIEGE · '+Z.n,step:S2.st.sg.ph==='warn'?'Get to '+Z.n+' before it falls':'Relight the UV lamps',text:'',wp:{x:Z.x,z:Z.z,y:Z.y},label:Z.n}}}catch(e){}return r}}
+{const _f=syEpilogue;syEpilogue=function(e){try{s2Epilogue(e);return}catch(x){if(S2.err++<4)console.warn('story2: epilogue',x)}return _f.apply(this,arguments)}}
+
+/* ---- co-op decisions: the first answer decides, everyone sees who chose ---- */
+{const _f=syDlgStart;syDlgStart=function(){try{if(syHost())s2Derive()}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syPick;syPick=function(i){const D=SY.dlg;try{if(D&&D.choice&&!D.local&&NET.role==='client'){if(i<0||i>=D.choice.o.length||D.picked>=0)return;D.picked=i;hostSend({k:'s2_pick',seq:D.seq,c:i});syDlgRender();return}
+  if(D&&D.choice&&!D.local)S2.by=s2MeName()}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syDecide;syDecide=function(i){const D=SY.dlg;try{if(D&&D.choice){const o=D.choice.o[i]||D.choice.o[0];if(!S2.by)S2.by='No answer (default)';const txt=String(o[0]).replace(/^"|"$/g,'');
+  if(NET.role==='host')netBroadcast({k:'s2_by',seq:D.seq,by:S2.by,txt});s2ByToast(S2.by,txt)}}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syDlgApply;syDlgApply=function(i){try{const D=SY.dlg;if(D&&D.choice&&!D.local&&D.choice.c&&syHost()){const k=D.choice.o[i]?i:0;s2Decide(D.choice.c,k,D.choice.o[k][0],NET.role?S2.by:'')}S2.by=''}catch(e){}return _f.apply(this,arguments)}}
+{const _f=syDlgNext;syDlgNext=function(){const r=_f.apply(this,arguments);try{const D=SY.dlg;if(D&&D.choice&&!D.local&&NET.role==='host'){const p=S2.pend[D.seq];if(p){delete S2.pend[D.seq];S2.by=p.by;syDecide(clamp(p.c,0,D.choice.o.length-1))}}}catch(e){}return r}}
+{const _f=syDlgRender;syDlgRender=function(){const r=_f.apply(this,arguments);try{const D=SY.dlg,E=SY.el;if(D&&D.choice&&!D.local&&NET.role&&E.ht){const n=D.choice.o.length;
+  E.ht.textContent=NET.role==='client'&&D.picked>=0?'Your answer is in. The first answer decides for everyone.':'Co-op: the first player to answer decides for everyone · 1-'+n}}catch(e){}return r}}
+function s2ByToast(by,txt){if(!NET.role)return;syToast((by||'Someone')+' chose: '+txt)}
+
+/* ---- epilogues (five endings, with variations) ---- */
+function s2Epilogue(e){const st=S2.st||s2NewSt(),fl=SY.st.fl||{},C=SY.cards;const pth=S2_PATH[s2PathId()];
+ const T={a:['LAMPLIGHT',["The formula went out on every band for three days straight.","By the first frost, every lit roof on the coast had a vial in the cold box. The Stalkers still hunt. But a bite is no longer the end."],"And when the sea brings another Sleeper ashore, there is a voice on the radio to tell them where the lights are."],
+  b:['UNDERTOW',["On the seventh night the Stalkers walked into the sea and did not come back. Corin Vale walked in front.","The nights are quiet now. The infected still shamble through the day, and no one can cure a bite."],"Meridian's flight never came. Some nights, on an empty band, Wren still hears a hymn."],
+  c:['GREY LEDGER',["Meridian Flight Seven lifted off the depot yard at dawn with one vial in a steel case.",fl.end_l===0?"You watched the coast shrink through a scratched window. Somewhere below, a radio was still calling your name.":"You stayed on the yard and watched it go. The cure went with it."],"Meridian announced a breakthrough three months later. The coast was never mentioned."],
+  d:['HEARTHFIRE',["The cure was crude, and slow, and everywhere.","Every lit camp kept a vial in the cold and a lamp above it. A bite became a fever. A fever became a story you survived."],"On the first clear night of spring, Wren read the names on the air. For the first time, the list got longer."],
+  e:['EMBERS',["There was a cure. There just weren't enough people left to carry it.","The camps that went dark stayed dark. The vials spoiled in cold boxes nobody came back to."],"The Lamplight roof still burns. Some nights it is the only light on the coast."]};
+ const t=T[e]||T.a,V=[];
+ if(e==='c'&&fl.b4_seats===0)V.push("Twelve Lamplighters got seats. Wren gave hers to a girl from Saltreach.");else if(e==='c'&&fl.b4_seats===1)V.push("One seat. Yours. Wren stopped reading your name on the air.");
+ if(st.done.includes('x_tide'))V.push("The Cinder Dogs ran the coast road on Dock Nine's diesel. Juno was never seen in Saltreach again.");
+ else if(s2Fell('dock'))V.push("Dock Nine is a dark shape on the water now. Nobody says Bram's name on the radio.");
+ else if(st.done.includes('x_break'))V.push("Dock Nine kept its floods on all winter. Bram never charged you for diesel again.");
+ if(s2Fell('farm'))V.push('Nobody tends the beans at Cobb Farm anymore.');else if(st.zs.farm&&st.zs.farm.fort)V.push("Ada Cobb still won't let anyone trample the beans.");
+ if(st.fl.harrow===1)V.push('Harrow sends a crate of tinned peaches every midwinter. No note.');else if(st.fl.harrow===2)V.push('The Cinder Dogs still paint your face on their crates. Not kindly.');
+ if(st.fl.rook===1)V.push('Silas Rook was last seen walking north without his armband.');
+ if(st.cnt.deaths>=5)V.push('The sea gave you back '+st.cnt.deaths+' times. Eventually, it stopped asking for you.');
+ const pl={m:'They still tell it on the coast: a Sleeper who kept the lights on for strangers.',w:'They still tell it on the coast: a Sleeper who settled every debt in full.',g:'They still tell it on the coast: a Sleeper who always walked away with something.'}[s2PathId()];
+ C.push({k:'lb',h:'<b>'+t[0]+'</b><small>Ending · '+syE(pth[0])+'</small>',dur:4.5});for(const s of t[1].concat(V.slice(0,4)))C.push({k:'lb',h:syE(s),dur:5.2});if(pl)C.push({k:'lb',h:syE(pl),dur:5});C.push({k:'lb',h:syE(t[2]),dur:5.2});
+ C.push({k:'lb',h:'<b>THE END</b><small>The island is yours · the Lamplight frequency stays on the air</small>',dur:5})}
+
+/* ---- interactions: caches, relighting lamps ---- */
+function s2InterBuild(){const L=[];if(!P||!S2.st||!SY.built)return L;const LL=s2L();const near=(x,z)=>Math.abs(x-P.x)<8&&Math.abs(z-P.z)<8;
+ if(LL)for(const id in S2_CACHE){const p=LL[S2_CACHE[id].at];if(!p||!near(p.x,p.z)||s2CacheLooted(id))continue;L.push({k:'cache',id,x:p.x,z:p.z,box:{minx:p.x-.8,maxx:p.x+.8,miny:p.y,maxy:p.y+1.4,minz:p.z-.8,maxz:p.z+.8}})}
+ const sg=S2.st.sg;for(const Z of SY_ZONES){const zs=S2.st.zs[Z.id]||{};if(!((sg&&sg.z===Z.id&&sg.ph==='fight')||(zs.fell&&!SY.st.zn[Z.id])))continue;
+  Z.lamps.forEach((l,i)=>{if(SY.st.lit[Z.id+':l'+i]||!near(l.x,l.z))return;const y=l.y!==undefined?l.y:groundH(l.x,l.z);L.push({k:'lamp',z:Z.id,i,x:l.x,z2:l.z,box:{minx:l.x-.45,maxx:l.x+.45,miny:y,maxy:y+2.9,minz:l.z-.45,maxz:l.z+.45}})})}
+ return L}
+function s2InterLbl(e){const c=S2.chan;const pc=c&&c.e===e?' · '+Math.round(c.t/c.dur*100)+'%':'';if(e.k==='cache'){const C=S2_CACHE[e.id];return'Search the '+C.n+' ('+S2_FAC[C.f].n.replace(/^The /,'')+' property)'+pc}if(e.k==='lamp')return'Relight the UV lamp'+pc;return'Use'}
+function s2Interact(e){if(!e||!P||!P.alive||S2.chan)return;S2.chan={e,t:0,dur:e.k==='cache'?3:2.5,x:e.x,z:e.k==='lamp'?e.z2:e.z,lbl:e.k==='cache'?'Searching':'Relighting the lamp'};try{sfx('click',.8)}catch(x){}}
+function s2ChanTick(dt){const c=S2.chan,E=SY.el;if(!c)return;const stop=()=>{S2.chan=null;if(E.chan)E.chan.style.display='none'};
+ if(!P||!P.alive||dist2(P.x,P.z,c.x,c.z)>3.8){stop();return}c.t+=dt;if(c.t>=c.dur){stop();const e=c.e;if(e.k==='cache')s2Act('loot',{id:e.id});else if(e.k==='lamp')s2Act('relight',{z:e.z,i:e.i});try{sfx('craft')}catch(x){}return}
+ if(E.chan){E.chan.style.display='block';E.chanL.textContent=c.lbl+'…';E.chanI.style.width=Math.round(c.t/c.dur*100)+'%'}}
+AIM_EXT.push((o,d,maxT,consider)=>{if(!S2.inter.length)return;for(const it of S2.inter){const t=rayBox(o,d,it.box,maxT);if(t!==null&&t>=0)consider(t,{kind:'s2',e:it})}});
+INTERACT_EXT.push(a=>{if(!a||a.kind!=='s2'||!a.e)return null;S2.aimLbl=s2InterLbl(a.e);return{kind:'s2',e:a.e}});
+INTERACT_DO.s2=t=>s2Interact(t.e);
+try{Object.defineProperty(PROMPTS,'s2',{get(){return S2.aimLbl||'Use'},enumerable:true,configurable:true})}catch(e){PROMPTS.s2='Use'}
+
+/* ---- fx (all peers) ---- */
+function s2PlayFx(e){if(!e||!S)return;try{switch(e.t){
+ case'toast':syToast(String(e.s||''));break;
+ case'amb':if(SY_AMB[e.id])syPlayDlg(String(e.id),0,true);break;
+ case'sur':if(P&&dist2(P.x,P.z,+e.x,+e.z)<70){syToast(String(e.nm)+' throws down their weapon and raises their hands.');
+  tip('s2sur','Surrender','A beaten Cordon warden or Cinder Dog can give up. Look at them and press <b>E</b> to let them go, or finish it. People hear about it either way, and they remember.')}break}}catch(x){}}
+
+/* ---- journal: Decisions tab, route-aware Missions tab, zone status ---- */
+const S2_CSS=`#syJ .s2g{display:grid;gap:4px}#syJ .s2r{display:flex;align-items:center;gap:10px;padding:6px 10px;background:rgba(255,255,255,.04)}
+#syJ .s2r b{min-width:150px}#syJ .s2r i{font-style:normal;font-size:13px;color:#a8a294;margin-left:auto;text-align:right}
+#syJ .s2b{font:700 12px 'Roboto Condensed',Arial;letter-spacing:.08em;padding:2px 8px;text-transform:uppercase;white-space:nowrap}
+#syJ .s2b1{background:rgba(120,190,90,.22);color:#a8e08a}#syJ .s2b0{background:rgba(216,178,74,.2);color:#e8c870}#syJ .s2b-1{background:rgba(224,83,59,.22);color:#ff9a84}#syJ .s2bx{background:rgba(255,255,255,.08);color:#9a9488}
+#syJ .s2fx{font-size:13px;color:#d8c48a;margin-top:2px}#syJ .s2by{font-size:12px;color:#7fc8ff;margin-left:6px}#syJ .s2p .t{font-size:20px;letter-spacing:.1em;color:#c9a4ff}
+#syJ .s2ev{font-size:14px;padding:3px 10px;border-left:3px solid #555;margin:3px 0}#syJ .s2ev.good{border-left-color:#71a83a}#syJ .s2ev.bad{border-left-color:#c0503a}#syJ .s2ev.end{border-left-color:#c9a4ff}
+#syJ .s2c{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:#b8b2a4;padding:6px 10px;background:rgba(255,255,255,.03)}`;
+function s2Css(){if(S2.css)return;S2.css=true;try{const s=document.createElement('style');s.textContent=S2_CSS;document.head.appendChild(s)}catch(e){}}
+function s2Badge(sd){return`<span class="s2b s2b${sd}">${S2_STDN[String(sd)]}</span>`}
+function s2JDecisions(){const st=S2.st,y=SY.st;const pth=S2_PATH[s2PathId()];let h='';
+ if(!y.on&&!y.fin&&!st.dec.length)return'<p class="lock">Nothing decided yet. The coast is waiting to see what kind of Sleeper you are.</p>';
+ h+=`<h3>HOW THE COAST SEES YOU</h3><div class="m s2p"><div class="t">${syE(pth[0])}</div><div class="s">${syE(pth[1])}</div></div>`;
+ h+='<h3>STANDING</h3><div class="s2g">';for(const f in S2_FAC){if(!s2Known(f))continue;const F=S2_FAC[f];h+=`<div class="s2r"><b style="color:${F.c}">${syE(F.n)}</b>${s2Badge(s2FacStd(f))}<i>${syE(F.d)}</i></div>`}h+='</div>';
+ const ppl=['wren','tamsin','bram','juno','ada','vale','rook','harrow'].filter(k=>y.met[k]);
+ if(ppl.length){h+='<h3>PEOPLE</h3><div class="s2g">';for(const k of ppl){const C=SY_CH[k],g=st.ch[k];h+=`<div class="s2r"><b style="color:${C.c}">${syE(C.n)}</b>${g?`<span class="s2b s2bx">${g==='dead'?'Dead':'Gone'}</span>`:s2Badge(s2ChStd(k))}<i>${syE(C.r)}</i></div>`}h+='</div>'}
+ h+='<h3>DECISIONS</h3>';if(!st.dec.length)h+='<p class="lock">No choices made yet.</p>';
+ for(const d of st.dec)h+=`<div class="m"><div class="t">${syE(d.t)} <span class="s">· day ${d.d|0}</span>${d.by?`<span class="s2by">chosen by ${syE(d.by)}</span>`:''}</div><div class="s">${syE(d.c)}</div>${(d.fx||[]).map(x=>`<div class="s2fx">→ ${syE(x)}</div>`).join('')}</div>`;
+ h+='<h3>THE WORLD</h3>';const W=[];const sd=s2FacStd('dogs');
+ if(y.fl.b2_fuel===1&&st.done.includes('x_tide')&&!st.fl.pactBroken)W.push('The Cinder Dogs keep their pact: no raids on your bases.');else if(sd<0)W.push('Cinder Dog raids come more often.');else if(sd>0)W.push('Cinder Dog raids come less often.');
+ if(s2FacStd('cordon')<0&&st.done.includes('m3'))W.push('Cordon patrols hunt you on the mainland.');
+ const k=s2PriceMul();if(k.b<1)W.push('Mags at Haven Camp gives you a better rate.');else if(k.b>1)W.push('Mags at Haven Camp has raised her prices for you.');
+ const dsd=s2FacStd('drift');if(dsd>0)W.push('Survivors on the road are friendlier, and fewer of them are bandits.');else if(dsd<0)W.push('Survivors on the road are wary of you, and more of them are bandits.');
+ for(const Z of SY_ZONES){const zs=st.zs[Z.id]||{};let s='';if(st.sg&&st.sg.z===Z.id)s='under siege';else if(zs.fell)s='fallen, its lamps dark';else if(s2Closed(Z.id)&&y.zn[Z.id])s='closed to you';else if(zs.fort&&y.zn[Z.id])s='fortified';if(s)W.push(Z.n+': '+s+'.')}
+ h+=W.map(x=>`<div class="m"><div class="s">${syE(x)}</div></div>`).join('');const c=st.cnt;
+ h+=`<div class="s2c"><span>Back from the sea: ${c.deaths}</span><span>Spared: ${c.spared}</span><span>Executed: ${c.exec}</span><span>Cinder Dogs killed: ${c.dogsK}</span><span>Wardens killed: ${c.cordonK}</span><span>Bandits: ${c.bandits}</span>${c.innocents?`<span>Innocents: ${c.innocents}</span>`:''}<span>Infected after dark: ${c.night}</span><span>Caches looted: ${c.loot}</span><span>Supplies shared: ${c.shared}</span><span>Survivors taken in: ${c.recruit}</span><span>Camps held: ${c.held}</span><span>Camps lost: ${c.fell}</span></div>`;
+ if(st.ev.length){h+='<h3>WHAT HAPPENED</h3>';for(const e of st.ev.slice().reverse())h+=`<div class="s2ev ${e.k||''}">Day ${e.d|0} · ${syE(e.t)}</div>`}
+ return h}
+function s2JMissions(){const st=SY.st;let h='',la=0;const cur=!st.fin?syMis():null;const act=a=>{if(a===la)return'';la=a;return`<h3>ACT ${['','I','II','III'][a]||a} · ${syE((SY_ACTS[a]||'').toUpperCase())}</h3>`};
+ for(const id of S2.st.done){const m=SY_MS.find(x=>x.id===id);if(!m)continue;const alt=S2_SUM[id]?S2_SUM[id]():null;h+=act(m.act)+`<div class="m done"><div class="t">${syE(m.t)} · complete</div><div class="s">${syE(alt||m.sum)}</div></div>`}
+ if(cur){h+=act(cur.act)+`<div class="m cur"><div class="t">${syE(cur.t)}</div><div class="s">${syE(cur.brief)}</div><ul>`+cur.steps.map((s,k)=>k<st.si?`<li class="d">${syE(s.x)}</li>`:k===st.si?`<li class="c">${syE(s.x)}${syCount(s)?' ('+(st.sd.n|0)+'/'+syCount(s)+')':''}</li>`:'').join('')+'</ul></div>'}
+ if(st.fin){const e=st.end||'a';h+=`<h3>ENDING</h3><div class="m done"><div class="t">${syE(S2_END[e]||'')}</div><div class="s">${syE((SY_LORE['end_'+e]||{}).b||'')}</div></div>`}
+ return h}
+function s2JZones(){const st=S2.st,y=SY.st;let h='';for(const Z of SY_ZONES){const zs=st.zs[Z.id]||{};const sec=!!y.zn[Z.id];let s;
+  if(st.sg&&st.sg.z===Z.id)s='Under siege! '+(st.sg.ph==='warn'?'Get there before it falls.':'Relight its four UV lamps.');else if(zs.fell)s='Fallen. The lamps are dark. Relight all four to take it back.';
+  else if(!sec)s='Not secured yet.';else if(s2Closed(Z.id))s='Secured, but its people will not take you in: no bed, no stash, no work.';
+  else s='Secured'+(zs.fort?' and fortified':'')+': UV lamps, a bed you can respawn at, a stash linked to every zone'+(Z.npc&&!st.ch[Z.npc]?', and '+syE(SY_CH[Z.npc].n.split(' ')[0])+' has work for you.':'.');
+  h+=`<div class="m ${sec&&!s2Closed(Z.id)?'done':''}"><div class="t">${syE(Z.n)} <span class="s">· ${syE(Z.sub)}</span></div><div class="s">${s}${P?' · '+Math.round(dist2(P.x,P.z,Z.x,Z.z))+' m away':''}</div></div>`}
+ h+=`<div class="m"><div class="t">Haven Camp</div><div class="s">The island survivor camp. Mags trades there.</div></div>`;return h}
+{const _f=syJRender;syJRender=function(){const r=_f.apply(this,arguments);try{const E=SY.el;if(!E.jb||!SY.jOpen||!S2.st)return r;s2Css();
+  if(E.jt&&!E.jt.querySelector('[data-t="d"]'))E.jt.insertAdjacentHTML('beforeend',`<button data-t="d" class="${SY.jTab==='d'?'on':''}">Decisions</button>`);
+  if(SY.jTab==='d')E.jb.innerHTML=s2JDecisions();else if(SY.jTab==='m'&&(SY.st.on||SY.st.fin))E.jb.innerHTML=s2JMissions();else if(SY.jTab==='z')E.jb.innerHTML=s2JZones()}catch(e){if(S2.err++<4)console.warn('story2: journal',e)}return r}}
+if(typeof uiRenderQuests==='function'){const _f=uiRenderQuests;uiRenderQuests=function(){const r=_f.apply(this,arguments);try{const q=document.querySelector('#uiQL .uiQB');if(q&&!q.querySelector('[data-jt="d"]'))q.insertAdjacentHTML('beforeend','<button class="btn sm gray" data-jt="d">Decisions</button>')}catch(e){}return r}}
+
+/* ---- local per-frame: interactables, closed-zone notice, client sync ---- */
+function s2LocalTick(dt){S2.interT-=dt;if(S2.interT<=0){S2.interT=.25;S2.inter=s2InterBuild()}s2ChanTick(dt);
+ S2.zT-=dt;if(S2.zT>0)return;S2.zT=.5;const Z=P&&P.alive?syZoneAt(P.x,P.z):null;if(Z!==S2.zIn){S2.zIn=Z;if(Z&&s2Closed(Z.id))syToast(Z.n+': '+(Z.npc&&SY_CH[Z.npc]?SY_CH[Z.npc].n.split(' ')[0]+"'s":'Their')+' people watch you. You are not welcome here.')}}
+function s2HostTick(dt){if(!S||!P||!S2.st||!SY.built)return;const rt=S2.rt;s2SurTick(dt);
+ rt.chk-=dt;if(rt.chk<=0){rt.chk=1;s2SiegeSched();s2PatrolTick();s2Restore();if(S2.rt.wave.length>40)S2.rt.wave=S2.rt.wave.filter(z=>z&&!z.dead&&!z.rm)}
+ s2SiegeTick(dt);rt.raidT-=dt;if(rt.raidT<=0){rt.raidT=5;s2RaidSync()}
+ if(rt.dirty){s2Derive()}
+ if(NET.role==='host'){rt.sendT-=dt;rt.beat+=dt;if((rt.dirty&&rt.sendT<=0)||rt.beat>6){const was=rt.dirty;rt.sendT=.3;rt.beat=0;rt.dirty=false;netBroadcast({k:'s2_s',s:S2.st,sur:s2SurIds()});if(was)s2OnState()}}
+ else if(rt.dirty){rt.dirty=false;s2OnState()}}
+
+/* ---- hooks ---- */
+onHook('newGame',()=>{try{S2.st=s2NewSt();S2.me=s2NewMe();S2.rt.sur.length=0;S2.rt.wave.length=0;S2.rt.dirty=false;S2.rc.sur=[];S2.rc.set=new Set();S2.chan=null;S2.pend={};S2.by='';S2.lastStd=null;S2.sgKey='~';S2.zIn=null;
+  S2.reqT=NET.role==='client'?2.2:0;s2RaidRestore();try{if(typeof RAIDS!=='undefined'&&RAIDS&&RAIDS.cfg&&RAIDS.cfg.s2Base!==undefined)RAIDS.cfg.everyDays=RAIDS.cfg.s2Base}catch(e){}s2L();if(!S2.built&&SY.built)s2BuildOnce();for(const Z of SY_ZONES)if(Z.r0!==undefined)Z.r=Z.r0;s2MakeCaches();s2OnState()}catch(e){console.error('story2: newGame',e)}});
+onHook('worldTick',dt=>{if(!S||!P||NET.role==='client')return;try{s2HostTick(dt)}catch(e){if(S2.err++<4)console.error('story2: tick',e)}});
+onHook('playerTick',dt=>{if(!S||!P||!S2.st)return;try{s2LocalTick(dt)}catch(e){if(S2.err++<4)console.error('story2: local',e)}});
+onHook('anyTick',dt=>{if(!S||!P||NET.role!=='client')return;if(S2.reqT>0){S2.reqT-=dt;if(S2.reqT<=0)hostSend({k:'s2_req'})}});
+onHook('render',()=>{if(!S||!npcs.length)return;const cl=NET.role==='client';const set=S2.rc.set;if(!cl&&!S2.rt.sur.length)return;
+ for(const n of npcs){if(cl)n.s2Sur=set.has(n.id)?1:0;if(n.s2Sur&&n.m&&n.m.aR&&n.m.aL){n.m.aR.rotation.x=2.75;n.m.aL.rotation.x=2.75;n.m.aR.rotation.z=-.25;n.m.aL.rotation.z=.25}}});
+onHook('status',o=>{const sg=S2.st&&S2.st.sg;if(!sg)return;const Z=syZone(sg.z);const s=Math.max(0,Math.ceil(sg.left||0));o.push(`<span style="color:#ff8a6a">${sg.ph==='warn'?'SIEGE':'RELIGHT'} ${Z?syE(Z.n.toUpperCase()):''} ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}</span>`)});
+onHook('netMsg',m=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='s2_')return;const host=NET.role==='host';try{switch(m.k){
+ case's2_a':if(host)s2Handle(String(m.a||''),m,m.from);break;
+ case's2_req':if(host&&m.from)sendTo(m.from,{k:'s2_s',s:S2.st,sur:s2SurIds()});break;
+ case's2_s':if(!host&&m.s&&typeof m.s==='object'){S2.st=s2San(m.s);S2.rc.sur=Array.isArray(m.sur)?m.sur.map(String):[];S2.rc.set=new Set(S2.rc.sur);s2OnState()}break;
+ case's2_sg':if(!host&&S2.st){S2.st.sg=m.sg&&typeof m.sg==='object'?m.sg:null;s2OnState()}break;
+ case's2_fx':if(!host)s2PlayFx(m.e);break;
+ case's2_by':if(!host)s2ByToast(String(m.by||''),String(m.txt||''));break;
+ case's2_lt':if(!host&&m.it&&typeof m.it==='object')s2GainAll(m.it,String(m.nm||''));break;
+ case's2_pick':if(host){const D=SY.dlg,by=NET.names[m.from]||'Friend',c=m.c|0;if(D&&!D.local&&D.seq===m.seq){if(D.choice){if(c>=0&&c<D.choice.o.length){S2.by=by;syDecide(c)}}else S2.pend[m.seq]={c,by}}}break}}catch(e){console.error('story2: net '+m.k,e)}});
+function s2San(s){const d=s2NewSt();if(!s||typeof s!=='object')return d;for(const k in d){const v=s[k];if(v===undefined||v===null)continue;
+  if(Array.isArray(d[k])){if(Array.isArray(v))d[k]=v}else if(d[k]&&typeof d[k]==='object'){if(typeof v==='object'&&!Array.isArray(v))d[k]=Object.assign(d[k],v)}else if(d[k]===null){if(typeof v==='object'&&!Array.isArray(v))d[k]=v}else if(typeof v===typeof d[k])d[k]=v}
+ d.done=d.done.filter(x=>typeof x==='string');d.dec=d.dec.filter(x=>x&&typeof x==='object').map(x=>Object.assign({k:'',i:0,t:'',c:'',by:'',d:1},x,{fx:Array.isArray(x.fx)?x.fx:[]}));return d}
+// older saves (story progress, no story2 data): rebuild the route, record their choices, default the branch points they never saw
+function s2Migrate(){const st=s2NewSt();S2.st=st;const y=SY.st;if(!y||(!y.on&&!y.fin))return st;const lim=y.fin?12:Math.min(12,y.mi|0);
+ for(let i=0;i<lim;i++){const id=SY_MS[i].id;st.done.push(id);s2Apply(S2_DONE[id])}
+ for(const k of Object.keys(y.fl||{})){if(!S2_CHOICES[k]||typeof y.fl[k]!=='number'||y.fl[k]<0)continue;const node=syFindChoice(k);const o=node&&node.o[y.fl[k]];s2Decide(k,y.fl[k],o?o[0]:'',null,true)}
+ if((y.mi|0)>2&&y.fl.b1_toll===undefined){y.fl.b1_toll=0;s2Decide('b1_toll',0,'Break the checkpoint.','',true);s2Note('b1_toll','(Recorded from an older save.)')}
+ if((y.mi|0)>5&&y.fl.b2_fuel===undefined)y.fl.b2_fuel=-1;
+ if((y.mi|0)>9&&y.fl.b3_sample===undefined&&y.fl.b1_toll!==1)y.fl.b3_sample=0;
+ if(y.fin&&y.end)st.end=y.end;return st}
+onHook('saveState',w=>{if(!w||NET.role==='client'||!S2.st)return;try{w.ext=w.ext||{};w.ext.story2=JSON.parse(JSON.stringify(S2.st))}catch(e){}});
+onHook('loadState',w=>{try{const s=w&&w.ext&&w.ext.story2;S2.st=s&&typeof s==='object'?s2San(s):s2Migrate();const st=S2.st;
+  if(st.sg){const z=st.sg.z;st.sg=null;if(!s2Fell(z)&&syZone(z))s2ZoneLit(z)}if(st.fl.roofDim){st.fl.roofDim=0;s2ZoneLit('roof')}
+  for(const z in st.zs)if(st.zs[z]&&st.zs[z].fell&&SY.st.zn[z]&&!st.zs[z].retaken){SY.st.zn[z]=0}
+  st.nextSG=0;st.nextPat=0;S2.lastStd=null;S2.rt.sur.length=0;s2Derive();s2Dirty();s2OnState();syOnState()}catch(e){console.error('story2: load',e)}});
+onHook('saveChar',ch=>{if(!ch)return;try{ch.ext=ch.ext||{};ch.ext.story2=JSON.parse(JSON.stringify(S2.me||s2NewMe()))}catch(e){}});
+onHook('loadChar',ch=>{const m=ch&&ch.ext&&ch.ext.story2;const d=s2NewMe();if(m&&typeof m==='object')for(const k in d)if(typeof m[k]===typeof d[k])d[k]=m[k];S2.me=d});
+if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='story2'))GUIDE.push({id:'story2',t:'Choices & Consequences',h:`<h2>The coast remembers</h2><p class="lead">The Lamplight Frequency bends to what you do.</p>
+<p>Every choice in a story conversation, and a lot of what you do between them, changes how the <b>Lamplighters</b>, the <b>Dockers</b>, the <b>Cordon</b>, the <b>Cinder Dogs</b> and the road folk of <b>the Drift</b> see you. Standing is never shown as a number: open the journal (<b>L</b>) and read the <b>Decisions</b> page for Trusted, Wary or Hostile.</p>
+<h3>What counts</h3><p>Who you side with, who you betray, what happens to the marrow sample, whether you spare or execute people who surrender (press <b>E</b> on them to let them go), looting other factions' caches, sharing food and medicine (talk to a story character and choose <b>Share supplies</b>), taking in survivors, holding the streets after dark, and how often the sea gives you back.</p>
+<h3>Consequences</h3><p>People bring up what you did, refuse you their beds, stashes and work, or give you more. Missions branch: some are only offered on one path. Safe zones can be <b>besieged</b>: get there and relight the four UV lamps before the timer runs out, or the zone falls and its people with it. Raids, Cordon patrols, survivors and Mags' prices all follow your standing. There are five endings.</p>
+<h3>Co-op</h3><p>The host runs the story. When a choice comes up, the <b>first player to answer decides</b> for everyone, and everyone sees who chose.</p>`});
+
+/* ---- public API and debug helpers (host / solo console) ---- */
+function s2Debug(cmd,a,b){if(!S||!P)return'no game';const st=SY.st;try{switch(cmd){
+ case'goto':{const i=SY_MS.findIndex(m=>m.id===a);if(i<0)return'unknown mission '+a;if(!syHost())return'host only';SY.dlg=null;st.on=1;st.fin=0;st.end='';st.mi=i;st.si=0;st.sd={b:0,u:{}};SY.rt.beginT=.3;
+  S2.st.done=s2Route(a);s2Dirty();syDirty();syOnState();return'at '+a+' (route: '+S2.st.done.join(' > ')+')'}
+ case'step':if(syStep()){syAdvance();return'advanced to step '+st.si}return'no step';
+ case'finish':{const m=syMis();if(!m)return'no mission';SY.dlg=null;syMissionDone();return m.id+' done, next: '+(st.fin?'ENDING '+st.end:(syMis()||{}).id)}
+ case'choose':{st.fl[a]=b|0;const node=syFindChoice(a);s2Decide(a,b|0,node&&node.o[b|0]?node.o[b|0][0]:'(debug)','debug');return a+'='+(b|0)}
+ case'end':{if(!S2_END[a])return'endings: a b c d e';s2Finish(a);return'ending '+S2_END[a]}
+ case'rep':{if(!(a in S2_FAC))return'factions: '+Object.keys(S2_FAC).join(' ');S2.st.rep[a]=clamp(+b||0,-100,100);s2Dirty();s2Derive();return a+' = '+S2.st.rep[a]+' ('+S2_STDN[String(s2FacStd(a))]+')'}
+ case'tr':{S2.st.tr[a]=clamp(+b||0,-100,100);s2Dirty();s2Derive();return a+' = '+S2.st.tr[a]}
+ case'siege':{const z=a||s2SiegeElig()[0]||'farm';if(!syZone(z))return'no zone';if(!SY.st.zn[z])s2ZoneLit(z);s2SiegeStart(z,b==='fast');return'siege at '+z}
+ case'siegewin':{const sg=S2.st.sg;if(!sg)return'no siege';const Z=syZone(sg.z);sg.ph='fight';for(let i=0;i<Z.lamps.length;i++)SY.st.lit[Z.id+':l'+i]=1;return'relit'}
+ case'siegefall':{const sg=S2.st.sg;if(!sg)return'no siege';s2ZoneFall(sg.z);return'fell'}
+ case'surrender':{let best=null,bd=1e9;for(const n of npcs){if(!s2CanSurr(n))continue;const d=dist2(n.x,n.z,P.x,P.z);if(d<bd){bd=d;best=n}}if(!best)return'no eligible npc';s2Surrender(best);return best.name+' surrendered'}
+ case'warden':{const a2=P.yaw;const n=spawnNpc(P.x-Math.sin(a2)*7,P.z-Math.cos(a2)*7,'hunter','revolver');n.name=a==='dog'?'Cinder Dog':'Cordon Warden';n.team=a==='dog'?'rd':'cordon';S.npcOn=true;return n.id}
+ case'tp':{const w=SY.wp;if(!w)return'no waypoint';P.x=w.x+1.5;P.z=w.z+1.5;P.y=(w.y!==undefined?w.y:groundH(w.x,w.z))+.3;P.vy=0;return'teleported'}
+ case'state':return JSON.parse(JSON.stringify(S2.st));
+ default:return'cmds: goto <id> · step · finish · choose <key> <i> · end <a-e> · rep <fac> <n> · tr <char> <n> · siege [zone] [fast] · siegewin · siegefall · surrender · warden [dog] · tp · state'}}catch(e){return'error: '+e.message}}
+var STORY2={st:()=>S2.st,debug:s2Debug,standing:f=>S2_STDN[String(s2FacStd(f))],path:()=>S2_PATH[s2PathId()][0],route:()=>s2Route(null),missionNo:s2MisNo,missionCount:s2MisCount,factions:S2_FAC};
+try{window.STORY2=STORY2}catch(e){}
 
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
