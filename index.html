@@ -24153,7 +24153,7 @@ return{st,set,get:()=>Object.assign({},st.s),stats,HP,WU,LU}})();
 //   other NPCs still see them as targets through FOE_EXT.
 // · Profile (name, personality, backstory, look, voice) = f(world seed, idx), so clients dress snapshot NPCs identically.
 //   Host-owned state (trust, flags, owner, order, mood) goes out in 'su_st'; spoken lines in 'su_rep'.
-// · Talking: Enter opens the chat box (solo too) · hold Y = Web Speech recognition (when supported; never touches the voice
+// · Talking: Enter opens the chat box (solo too) · hold V = Web Speech recognition (tap V = UV flashlight; Y stays the voice
 //   module's calls) · E on a survivor = keyboard talk panel. Lines reach survivors within ~25 m, or the one you look at / name.
 // · Offline brain (default): fuzzy intent parser + personality templates filled with live facts (POIs, time, Red Moon, safe
 //   zones, threats, recent events) + a trust meter. Bandits pretend to be friendly and betray low-trust players.
@@ -24167,7 +24167,7 @@ return{st,set,get:()=>Object.assign({},st.s),stats,HP,WU,LU}})();
 const SU={seed:0,nextIdx:0,inSpawn:false,hidden:null,t:0,stT:0,cst:{},evs:[],trail:{},tvel:{},el:{},tags:{},talk:null,rev:null,
   aimLocal:null,lookId:null,aimBy:{},aimT:0,aimSentT:0,pfc:{},port:{},partyKey:'',partyT:0,tagGc:0,noneT:-99,thinking:{},
   rec:null,recHeld:false,recFinal:'',recInt:'',sttTip:false,pendComp:[],pendSend:null,cmt:{},flags:{},foeL:[],tts:0,ttsLast:'',
-  v3:null,q:[],tq:[],ttsWait:[],lastRed:false,nightDay:-1,rainWas:false,pose:{},lastTalkRender:'',stats:{said:0,rep:0,ai:0,aiFail:0}};
+  v3:null,q:[],tq:[],ttsWait:[],nb:{},hstat:[],lookHId:null,lastRed:false,nightDay:-1,rainWas:false,pose:{},lastTalkRender:'',stats:{said:0,rep:0,ai:0,aiFail:0}};
 const SUK={cfg:'ob_surv_cfg',key:'ob_surv_aikey',oaKey:'ob_surv_oakey'};
 const SU_MODELS={'claude-opus-5-5':'Claude Opus 5.5','claude-haiku-5-5':'Claude Haiku 5.5'};
 const SU_CFG={speech:true,voiceQ:'browser',stt:true,ai:false,model:'claude-opus-5-5',provider:'offline',wlModel:'Llama-3.2-1B-Instruct-q4f16_1-MLC',
@@ -24254,7 +24254,7 @@ function suById(id){if(!id)return null;for(const n of npcs)if(n.id===id&&n.sv&&!
   npcs=npcs.filter(n=>!n.sv);SU.hidden=sv;try{return _in.apply(this,arguments)}finally{SU.hidden=null;for(const n of sv)if(!n.dead&&!npcs.includes(n))npcs.push(n)}}}
 FOE_EXT.push(n=>{const L=SU.foeL;L.length=0;if(!n||n.sv&&!n.sv.revealed||!SU.hidden)return L;for(const s of SU.hidden){if(s.dead||s.sv.downed||s===n)continue;if(n.team&&n.team===s.team)continue;if(Math.abs(s.x-n.x)<70&&Math.abs(s.z-n.z)<70)L.push(s)}return L});
 // hostile NPCs leave downed companions alone
-{const _h=hostile;hostile=function(n,t){if(t&&t.sv&&t.sv.downed)return false;return _h.apply(this,arguments)}}
+{const _h=hostile;hostile=function(n,t){if(t&&t.sv&&t.sv.downed)return false;if(n&&n._suCalmT&&t&&(t===P||t.t==='rplayer')&&S&&n._suCalmT>S.time)return false;return _h.apply(this,arguments)}}
 // the dog companion does not bite friendly survivors
 if(typeof dogEnemies==='function'){const _de=dogEnemies;dogEnemies=function(){const L=_de.apply(this,arguments);if(Array.isArray(L))for(let i=L.length-1;i>=0;i--)if(L[i]&&L[i].sv&&L[i].friendly)L.splice(i,1);return L}}
 
@@ -24277,7 +24277,7 @@ function suSrcPid(src){if(src==='player'||src===P||src===undefined)return suMe()
 function suNear(x,z,r){for(const n of suAll())if(dist2(n.x,n.z,x,z)<r)return true;return false}
 
 /* ---------- damage: trust, grudges, friendly fire, downed companions ---------- */
-{const _dn=damageNpc;damageNpc=function(n,dmg,att){
+{const _dn=damageNpc;damageNpc=function(n,dmg,att){if(n&&!n.sv&&!n.dead&&suHost()&&suSrcPid(att===undefined?'player':att)){n._suHitT=SU.t;n._suCalmT=0}
   if(n&&n.sv&&!n.dead&&suHost()){const s=n.sv,a=att===undefined?'player':att;
     if(s.downed)return;
     if(a&&a.sv&&!a.sv.revealed&&!s.revealed)return;                       // friendly survivors never hurt each other
@@ -24595,19 +24595,22 @@ function suDo(n,pid,pl,act,opt){const s=n.sv;switch(act.a){
 
 /* ---------- conversation handling (host / solo) ---------- */
 function suHandle(pid,text,ids,opt){opt=opt||{};if(!S||!suHost())return;const pl=suPlayerEnt(pid);if(!pl)return;text=String(text||'').slice(0,200);
-  const it=suParse(text);const rec=[];for(const id of (Array.isArray(ids)?ids:[]).slice(0,6)){const n=suById(id);if(n&&dist2(n.x,n.z,pl.x,pl.z)<75)rec.push(n)}if(!rec.length)return;
+  const it=suParse(text);if(Array.isArray(opt.hids)&&opt.hids.length)try{suHearHostiles(pid,pl,it,opt.hids.filter(x=>typeof x==='string').slice(0,4))}catch(e){}
+  const rec=[];for(const id of (Array.isArray(ids)?ids:[]).slice(0,6)){const n=suById(id);if(n&&dist2(n.x,n.z,pl.x,pl.z)<75)rec.push(n)}if(!rec.length)return;
   SU.stats.said++;rec.forEach((n,i)=>suTalkTo(n,pid,pl,it,i===0?opt:{tg:opt.tg},i===0,rec.length))}
 function suTalkTo(n,pid,pl,it,opt,primary){const s=n.sv;s.lastTalkT=SU.t;s.talkPid=pid;
   if(s.revealed){if(primary)suLine(n,suPick(n,'bandit_taunt'),'angry',pid);return}
   // trust from the words themselves
   let d=0;const pm=SU_PM[s.pf.pers]||1;
-  if(it.has.friendly){d+=Math.max(1,(it.fN>=2?13:9)*pm*Math.pow(.72,s.fN|0));s.fN=(s.fN|0)+1;s.calmT=SU.t+25;s.alarm*=.3;if(s.grudge&&SU.t<s.grudgeT&&s.trust>15){s.grudge=null;n.friendly=!s.revealed}}
+  let gKey=null;if(it.has.friendly){d+=Math.max(1,(it.fN>=2?13:9)*pm*Math.pow(.72,s.fN|0));s.fN=(s.fN|0)+1;s.calmT=SU.t+25;s.alarm*=.3;
+    if(s.grudge&&SU.t<s.grudgeT&&s.owner!==pid){const ch=clamp(.2+s.trust/100+.12*Math.min(3,s.fN-1)-(suArmed(pid)?.15:0),0,.9);if(Math.random()<ch){s.grudge=null;s.grudgeT=-99;n.friendly=!s.revealed;n.foe=null;gKey='g_calm'}else gKey='g_still'}}
   if(it.has.greet&&SU.t-(s.grT2||-99)>120){d+=3;s.grT2=SU.t}if(it.has.thanks)d+=1.5;if(it.has.intro&&it.pname){d+=2;s.pname=it.pname}
   if(it.main.slice(0,4)==='ask_'&&s.asks<12){d+=1;s.asks++}if(it.has.insult)d-=s.pf.pers==='joker'?3:s.pf.pers==='brave'?10:8;
   if(it.has.threat&&s.owner!==pid){d-=20;s.alarm=1;s.calmT=-99;s.mem.threats++}if(it.has.insult)s.mem.insults++;s.mem.heard++;
   if(s.pend&&s.pend.k==='askname'&&SU.t-s.pend.t<60&&['unknown','intro','greet','friendly'].includes(it.main)){const m=/^(?:(?:hi|hey|hello)\s+)?(?:i'?m|i am|it'?s|its|name'?s|my name is|call me)?\s*([a-z][a-z'-]{1,15})$/.exec(it.raw);
     if(m&&!['friendly','hi','hey','hello','yes','no','nobody'].includes(m[1])){it.pname=m[1].charAt(0).toUpperCase()+m[1].slice(1);it.has.intro=1;it.main='intro';s.pend=null;s.pname=it.pname;d+=3}}
   s.mem.ask[it.main]=(s.mem.ask[it.main]|0)+1;suTrust(n,d,pid);
+  if(gKey){if(primary||gKey==='g_calm')suLine(n,pickL(gKey),gKey==='g_calm'?'wary':'angry',pid);return}
   let giftKey=null;if(primary&&opt.gift)giftKey=suTakeGift(n,pid,opt.gift);
   let act=opt.ai&&!opt.ai.plain?suValidate(n,pid,it,opt.ai.action,opt):suOfflineAction(n,pid,it,opt); // words-only replies: the offline brain decides the actionif(giftKey&&act.a==='none'){act.gift=giftKey}
   // non-primary listeners only obey their owner's commands; they do not each answer social lines
@@ -24702,15 +24705,64 @@ function suFindAimTarget(){try{const {o,d}=aimRay();let best=null,bt=85;for(cons
   for(const a of animals){if(a.dead)continue;const t=rayCyl(o,d,a.x,a.z,.6,a.y,a.y+(a.ph||1.2),bt);if(t!==null&&t<bt){bt=t;best=a}}return best?best.id:''}catch(e){return ''}}
 function suSay(raw,via,o){o=o||{};if(!S||!P||!P.alive)return false;const text=suClip(raw).slice(0,200);if(!text)return false;
   if(via==='voice'||via==='panel'){try{showChat(NET.name||'You',text);if(NET.role)netSend({k:'chat',txt:text})}catch(e){}}
-  const it=suParse(text);const ids=o.ids||suTargets(text,it);
-  if(!ids.length){if(SU.t-SU.noneT>20){SU.noneT=SU.t;if(suNear(P.x,P.z,80))feedMsg('Nobody close enough heard you')}return false}
+  const it=suParse(text);const ids=o.ids||suTargets(text,it);const hids=o.ids?[]:suHumanTargets();
+  if(!ids.length&&!hids.length){if(via!=='voice'&&SU.t-SU.noneT>20){SU.noneT=SU.t;feedMsg('Nobody close enough heard you')}return false}
+  if(!ids.length){if(NET.role==='client')hostSend({k:'su_say',txt:text,ids:[],hids,tg:'',gift:0,ai:0});else suHandle(suMe(),text,[],{hids});return true}
   let tg=o.tg||'';if(!tg&&it.main==='attack')tg=suFindAimTarget();
   let gift=o.gift||null;if(!gift&&it.main==='give'){const id=P.hot[P.sel];if(id&&suGiftable(id)&&has(id,1))gift={id,n:1}}
   if(gift){if(!ITEMS[gift.id]||!has(gift.id,gift.n))gift=null;else take(gift.id,gift.n)}
-  const send=ai=>{if(NET.role==='client')hostSend({k:'su_say',txt:text,ids,tg,gift:gift||0,ai:ai||0});else suHandle(suMe(),text,ids,{tg,gift,ai})};
+  const send=ai=>{if(NET.role==='client')hostSend({k:'su_say',txt:text,ids,hids,tg,gift:gift||0,ai:ai||0});else suHandle(suMe(),text,ids,{tg,gift,ai,hids})};
   const prim=suById(ids[0]);
   if(suProv()!=='offline'&&prim&&!prim.sv.revealed){SU.thinking[prim.id]=performance.now();suaiAsk(prim,text,suMe()).then(ai=>send(ai),err=>{delete SU.thinking[prim.id];suaiFail(err);send(null)})}else send(null);
   return true}
+
+/* ---------- talking to hostile humans: they always answer; core hostiles may stand down ---------- */
+// Targets: human NPCs that are not friendly survivors (core hunters/roamers, raiders, story wardens, revealed bandits)
+// within 30 m, or the one you look at within 45 m. Only core hostiles (no team besides 'roam', not raiders or story units)
+// can stand down; the chance falls if you are armed, aiming at them or hurt them recently, and rises each time you
+// repeat "friendly". A stand-down either walks away (neutral for a while) or becomes a talkable survivor (new profile).
+Object.assign(SU_L,{
+ h_fight:{any:['Friendly my foot!','Drop the weapon first!','Nice try!','Words will not save you!','Then why are you still here?']},
+ h_hurt:{any:['You shot at me! Friendly?','You opened fire first!','Friendly people do not shoot!']},
+ h_fight_armed:{any:['Lower that gun and maybe I will believe you!','Not while you are pointing that at me!','Put it down first!']},
+ h_warn:{any:['Keep walking.','Stay back! I am warning you.','Not one step closer.','Friendly? Prove it. Back off.']},
+ h_down_walk:{any:['Fine. I am walking away. Do not follow me.','Alright, alright. We are done here. Keep your distance.','Okay... okay. Truce. I am leaving.']},
+ h_down_conv:{any:['Alright... friendly. But keep your hands where I can see them.','Fine. Truce. I am lowering my gun. Talk, then.','Okay. I do not want to die today either. What do you want?']},
+ h_raid:{any:['Too late for that! Burn it down!','Friendly? We came for your base!','Keep shooting, boys!']},
+ h_cordon:{any:['Cordon business. Stand down or be put down.','Friendly is not on the list. Hands where I can see them!','Nobody walks past a Cordon line.']},
+ g_still:{any:['You shot me! Friendly my foot!','Not after what you did!','Back off, I mean it!']},
+ g_calm:{any:['...Fine. Truce. But I am watching you.','Alright. I will lower it. Do not make me regret this.']}});
+function suHumanTargets(){if(!P)return[];const L=[];for(const n of npcs){if(n.dead||(n.sv&&!n.sv.revealed))continue;const d=dist2(n.x,n.z,P.x,P.z);if(d<30||(n.id===SU.lookHId&&d<45))L.push([n,n.id===SU.lookHId?-100:d])}
+  return L.sort((a,b)=>a[1]-b[1]).slice(0,4).map(q=>q[0].id)}
+function suHLine(n,txt,mood,pid){n._suLastT=SU.t;n.sv?suLine(n,txt,mood,pid):suNpcLine(n,txt,mood,pid)}
+// lines for NPCs without survivor state: same bubble/chat/speech path, using a light pseudo-profile
+function suNpcPf(n){if(!n._suPf){const idx=900000+(suHash(n.id)%90000);const pf=Object.assign({},suProfile(idx));pf.first=String(n.name||'Stranger').split(' ')[0];pf.name=n.name||'Stranger';n._suPf=pf}return n._suPf}
+function suNpcLine(n,txt,mood,pid){txt=suClip(txt);if(!txt)return;if(NET.role==='host')netBroadcast({k:'su_hrep',id:n.id,txt,mood:mood||'',to:pid||''});suShowNpcLine(n,txt,mood,pid)}
+function suShowNpcLine(n,txt,mood,to){const pf=suNpcPf(n);SU.nb[n.id]={txt,until:performance.now()+2600+txt.length*55,mood:mood||'angry',name:n.name||'Stranger'};
+  const d=P?dist2(n.x,n.z,P.x,P.z):1e9;if(d<48||to===suMe())try{killfeed(`<b style="color:#ff9a7a">${suEsc(n.name||'Stranger')}:</b> ${suEsc(txt)}`,true)}catch(e){}
+  if(d<34)suSpeak({id:n.id,x:n.x,z:n.z,sv:{pf,idx:pf.idx,voice:n._suV||'',kv:n._suK||''}},txt,d)}
+function suStandable(n){return !n.sv&&!n.rd&&!n.sySq&&!n.s2Pat&&n.team!=='cordon'&&n.team!=='rd'&&n.role!=='raider'&&(n.role==='hunter'||n.role==='roamer'||!n.role)}
+function suHearHostiles(pid,pl,it,hids){if(!it.has.friendly&&!['greet','threat','insult','goodbye','ask_name','ask_how','join','unknown'].includes(it.main))return;
+  for(const id of hids){const n=npcs.find(q=>q.id===id&&!q.dead);if(!n||dist2(n.x,n.z,pl.x,pl.z)>50)continue;
+    if(n.sv){const s=n.sv;if(s.revealed){if(SU.t-(n._suLastT||-99)>1.5)suHLine(n,suPick(n,'bandit_taunt'),'angry',pid);continue}continue}
+    if(SU.t-(n._suLastT||-99)<1.2)continue;
+    if(n.rd){suHLine(n,pickL('h_raid'),'angry',pid);continue}
+    if(n.sySq||n.s2Pat||n.team==='cordon'){suHLine(n,pickL('h_cordon'),'angry',pid);continue}
+    const fighting=n.foe===pl||n.state==='chase'||n.state==='camp'||n.state==='search';
+    if(!it.has.friendly){suHLine(n,pickL(fighting?'h_fight':'h_warn'),'angry',pid);continue}
+    n._suFN=(n._suFN|0)+1;const ab=SU.aimBy[pid],aimed=!!(ab&&ab.id===n.id&&SU.t-ab.t<1.2),armed=suArmed(pid),hurt=SU.t-(n._suHitT||-99)<20;
+    let ch=.3+.15*Math.min(3,n._suFN-1)+(n.hp<50?.15:0)-(armed?.15:0)-(aimed?.35:0)-(hurt?.3:0)-(fighting?.1:0);if(!suStandable(n))ch=0;ch=clamp(ch,0,.85);
+    const roll=Math.random();SU.hstat.push({id:n.id,fN:n._suFN,armed,aimed,hurt,fighting,ch:+ch.toFixed(2),roll:+roll.toFixed(2),ok:roll<ch});if(SU.hstat.length>40)SU.hstat.shift();
+    if(roll<ch){suStandDown(n,pid,pl)}else suHLine(n,pickL(hurt?'h_hurt':aimed||armed?'h_fight_armed':fighting?'h_fight':'h_warn'),'angry',pid)}}
+function suFireNpc(type,n,by){try{const ev={type,id:n.id,idx:-1,name:n.name||'Stranger',by:by||null,t:S?S.time:0,npc:1};runHook('survivorEvent',ev);if(NET.role==='host')netBroadcast({k:'su_ev',ev})}catch(e){}}
+function pickL(key){const L=SU_L[key].any;return L[Math.floor(Math.random()*L.length)]}
+function suStandDown(n,pid,pl){n.foe=null;n.state='wander';n.target=null;n.aimT=1;n.lostT=0;n.mem={x:n.x,z:n.z,t:-999};n._suCalmT=S.time+150;
+  if(Math.random()<.5){const a=Math.atan2(n.x-pl.x,n.z-pl.z);n.target={x:n.x+Math.sin(a)*40,z:n.z+Math.cos(a)*40};suHLine(n,pickL('h_down_walk'),'wary',pid);suEvent((n.name||'A stranger')+' stood down');suFireNpc('stooddown',n,pid);return}
+  // becomes a talkable neutral survivor: same spot, same kit, a fresh profile; clients hide the old body
+  const x=n.x,z=n.z,kit=KITS[n.kit]?n.kit:'revolver',yaw=n.yaw,hp=n.hp;const nn=suSpawn(SU.nextIdx,x,z,{kit,trust:22,home:{x,z},hp});if(!nn){suHLine(n,pickL('h_down_walk'),'wary',pid);return}
+  nn.y=n.y;nn.yaw=yaw;nn.sv.alarm=.6;nn.sv.calmT=SU.t+20;nn.sv.met=false;nn.sv.lastTalkT=SU.t;if(NET.role==='host')netBroadcast({k:'su_conv',id:n.id});
+  try{n.dead=true;npcs=npcs.filter(q=>q!==n);world.remove(n.obj);if(n.m&&n.m.rig&&n.m.rig.dispose)n.m.rig.dispose()}catch(e){}
+  suLine(nn,pickL('h_down_conv'),'wary',pid);suEvent('a hostile stood down and talked');suFire('stooddown',nn,pid,{converted:1})}
 
 /* ---------- Live AI (player's own Claude API key; browser SDK loaded lazily) ---------- */
 const SUAI={A:null,loadP:null,client:null,ck:'',cA:null,busy:{},cd:{},hist:{},hintBad:false,hintNoKey:false,lastErr:'',lastReq:null,stub:null,calls:0,rf:{},fetch:null,lastMs:0,lastOk:''};
@@ -24989,7 +25041,9 @@ onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,3)!=='su_'|
     case'su_heal':if(NET.role==='client'&&P&&P.alive){P.hp=Math.min(100,P.hp+clamp(+m.hp||0,0,40));P.bleed=0}break;
     case'su_trade':if(NET.role==='client'&&m.give&&m.want&&ITEMS[m.give.id]&&ITEMS[m.want.id]){const wn=clamp(m.want.n|0,1,200),gn=clamp(m.give.n|0,1,200);if(has(m.want.id,wn)){take(m.want.id,wn);gain(m.give.id,gn)}else feedMsg('You do not have '+wn+' '+ITEMS[m.want.id].n)}break;
     case'su_say':if(NET.role==='host'&&typeof m.txt==='string'&&Array.isArray(m.ids)){const ids=m.ids.filter(x=>typeof x==='string').slice(0,6);let gift=null;if(m.gift&&typeof m.gift==='object'&&ITEMS[m.gift.id])gift={id:m.gift.id,n:clamp(m.gift.n|0,1,20)};
-      const ai=m.ai&&typeof m.ai==='object'?suaiClean(m.ai):null;suHandle(from,m.txt,ids,{tg:typeof m.tg==='string'?m.tg:'',gift,ai})}break;
+      const ai=m.ai&&typeof m.ai==='object'?suaiClean(m.ai):null;suHandle(from,m.txt,ids,{tg:typeof m.tg==='string'?m.tg:'',gift,ai,hids:Array.isArray(m.hids)?m.hids:[]})}break;
+    case'su_hrep':if(NET.role==='client'&&typeof m.txt==='string'){const n=npcs.find(q=>q.id===m.id);if(n)suShowNpcLine(n,suClip(m.txt),m.mood,m.to)}break;
+    case'su_conv':if(NET.role==='client'){const n=npcs.find(q=>q.id===m.id&&!q.sv);if(n)try{n.obj.visible=false;npcs=npcs.filter(q=>q!==n);world.remove(n.obj)}catch(e){}}break;
     case'su_note':if(NET.role==='client'&&typeof m.txt==='string')suNote(suClip(m.txt).slice(0,120),!!m.good);break;
     case'su_ev':if(NET.role==='client'&&m.ev&&typeof m.ev==='object'&&typeof m.ev.type==='string'){const ev={};for(const k of ['type','id','idx','name','by','t','owner','byName'])if(m.ev[k]!==undefined&&(m.ev[k]===null||typeof m.ev[k]!=='object'))ev[k]=m.ev[k];ev.remote=true;
       if(ev.type==='killed'){SU.reg.unshift({id:ev.id,name:String(ev.name||''),trust:0,companion:false,owner:null,alive:false,hostile:false});if(SU.reg.length>40)SU.reg.length=40}runHook('survivorEvent',ev)}break;
@@ -25004,7 +25058,8 @@ onHook('clientTick',dt=>{if(!S||!(dt>0))return;SU.t+=dt;for(const n of npcs){if(
 function suLocalTick(dt){if(!S||!P)return;SU.aimT-=dt;if(SU.aimT<=0){SU.aimT=.15;let look=null,lt=40;
     try{const {o,d}=aimRay();for(const n of suAll()){if(Math.abs(n.x-o.x)>46||Math.abs(n.z-o.z)>46)continue;const t=rayCyl(o,d,n.x,n.z,.45,n.y,n.y+1.9,lt);if(t!==null&&t<lt){lt=t;look=n}}
       if(look&&lt>3&&!los(o.x,o.y,o.z,look.x,look.y+1.3,look.z))look=null}catch(e){look=null}
-    SU.lookId=look?look.id:null;const id=P.alive&&P.hot?P.hot[P.sel]:null,it=id&&ITEMS[id];
+    SU.lookId=look?look.id:null;try{let hl=null,ht=45;const {o,d}=aimRay();for(const q of npcs){if(q.dead||(q.sv&&!q.sv.revealed)||Math.abs(q.x-o.x)>46||Math.abs(q.z-o.z)>46)continue;const t=rayCyl(o,d,q.x,q.z,.45,q.y,q.y+1.9,ht);if(t!==null&&t<ht){ht=t;hl=q}}SU.lookHId=hl?hl.id:null}catch(e){SU.lookHId=null}
+    const id=P.alive&&P.hot?P.hot[P.sel]:null,it=id&&ITEMS[id];
     const aimed=look&&it&&((it.ranged&&lt<45)||(suIsWeapon(id)&&lt<6&&(typeof wpRMB==='function'?wpRMB():false)))?look.id:null;SU.aimLocal=aimed;
     if(aimed){if(suHost())SU.aimBy[suMe()]={id:aimed,t:SU.t};else if(performance.now()-SU.aimSentT>300){SU.aimSentT=performance.now();hostSend({k:'su_aim',id:aimed})}}}
   const rv=SU.rev;if(rv){const n=suById(rv.id);if(!n||!n.sv.downed||!keys.e||!P.alive||dist2(n.x,n.z,P.x,P.z)>3.2){SU.rev=null}else{rv.t+=dt;if(rv.t>=2.5){SU.rev=null;if(suHost())suRevive(n);else hostSend({k:'su_rev',id:n.id})}}}
@@ -25012,23 +25067,40 @@ function suLocalTick(dt){if(!S||!P)return;SU.aimT-=dt;if(SU.aimT<=0){SU.aimT=.15
 onHook('playerTick',suLocalTick);
 onHook('worldTick',suHostTick);
 
-/* ---------- speech recognition (hold Y) ---------- */
+/* ---------- speech recognition: hold V to talk (tap V still toggles the UV flashlight) ---------- */
+// V keydown is intercepted in the capture phase so the core never sees it; a release within SU_VTAP ms replays a one-frame
+// V press for the UV flashlight (keyPressed('v')), a longer hold listens. Y stays the voice module's player-to-player PTT.
+const SU_VTAP=250;
 function suSR(){try{return window.SpeechRecognition||window.webkitSpeechRecognition||null}catch(e){return null}}
-function suSttMode(){if(!NET.role)return true;try{if(typeof VC==='undefined'||!VC.cfg||!VC.cfg.on)return true;return VC.cfg.mode==='ptt'}catch(e){return true}}
 function suTyping(e){const t=e&&e.target;if(!t)return false;const n=(t.tagName||'').toUpperCase();return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||!!t.isContentEditable}
-function suSttStart(){if(SU.rec)return;const SR=suSR();if(typeof SR!=='function'){if(!SU.sttTip){SU.sttTip=true;tip('su_stt','Voice talk not supported here','This browser has no speech recognition (Chrome and Edge have it). You can still talk to survivors by typing: press <b>Enter</b>.',true)}return}
-  let r=null;try{r=new SR()}catch(e){r=null}if(!r)return;try{r.lang=(navigator&&navigator.language)||'en-US';r.interimResults=true;r.continuous=true;r.maxAlternatives=1}catch(e){}
-  SU.recFinal='';SU.recInt='';SU.rec=r;SU.recHeld=true;
-  r.onresult=ev=>{try{let int='';for(let i=ev.resultIndex;i<ev.results.length;i++){const res=ev.results[i];if(res.isFinal)SU.recFinal+=res[0].transcript+' ';else int+=res[0].transcript}SU.recInt=int;suMicRender()}catch(e){}};
-  r.onerror=ev=>{const er=ev&&ev.error;if(er==='not-allowed'||er==='service-not-allowed')tip('su_mic','Microphone blocked','Allow microphone access for this page to talk to survivors by voice (hold <b>Y</b>). Typing works too: press <b>Enter</b>.',true)};
-  r.onend=()=>{const txt=(SU.recFinal.trim()||SU.recInt.trim());SU.rec=null;SU.recHeld=false;SU.recFinal='';SU.recInt='';suMicRender();if(txt)suSay(txt,'voice')};
-  try{r.start()}catch(e){SU.rec=null}suMicRender()}
-function suSttStop(){SU.recHeld=false;if(SU.rec)try{SU.rec.stop()}catch(e){SU.rec=null}suMicRender()}
-addEventListener('keydown',e=>{if(!e||typeof e.key!=='string'||e.key.toLowerCase()!=='y'||e.repeat)return;if(suTyping(e)||!S||!inGame()||anyOpen()||!P||!P.alive)return;
-  if(!SU_CFG.stt||!suSttMode()||!suNear(P.x,P.z,30))return;suSttStart()},true);
-addEventListener('keyup',e=>{if(e&&typeof e.key==='string'&&e.key.toLowerCase()==='y'&&SU.rec)suSttStop()},true);
-addEventListener('blur',()=>{if(SU.rec)suSttStop()});
-if(typeof vcToast==='function'){const _vt=vcToast;vcToast=function(t){try{if(!NET.role&&SU_CFG.stt&&/online games/i.test(String(t))&&P&&suNear(P.x,P.z,30))return}catch(e){}return _vt.apply(this,arguments)}}
+const SU_STT_ERR={'not-allowed':'Microphone blocked. Click the lock/microphone icon in the address bar, set Microphone to Allow, then hold V again.','service-not-allowed':'Speech recognition is blocked in this browser. Allow the microphone for this site, or type with Enter.',
+  'no-speech':'Did not hear anything. Hold V, speak, then let go.','network':'Voice recognition needs an internet connection (Chrome and Edge send the audio to their online speech service).','audio-capture':'No microphone found. Plug one in or check the system sound settings.',
+  'language-not-supported':'Your browser cannot recognise this language. Type with Enter instead.',unsupported:'This browser has no speech recognition (Firefox, some Safari versions). Use Chrome or Edge, or type with Enter.'};
+function suMicMsg(txt,ms){SU.micMsg=txt;SU.micMsgT=performance.now()+(ms||3500);suMicRender()}
+async function suMicPerm(){if(SU.micAsked)return;SU.micAsked=true;try{if(navigator.permissions&&navigator.permissions.query){const p=await navigator.permissions.query({name:'microphone'});if(p&&p.state!=='prompt')return}}catch(e){}
+  try{if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){const st=await navigator.mediaDevices.getUserMedia({audio:true});for(const t of st.getTracks())t.stop()}}catch(e){const n=String(e&&e.name||'');if(/NotAllowed|Security/i.test(n))SU.micDenied=true;else if(/NotFound/i.test(n))SU.micNone=true}}
+function suSttStart(){if(SU.recHeld)return;const SR=suSR();SU.recFinal='';SU.recInt='';SU.recErr='';SU.recHeld=true;SU.recT0=performance.now();
+  if(typeof SR!=='function'){SU.recHeld=false;suMicMsg(SU_STT_ERR.unsupported,5000);if(!SU.sttTip){SU.sttTip=true;tip('su_stt','Voice talk not supported here',SU_STT_ERR.unsupported,true)}return}
+  suMicRender();(async()=>{await suMicPerm();if(!SU.recHeld&&!SU.recGrace)return;if(SU.micDenied){SU.recHeld=false;suMicMsg(SU_STT_ERR['not-allowed'],6000);return}if(SU.micNone){SU.recHeld=false;suMicMsg(SU_STT_ERR['audio-capture'],5000);return}suSttOne()})()}
+function suSttOne(){const SR=suSR();let r=null;try{r=new SR()}catch(e){r=null}if(!r){SU.recHeld=false;suMicMsg('Could not start speech recognition.',4000);return}
+  try{r.lang=(navigator&&navigator.language)||'en-US';r.interimResults=true;r.continuous=false;r.maxAlternatives=1}catch(e){}SU.rec=r;
+  r.onresult=ev=>{try{let fin='',int='';for(let i=ev.resultIndex;i<ev.results.length;i++){const res=ev.results[i];if(res.isFinal)fin+=res[0].transcript+' ';else int+=res[0].transcript}if(fin)SU.recFinal+=fin;SU.recInt=int;suMicRender()}catch(e){}};
+  r.onerror=ev=>{const er=ev&&ev.error||'';if(er==='aborted')return;SU.recErr=er;if(SU_STT_ERR[er]){suMicMsg(SU_STT_ERR[er],er==='no-speech'?2500:6000);if(er==='not-allowed'){SU.micDenied=true;tip('su_mic','Microphone blocked',SU_STT_ERR[er],true)}}};
+  r.onend=()=>{if(SU.rec!==r)return;SU.rec=null;
+    if(SU.recHeld&&!SU.recErr&&performance.now()-SU.recT0<60000){SU.recFinal+=SU.recInt?SU.recInt+' ':'';SU.recInt='';suSttOne();return}  // continuous=false ends on a pause: keep listening while V is held
+    const txt=(SU.recFinal+' '+SU.recInt).replace(/\s+/g,' ').trim();SU.recHeld=false;SU.recGrace=false;SU.recFinal='';SU.recInt='';suMicRender();if(txt)suVoiceSay(txt);else if(!SU.recErr&&performance.now()-SU.recT0>900)suMicMsg(SU_STT_ERR['no-speech'],2500)};
+  try{r.start()}catch(e){SU.rec=null;SU.recHeld=false;suMicMsg('Could not start speech recognition.',4000)}suMicRender()}
+function suSttStop(){if(!SU.recHeld)return;SU.recHeld=false;SU.recGrace=true;suMicRender();const r=SU.rec;setTimeout(()=>{if(r&&SU.rec===r)try{r.stop()}catch(e){}else if(!SU.rec)SU.recGrace=false},350)} // grace period: the last words still arrive
+function suVoiceSay(txt){SU.sttLast=txt;const ok=suSay(txt,'voice');if(!ok)suMicMsg('"'+txt+'" — no one close enough to hear you.',3500)}
+let suVDown=0,suVTimer=0,suVHold=false,suVPulse=0;
+addEventListener('keydown',e=>{if(!e||typeof e.key!=='string'||e.key.toLowerCase()!=='v'||e.ctrlKey||e.metaKey||e.altKey)return;if(suTyping(e)||!S||!inGame())return;
+  e.stopImmediatePropagation();if(e.repeat||suVDown)return;if(anyOpen()||!P||!P.alive)return;suVDown=performance.now();suVHold=false;
+  clearTimeout(suVTimer);suVTimer=setTimeout(()=>{if(!suVDown)return;suVHold=true;if(SU_CFG.stt)suSttStart();else suMicMsg('Voice talk is off (Pause → AI survivors).',2500)},SU_VTAP)},true);
+addEventListener('keyup',e=>{if(!e||typeof e.key!=='string'||e.key.toLowerCase()!=='v')return;if(!suVDown)return;e.stopImmediatePropagation();clearTimeout(suVTimer);
+  const held=suVHold;suVDown=0;suVHold=false;keys.v=false;if(held){suSttStop();return}
+  if(S&&S.active&&P&&P.alive){keys.v=true;suVPulse=2}},true);  // tap: one-frame V press for the UV flashlight
+addEventListener('blur',()=>{if(suVDown){suVDown=0;suVHold=false;clearTimeout(suVTimer)}if(SU.recHeld)suSttStop()});
+onHook('playerTick',()=>{if(suVPulse>0&&--suVPulse===0)keys.v=false});
 
 /* ---------- chat box: Enter in solo too; every typed line also reaches nearby survivors ---------- */
 addEventListener('keydown',e=>{if(e.key!=='Enter'||NET.role||suTyping(e)||!S||!inGame()||anyOpen()||!P||!P.alive)return;e.preventDefault();try{const el=$('#chat');el.placeholder='Talk to nearby survivors… (Enter to send, Esc to cancel)';openChat()}catch(x){}});
@@ -25038,7 +25110,7 @@ try{$('#chat').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const v=
 INTERACT_EXT.push(a=>{if(a&&a.kind==='npc'&&a.e&&a.e.sv&&!a.e.sv.revealed&&a.e.friendly)return{kind:a.e.sv.downed?'su_rev':'su_talk',e:a.e};return null});
 PROMPTS.su_talk='Talk';PROMPTS.su_rev='Hold to revive';
 INTERACT_DO.su_talk=t=>suOpenTalk(t.e);INTERACT_DO.su_rev=t=>{SU.rev={id:t.e.id,t:0}};
-INFO.survivor={k:'Survivor',t:'Survivor',d:'A neutral survivor. Talk with <b>Enter</b> (type) or hold <b>Y</b> (voice), or press <b>E</b> up close. Say "friendly friendly" if they look nervous.',rows:[['Trust','Grows with friendly talk, gifts (food most of all) and saving them from the infected'],['Careful','Pointing a weapon makes them raise their hands; attacking them makes enemies. Some are bandits.']],g:'survivors'};
+INFO.survivor={k:'Survivor',t:'Survivor',d:'A neutral survivor. Talk with <b>Enter</b> (type) or hold <b>V</b> (voice), or press <b>E</b> up close. Say "friendly friendly" if they look nervous.',rows:[['Trust','Grows with friendly talk, gifts (food most of all) and saving them from the infected'],['Careful','Pointing a weapon makes them raise their hands; attacking them makes enemies. Some are bandits.']],g:'survivors'};
 INFO.su_talk={k:'Survivor',t:'Talk',d:'Open the talk panel: pick a line with the number keys, give the item in your hand, or give orders to your companion.',rows:[['Keys','1–9 pick · 0 give/close · Esc close']],g:'survivors'};
 INFO.su_rev={k:'Companion',t:'Downed companion',d:'Hold <b>E</b> for 2.5 s to get them back on their feet before they bleed out.',rows:[],g:'survivors'};
 
@@ -25071,7 +25143,7 @@ const SU_CSS=`
 #suParty .r .a{display:flex;justify-content:space-between;font-size:13px;font-weight:700}#suParty .r .a span{font-weight:400;font-size:11px;letter-spacing:.08em;color:#9fc6e8;text-transform:uppercase}#suParty .r.dn .a span{color:#ff8a6a}
 #suParty .r .hp{height:4px;background:rgba(255,255,255,.14);margin-top:3px}#suParty .r .hp i{display:block;height:100%}
 #suMic{position:absolute;left:50%;bottom:170px;transform:translateX(-50%);background:rgba(16,22,28,.9);border-left:3px solid #ff6a5a;padding:6px 14px;font:14px 'Roboto Condensed',Arial,sans-serif;color:#e8e2d4;display:none;z-index:6;max-width:70vw}
-#suMic b{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff6a5a;margin-right:8px;animation:suPulse .8s ease-in-out infinite alternate}@keyframes suPulse{from{opacity:.35}to{opacity:1}}
+#suMic.msg{border-left-color:#e0b040}#suMic b{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff6a5a;margin-right:8px;animation:suPulse .8s ease-in-out infinite alternate}@keyframes suPulse{from{opacity:.35}to{opacity:1}}
 #suRev{position:absolute;left:50%;top:calc(50% + 64px);transform:translateX(-50%);min-width:170px;background:rgba(20,20,18,.78);padding:5px 10px 6px;font:700 12.5px 'Roboto Condensed',Arial;color:#e8e2d4;text-align:center;display:none}#suRev i{display:block;height:4px;margin-top:5px;background:#9fe08a;width:0}
 #suSet{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;font-family:'Roboto Condensed',Arial,sans-serif;color:#e8e2d4}
 #suSet.on{display:flex}#suSet .w{width:min(560px,94vw);max-height:90vh;overflow:auto;background:linear-gradient(180deg,#24221d,#1b1a16);border:1px solid rgba(255,255,255,.12);box-shadow:0 20px 60px rgba(0,0,0,.6);padding:16px 20px}
@@ -25126,7 +25198,7 @@ addEventListener('keydown',e=>{if(!SU.talk||!S||!inGame()||suTyping(e)||anyOpen(
   if(k==='e'&&!e.repeat){e.preventDefault();e.stopImmediatePropagation();suCloseTalk()}},true);
 
 /* ---------- HUD: name tags + bubbles, party panel, mic + revive bars ---------- */
-function suHud(){if(!S||!P||!SU.el.built)return;const now=performance.now();const E=SU.el;
+function suHud(){if(!S||!P||!SU.el.built)return;const now=performance.now();const E=SU.el;if(SU.micMsg&&now>SU.micMsgT)suMicRender();
   if(!SU.v3)try{SU.v3=new V3()}catch(e){return}const v=SU.v3;const W=innerWidth,H=innerHeight;const seen={};
   for(const n of suAll()){const s=n.sv;const d=dist2(n.x,n.z,camera.position.x,camera.position.z);const bub=s.bub&&s.bub.until>now?s.bub:null;const think=SU.thinking[n.id];
     let td=0;if(s._tShow===undefined)s._tShow=s.trust;else if(Math.abs(s.trust-s._tShow)>=1){td=Math.round(s.trust-s._tShow);s._tShow=s.trust}
@@ -25139,13 +25211,18 @@ function suHud(){if(!S||!P||!SU.el.built)return;const now=performance.now();cons
     const k=nm+'|'+col+'|'+btxt+'|'+bc+'|'+(s.revealed?1:0);if(k!==el._k){el._k=k;el.querySelector('.n').innerHTML=`<i style="background:${col}"></i>${s.revealed?'<span class="bad">'+suEsc(suName(n))+'</span>':nm.replace(/^[^<]*/,m=>suEsc(m))}`;const b=el.querySelector('.b');b.className=bc;b.textContent=btxt}
     for(let i=SU.tq.length-1;i>=0;i--){const q=SU.tq[i];if(q[0]!==n.id)continue;SU.tq.splice(i,1);if(now-q[2]>1500)continue;const f=document.createElement('div');f.className='f '+(q[1]>0?'up':'dn');f.textContent=(q[1]>0?'+':'')+q[1]+' trust';el.appendChild(f);setTimeout(()=>{try{f.remove()}catch(e){}},2000)}}
   if(SU.tq.length&&now-SU.tq[0][2]>1500)SU.tq.length=0;
-  for(const id in SU.tags)if(!seen[id]){const el=SU.tags[id];if(!suById(id)){el.remove();delete SU.tags[id]}else if(el.style.display!=='none')el.style.display='none'}
+  for(const id in SU.nb){const b=SU.nb[id];const n=npcs.find(q=>q.id===id);if(!n||b.until<now){delete SU.nb[id];continue}const d=dist2(n.x,n.z,camera.position.x,camera.position.z);if(d>48)continue;v.set(n.x,n.y+2.05,n.z).project(camera);if(!(v.z<1)||v.x<-1.1||v.x>1.1||v.y<-1.1||v.y>1.2)continue;
+    const key='h'+id;let el=SU.tags[key];if(!el){el=document.createElement('div');el.className='suTag';el.innerHTML='<div class="b"></div><div class="n"></div>';E.tags.appendChild(el);SU.tags[key]=el;el._k=''}seen[key]=1;el.style.display='';el.style.left=((v.x+1)/2*W).toFixed(1)+'px';el.style.top=((1-v.y)/2*H).toFixed(1)+'px';
+    const k=b.txt+'|'+b.mood;if(k!==el._k){el._k=k;el.querySelector('.n').innerHTML='<span class="bad">'+suEsc(b.name)+'</span>';const bb=el.querySelector('.b');bb.className='b on '+(b.mood||'');bb.textContent=b.txt}}
+  for(const id in SU.tags)if(!seen[id]){const el=SU.tags[id];if(id[0]==='h'&&!SU.nb[id.slice(1)]){el.remove();delete SU.tags[id];continue}if(!suById(id)){el.remove();delete SU.tags[id]}else if(el.style.display!=='none')el.style.display='none'}
   if(now-SU.partyT>250){SU.partyT=now;const L=suCompsOf(suMe());const key=L.map(n=>n.id+':'+Math.round(n.hp/5)+':'+(n.sv.order||'')+':'+(n.sv.downed?Math.ceil(n.sv.downT):'')).join(',');
     if(key!==SU.partyKey){SU.partyKey=key;E.party.style.display=L.length?'block':'none';E.party.querySelector('.L').innerHTML=L.map(n=>{const s=n.sv,pct=Math.max(0,Math.round(n.hp));const ord=s.downed?'DOWN '+Math.ceil(s.downT)+'s':(s.order==='attack'?'ATTACKING':s.order==='loot'?'LOOTING':(s.order||'follow').toUpperCase());
       return `<div class="r${s.downed?' dn':''}"><div class="a">${suEsc(s.pf.first)}<span>${ord}</span></div><div class="hp"><i style="width:${pct}%;background:${pct>50?'#a4c35a':pct>25?'#e0b040':'#e0624d'}"></i></div></div>`}).join('')}}
   if(SU.rev){E.rev.style.display='block';const n=suById(SU.rev.id);E.rev.querySelector('span').textContent='Reviving '+(n?suName(n):'')+'…';E.rev.querySelector('i').style.width=Math.min(100,SU.rev.t/2.5*100).toFixed(1)+'%'}else if(E.rev.style.display!=='none')E.rev.style.display='none';
   if(SU.talk)suTalkRender()}
-function suMicRender(){const E=SU.el;if(!E.mic)return;if(SU.rec){E.mic.style.display='block';E.mic.querySelector('span').textContent=(SU.recFinal+SU.recInt).trim()||'Listening… (release Y to send)'}else E.mic.style.display='none'}
+function suMicRender(){const E=SU.el;if(!E.mic)return;const now=performance.now();const on=SU.recHeld||SU.rec||SU.recGrace;const sp=E.mic.querySelector('span'),dot=E.mic.querySelector('b');
+  if(on){E.mic.style.display='block';E.mic.className='';dot.style.display='';const t=(SU.recFinal+SU.recInt).trim();sp.textContent=t?t+(SU.recHeld?' …':''):(SU.recHeld?'Listening… speak now, release V to send':'…')}
+  else if(SU.micMsg&&now<SU.micMsgT){E.mic.style.display='block';E.mic.className='msg';dot.style.display='none';sp.textContent=SU.micMsg}else{E.mic.style.display='none';SU.micMsg=''}}
 onHook('hud',suHud);
 onHook('minimap',(m,s)=>{if(!P)return;for(const n of suAll()){if(dist2(n.x,n.z,P.x,P.z)>90)continue;const own=n.sv.owner===suMe();m.fillStyle=n.sv.revealed?'#ff5a40':own?'#5ab4ff':'#9fe08a';m.beginPath();m.arc(n.x*s,n.z*s,own?2.8:2,0,7);m.fill()}});
 onHook('bigmap',(g,s)=>{for(const n of suCompsOf(suMe())){g.fillStyle=n.sv.downed?'#ff6a4a':'#5ab4ff';g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.arc(n.x*s,n.z*s,4.5,0,7);g.fill();g.stroke()}});
@@ -25176,12 +25253,12 @@ function suSetRender(){const w=SU.el.set&&SU.el.set.querySelector('.w');if(!w)re
     <div class="note g"><b>Free, runs on your own computer.</b> 1. Install Ollama from ollama.com. 2. In a terminal run <code>ollama pull ${suEsc(SU_CFG.olModel||'llama3.2')}</code>. 3. Let this site talk to it: start it with <code>OLLAMA_ORIGINS=${suEsc(org)} ollama serve</code> (on Windows set <code>OLLAMA_ORIGINS</code> as a user environment variable, then restart Ollama). If the browser asks to allow access to devices on your local network, allow it.</div>`}
   else if(pv==='claude'){body=`<div class="row"><span class="lb">Model</span><select id="suCMd">${Object.keys(SU_MODELS).map(k=>`<option value="${k}" ${SU_CFG.model===k?'selected':''}>${SU_MODELS[k]}${k==='claude-opus-5-5'?' (default)':' (faster, cheaper)'}</option>`).join('')}</select></div>
     ${keyRow('suCKey',suKey(),'Paste your Anthropic API key')}${keyNote('Each line a survivor speaks through Claude is a paid request on your Anthropic account (a small fee per line).')}`}
-  w.innerHTML=`<h2>AI SURVIVORS</h2><small>Talk to the survivors you meet: type with <b>Enter</b>, hold <b>Y</b> to speak, or press <b>E</b> up close.</small>
+  w.innerHTML=`<h2>AI SURVIVORS</h2><small>Talk to the survivors you meet: type with <b>Enter</b>, hold <b>V</b> to speak, or press <b>E</b> up close.</small>
   <h3>VOICES</h3><div class="row"><span class="lb">Voices</span><select id="suCVq"><option value="browser" ${SU_CFG.voiceQ==='browser'?'selected':''}>Browser voices${ss?'':' (not supported here)'}</option><option value="hq" ${SU_CFG.voiceQ==='hq'?'selected':''}>High-quality (free download)</option><option value="off" ${SU_CFG.voiceQ==='off'?'selected':''}>Off</option></select></div>
   ${SU_CFG.voiceQ==='browser'?`<small>Each survivor keeps one voice for good. The most natural voices your browser has are used first (Edge "Natural" voices, Google voices, then Neural/Enhanced ones).${(()=>{const v=suVoices();if(!v.length)return'';let b=0;for(const q of v)b=Math.max(b,suVTier(q));return' Best available here: '+suEsc(['basic','standard','Google/online','Neural/Enhanced','Natural'][b])+' ('+v.filter(q=>suVTier(q)===b).length+' voices).'})()}</small>`:''}
   ${SU_CFG.voiceQ==='hq'?`<div class="pb"><i id="suKoBar" style="width:${Math.round(SUKO.progress*100)}%"></i></div><div class="row"><small id="suKoTxt" style="flex:1">${suEsc(SUKO.state==='idle'?'Not downloaded yet.':SUKO.text)}</small><button class="p" id="suKoLoad" ${SUKO.state==='loading'||SUKO.state==='ready'?'disabled':''}>${SUKO.state==='ready'?'Loaded':SUKO.state==='loading'?'Downloading…':'Download now'}</button></div>
   <div class="note g"><b>Free neural voices</b> (Kokoro-82M, open source) generated on your own computer in a background worker: about ${SUWL.gpu?'310 MB with WebGPU':'90 MB'} to download once, then cached by the browser. Each survivor gets one fixed voice. Browser voices fill in while it downloads.</div>`:''}
-  <label class="c"><input type="checkbox" id="suCSt" ${SU_CFG.stt?'checked':''}><span>Talk with your voice (hold Y)<small>${sr?'Uses your browser\'s speech recognition. In online games it shares Y with voice chat push-to-talk.':'Not supported in this browser — type with Enter instead.'}</small></span></label>
+  <label class="c"><input type="checkbox" id="suCSt" ${SU_CFG.stt?'checked':''}><span>Talk with your voice (hold V)<small>${sr?'Uses your browser\'s speech recognition. A quick tap of V still toggles the UV flashlight; Y stays voice chat with other players.':'Not supported in this browser — type with Enter instead.'}</small></span></label>
   <h3>WHO WRITES THE SURVIVORS' LINES</h3><div class="row"><span class="lb">Provider</span><select id="suCPv">${Object.keys(SU_PROVS).map(k=>`<option value="${k}" ${pv===k?'selected':''}>${SU_PROVS[k]}${k==='webllm'?' — free, recommended':k==='ollama'?' — free':k==='offline'?' — default':k==='openai'||k==='claude'?' — your own key':''}</option>`).join('')}</select></div>
   <div class="pbody">${body}</div>
   ${pv!=='offline'?`<div class="row"><button class="p" id="suCTest">Test</button><span class="st" id="suCTestR">${suEsc(SU.testRes||'Asks one survivor line and shows the reply or the error.')}</span></div>`:''}
@@ -25217,16 +25294,17 @@ function suPauseButton(){try{if($('#suPBtn'))return;const pv=$('#pVoice');const 
 
 /* ---------- Field Guide, controls ---------- */
 try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='survivors'))GUIDE.push({id:'survivors',t:'Survivors & companions',h:`<h2>Survivors &amp; companions</h2><p class="lead">You are not the only one left. Small groups and loners wander the island and the mainland: each with a name, a personality (trusting, wary, greedy, brave or a joker), a past and a voice.</p>
-<h3>Talking</h3><ul><li><b>Enter</b> opens the chat line (also when playing alone). Whatever you type reaches survivors within about 25 m, or the one you are looking at, or anyone whose name you use ("Mara, wait here").</li><li>Hold <b>Y</b> and speak: your words are transcribed by the browser's speech recognition (Chrome, Edge) and sent the same way. In online games Y is also voice-chat push-to-talk.</li><li>Press <b>E</b> next to a survivor for the talk panel: number keys pick a line, <b>0</b> gives the item in your hand.</li><li>They answer with a speech bubble, a chat line and their own voice: each survivor always keeps the same voice. In Pause &rarr; AI survivors choose <b>Browser voices</b> (the most natural ones your browser has), <b>High-quality</b> (free Kokoro neural voices generated on your computer, a one-time ~90&ndash;310 MB download) or <b>Off</b>.</li></ul>
+<h3>Talking</h3><ul><li><b>Enter</b> opens the chat line (also when playing alone). Whatever you type reaches survivors within about 25 m, or the one you are looking at, or anyone whose name you use ("Mara, wait here").</li><li>Hold <b>V</b> and speak, then let go: your words are transcribed by the browser's speech recognition (Chrome and Edge; it needs the microphone allowed and an internet connection), shown in chat and sent the same way. A quick tap of V still toggles the UV flashlight; Y stays voice chat with other players.</li><li><b>Hostile strangers hear you too.</b> Say "friendly" to someone shooting at you: they always answer, and some lower their weapon and walk away or become a survivor you can talk to. Your chances are better with your weapon put away, not aiming at them, and if you did not shoot first. Raiders and Cordon units do not stand down.</li><li>Press <b>E</b> next to a survivor for the talk panel: number keys pick a line, <b>0</b> gives the item in your hand.</li><li>They answer with a speech bubble, a chat line and their own voice: each survivor always keeps the same voice. In Pause &rarr; AI survivors choose <b>Browser voices</b> (the most natural ones your browser has), <b>High-quality</b> (free Kokoro neural voices generated on your computer, a one-time ~90&ndash;310 MB download) or <b>Off</b>.</li></ul>
 <h3>Trust</h3><p>Every survivor has a trust meter. <b>"Friendly friendly"</b> is the universal way to say "don't shoot". Friendly talk, gifts (food most of all), and killing the infected that are after them all raise trust; insults, threats and pointing a weapon at them lower it. Aim at someone and they put their hands up; crouch, holster or talk friendly and they relax. Attack them and they and their group fight back.</p>
 <p><b>Bandits</b> look like everyone else and act friendly, but they ask a lot about what you carry. One who trusts you less than about half will turn on you when you get close.</p>
 <h3>Companions</h3><p>Ask a survivor to team up ("want to team up?", "join me") once they trust you enough. Wary people need more, greedy people want a gift first. Up to <b>3</b> companions travel with you, fight the infected with their own weapons, patch themselves up and comment on what happens.</p>
 <table><tr><td>follow / come on</td><td>Stay with you; they take stairs and roofs or catch up when out of sight</td></tr><tr><td>wait / stay here</td><td>Hold this spot</td></tr><tr><td>guard the base</td><td>Patrol your base</td></tr><tr><td>attack that</td><td>Attack what you aim at (or the nearest threat)</td></tr><tr><td>fall back / retreat</td><td>Stop fighting and run to you</td></tr><tr><td>grab the loot</td><td>Fetch the nearest backpack and hand it to you</td></tr><tr><td>patch me up</td><td>Use one of their bandages on you</td></tr><tr><td>go home</td><td>Leave your group</td></tr></table>
 <p>A companion who takes too much damage is <b>downed</b>: look at them and hold <b>E</b> to revive them within 60 seconds. Companions are saved with your character.</p>
 <h3>AI providers (optional)</h3><p>In Pause &rarr; <b>AI survivors</b> you choose who writes the survivors' lines. Whatever you pick, survivors stay in character, know the time, weather, threats and how much they trust you, and the game still decides what they actually do. If anything fails, the offline brain answers.</p><table><tr><td>Offline (built-in)</td><td>Default. Instant, free, works everywhere.</td></tr><tr><td>Free in-browser model</td><td><b>Recommended, free.</b> A small open model (Llama 3.2 1B, Qwen2.5, Phi-3.5 mini) runs on your own graphics card inside the game tab. Needs WebGPU (desktop Chrome or Edge). It downloads once (0.3&ndash;2 GB, size shown) and is cached by the browser.</td></tr><tr><td>ChatGPT / OpenAI-compatible</td><td>Your own key and model name. ChatGPT usage is billed by OpenAI. The same fields work for OpenRouter and Groq (both have free models) and local servers.</td></tr><tr><td>Ollama (local)</td><td>Free and private on your own computer: install Ollama, run <code>ollama pull llama3.2</code> and allow this site with <code>OLLAMA_ORIGINS</code>.</td></tr><tr><td>Claude</td><td>Your own Anthropic key: Claude Opus 5.5 (default) or Claude Haiku 5.5. A small fee per line.</td></tr></table><p>API keys stay only in this browser (never in saves, chat or network messages) and have a <b>Forget key</b> button. <b>Test</b> asks one line so you can check your setup.</p>`})}catch(e){}
-try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)){for(const g of H2_GROUPS)if(Array.isArray(g[2]))for(const r of g[2])if(r[0]==='Enter'&&/chat/i.test(r[1]))r[1]='Chat · talk to survivors within ~25 m (also solo)';
-  if(!H2_GROUPS.some(g=>g[0]==='Survivors'))H2_GROUPS.push(['Survivors','story',[['Enter','Say something to nearby survivors'],['E','Talk panel · orders for your companions'],['Y','Hold: speak to survivors (speech recognition)'],['1 2 3 4 5 6 7 8 9 0','Talk panel: pick a line · 0 give item'],['E_(hold)','Revive a downed companion']]])}}catch(e){}
-try{const tb=document.querySelector('#pause table');if(tb){const tr=document.createElement('tr');tr.innerHTML='<td>Enter · E · Y</td><td>Talk to survivors (type · talk panel · hold to speak)</td>';(tb.tBodies&&tb.tBodies[0]||tb).appendChild(tr)}}catch(e){}
+try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)){for(const g of H2_GROUPS)if(Array.isArray(g[2]))for(const r of g[2])if(r[0]==='V'&&/UV/i.test(r[1]))r[1]='Tap: UV flashlight (stuns Night Stalkers) · hold: talk to survivors';
+  for(const g of H2_GROUPS)if(Array.isArray(g[2]))for(const r of g[2])if(r[0]==='Enter'&&/chat/i.test(r[1]))r[1]='Chat · talk to survivors within ~25 m (also solo)';
+  if(!H2_GROUPS.some(g=>g[0]==='Survivors'))H2_GROUPS.push(['Survivors','story',[['Enter','Say something to nearby survivors'],['E','Talk panel · orders for your companions'],['V_(hold)','Speak to survivors and strangers (speech recognition) · tap V = UV flashlight'],['1 2 3 4 5 6 7 8 9 0','Talk panel: pick a line · 0 give item'],['E_(hold)','Revive a downed companion']]])}}catch(e){}
+try{const tb=document.querySelector('#pause table');if(tb){const tr=document.createElement('tr');tr.innerHTML='<td>Enter · E · V (hold)</td><td>Talk to survivors and strangers (type · talk panel · hold V to speak; tap V = UV flashlight)</td>';(tb.tBodies&&tb.tBodies[0]||tb).appendChild(tr)}}catch(e){}
 
 /* ---------- saves ---------- */
 function suCompRec(n){const s=n.sv;return{idx:s.idx,kit:n.kit,trust:Math.round(s.trust),order:s.order||'follow',hp:Math.round(n.hp),inv:Object.assign({},s.inv),gifts:s.gifts|0,bandit:suHost()&&s.bandit&&!s.revealed?1:0,mm:suMemRec(s)}}
@@ -25272,7 +25350,7 @@ const SURV={
       hostile:!!(s.revealed||(s.grudge&&SU.t<s.grudgeT)||!n.friendly),x:+n.x.toFixed(1),z:+n.z.toFixed(1)})}for(const r of SU.reg)if(!L.some(q=>q.id===r.id))L.push(Object.assign({},r));return L},
   get(id){return SURV.list().find(q=>q.id===id)||null},
   on(fn){if(typeof fn==='function')onHook('survivorEvent',fn)},
-  events:['recruited','betrayed','killed','saved','dismissed','downed','revived']};
+  events:['recruited','betrayed','killed','saved','dismissed','downed','revived','stooddown']};
 try{window.SURV=SURV}catch(e){}
 
 /* ================= FPBODY: FIRST-PERSON BOW, GLOVES AND LOWER BODY ================= */
