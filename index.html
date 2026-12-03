@@ -25088,6 +25088,341 @@ const SURV={
   events:['recruited','betrayed','killed','saved','dismissed','downed','revived']};
 try{window.SURV=SURV}catch(e){}
 
+/* ================= FPBODY: FIRST-PERSON BOW, GLOVES AND LOWER BODY ================= */
+// fpbody module (wave 5c). Wraps and hooks only, no patches. Runs after hands, weapons, anim/polish/anim2 and the
+// wave-5 modules, so its updateVM wrapper is the outermost one.
+// · Bow: a new two-handed viewmodel. The left hand grips the riser; the arrow lies on the rest on the bow-hand (left) side of
+//   the riser, above the index finger. The right hand hooks the string three fingers under the arrow (index under the
+//   nock) and pulls it back to an anchor under the right eye as the draw builds. The nock rides the string, the string bends
+//   to a V at the fingers and the limbs flex. Idle: relaxed and lowered, arrow nocked. Release: string snap, the hand flies
+//   back open (follow-through), the arrow leaves the bow (the projectile stays the weapons module's), then the hand reaches
+//   over the shoulder, comes back with the next arrow and nocks it. The draw itself (RMB) and the shot stay weapons'.
+// · Left hand on more weapons: the spear is held two-handed (left hand forward on the shaft); while the crossbow is being
+//   cocked and loaded the left hand goes to the string, pulls it back and seats the bolt. (Revolver ADS and the crossbow
+//   already had a supporting left hand.)
+// · Gloves: every first-person hand (all viewmodels, the left arm, parkour / zipline / UV-lamp arms) wears full work gloves:
+//   stitched leather fingers and palm, padded knuckles and finger bases, a gauntlet cuff with a strap pulled over the sleeve.
+//   Wearing armour (any Armour item or protection ≥ 20%) swaps them for dark tactical gloves. Only materials change and the
+//   bare forearm becomes the cuff: the hands module's groups, pivots and grip points are untouched.
+// · Body: your own legs, hips and belly (the shared character rig, in your multiplayer palette with the colours of the shirt /
+//   trousers you wear) rendered in the world scene, offset behind the camera so it never blocks the view. Its legs walk / run
+//   / strafe / back-pedal in step with your real speed and direction, crouch, slide, tuck when jumping and dangle when
+//   falling, sit in vehicles and sit astride a horse. Head, neck and arms are collapsed (the viewmodel owns the arms); the
+//   chest folds away when you look steeply down. Hidden while swimming, climbing, on ledges or wall-running, in third-person
+//   vehicle / horse cameras, in photo mode, in the cinema intro and when dead. A second, invisible full-body copy casts your
+//   shadow. Toggle with FPB.setBody(false|true) (saved).
+// API: FPB.setBody(on) · FPB.body() → {on,shown,mode} · FPB.bowClearance() → min gaps (m) between the arrow and each hand
+const FPB=(()=>{
+const HP=Math.PI/2,TAU=Math.PI*2;
+const fin=v=>typeof v==='number'&&isFinite(v);
+const ss=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t)};
+const lp=(a,b,t)=>a+(b-a)*t;
+const wrapA=a=>{a=(a+Math.PI)%TAU;if(a<0)a+=TAU;return a-Math.PI};
+const ST={err:{},bodyOn:true,shown:false,mode:'',glKind:'',gearKey:'',scanT:0};
+try{const v=localStorage.getItem('fpb_body');if(v==='0')ST.bodyOn=false}catch(e){}
+function warn(k,e){if(ST.err[k])return;ST.err[k]=1;try{console.warn('[fpbody] '+k,e)}catch(_){}}
+const hasH=()=>typeof HANDS!=='undefined'&&!!HANDS&&typeof HANDS.make==='function'&&typeof HANDS.geos==='function';
+const ZN=new V3(0,0,-1),YP=new V3(0,1,0);
+
+/* =============================== gloves =============================== */
+const GL={mats:null,cuff:null,sets:null};
+const GLK={work:{leather:'#6a4a2e',pad:'#2e2926',cuff:'#523a26',plain:'#5e4430'},tac:{leather:'#33362f',pad:'#18191b',cuff:'#272a24',plain:'#30332c'}};
+function glMats(){if(GL.mats)return GL.mats;
+  // leather: grain, creases and stitched seams along both sides of every finger (u = 0 / .5) and round the palm edge
+  const lt=canvasTex(128,(g,s)=>{g.fillStyle='#ffffff';g.fillRect(0,0,s,s);
+    for(let i=0;i<1100;i++){g.fillStyle=Math.random()<.55?`rgba(0,0,0,${R(.03,.1)})`:`rgba(255,255,255,${R(.03,.08)})`;g.fillRect(R(0,s),R(0,s),R(1,2.6),1)}
+    g.strokeStyle='rgba(0,0,0,.12)';g.lineWidth=1;for(let i=0;i<16;i++){const y=R(0,s);g.beginPath();g.moveTo(0,y);g.bezierCurveTo(s*.3,y+R(-4,4),s*.6,y+R(-4,4),s,y+R(-3,3));g.stroke()}
+    for(const x of[1,s*.5]){g.fillStyle='rgba(0,0,0,.38)';g.fillRect(x-1,0,2.2,s);g.fillStyle='rgba(255,236,200,.6)';for(let y=1;y<s;y+=6){g.fillRect(x+2.4,y,1.3,3.4);g.fillRect(x-3.6,y+3,1.3,3.4)}}});
+  // padding: moulded ribs
+  const pt=canvasTex(64,(g,s)=>{g.fillStyle='#ffffff';g.fillRect(0,0,s,s);for(let y=0;y<s;y+=8){g.fillStyle='rgba(0,0,0,.42)';g.fillRect(0,y,s,2);g.fillStyle='rgba(255,255,255,.22)';g.fillRect(0,y+2,s,1)}
+    for(let i=0;i<120;i++){g.fillStyle=`rgba(0,0,0,${R(.04,.1)})`;g.fillRect(R(0,s),R(0,s),1,1)}});
+  // cuff: leather with a strap band (velcro texture + stitched edges) near the wrist and a hemmed rim at the sleeve end
+  const ct=canvasTex(128,(g,s)=>{g.fillStyle='#ffffff';g.fillRect(0,0,s,s);
+    for(let i=0;i<900;i++){g.fillStyle=Math.random()<.55?`rgba(0,0,0,${R(.03,.1)})`:`rgba(255,255,255,${R(.03,.07)})`;g.fillRect(R(0,s),R(0,s),R(1,2.4),1)}
+    const y0=s*.18,y1=s*.42;g.fillStyle='rgba(20,18,16,.78)';g.fillRect(0,y0,s,y1-y0);for(let i=0;i<500;i++){g.fillStyle=`rgba(255,255,255,${R(.02,.07)})`;g.fillRect(R(0,s),R(y0,y1),1,1)}
+    g.fillStyle='rgba(255,236,200,.5)';for(let x=0;x<s;x+=6){g.fillRect(x,y0+2,3.4,1.2);g.fillRect(x+3,y1-3,3.4,1.2)}
+    g.fillStyle='rgba(0,0,0,.35)';g.fillRect(0,s*.9,s,3);g.fillStyle='rgba(255,236,200,.5)';for(let x=0;x<s;x+=6)g.fillRect(x,s*.86,3.4,1.2)});
+  const mk=(o)=>{const m=new THREE.MeshStandardMaterial(Object.assign({color:0xffffff,roughness:.75,metalness:0},o));m.userData.g2skip=1;m.userData.hxMat=1;m.userData.fpGlove=1;return m};
+  GL.mats={leather:mk({map:lt,roughness:.68}),pad:mk({map:pt,roughness:.85}),cuff:mk({map:ct,roughness:.74,side:THREE.DoubleSide}),plain:mk({roughness:.72})};
+  glKind('work');return GL.mats}
+function glKind(k){if(!GL.mats||ST.glKind===k)return;ST.glKind=k;const c=GLK[k]||GLK.work;for(const n in c)try{GL.mats[n].color.copy(col(c[n]))}catch(e){}}
+// gauntlet cuff: replaces the bare forearm (same mesh / position) and flares over the jacket sleeve's end
+function cuffGeo(){if(GL.cuff)return GL.cuff;const nu=18,vs=[0,.08,.18,.3,.42,.55,.66,.76,.86,.93,1],z0=-.014,z1=.096,pos=[],uv=[],idx=[];
+  for(let j=0;j<vs.length;j++){const t=vs[j],z=z0+(z1-z0)*t,lip=.0026*Math.exp(-Math.pow((t-.95)/.05,2));
+    const rx=.0272+.0245*ss(0,.62,t)+lip,ry=rx*(.86+.06*ss(0,.62,t));
+    for(let i=0;i<=nu;i++){const a=-(i%nu)/nu*TAU;pos.push(Math.cos(a)*rx,Math.sin(a)*ry-.0012*ss(.6,1,t),z);uv.push(i/nu,t)}}
+  for(let j=0;j<vs.length-1;j++)for(let i=0;i<nu;i++){const a=j*(nu+1)+i,b=a+1,c=a+nu+1,d=c+1;idx.push(a,b,c,b,d,c)}
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);g.computeVertexNormals();g.computeBoundingSphere();
+  return GL.cuff=g}
+function glSets(){if(GL.sets)return GL.sets;const G=HANDS.geos();const leather=new Set([G.palm]),pad=new Set([G.tapeK]),wrap=new Set([G.tapeW1,G.tapeW2]);
+  for(const f of G.F)for(const s of f)leather.add(s.g);for(const s of G.T)leather.add(s.g);for(const t of G.tapeF)pad.add(t);
+  return GL.sets={leather,pad,wrap,fore:G.fore}}
+function gloveify(root){if(!root||!root.traverse||!hasH())return;let S2,M2;try{S2=glSets();M2=glMats()}catch(e){warn('glove',e);return}
+  root.traverse(o=>{if(!o.isMesh||o.userData.fpGl)return;const g=o.geometry;
+    if(S2.leather.has(g)){o.material=M2.leather;o.userData.fpGl=1}
+    else if(S2.pad.has(g)){o.material=M2.pad;o.userData.fpGl=1}
+    else if(S2.wrap.has(g)){o.visible=false;o.userData.fpGl=1}
+    else if(g===S2.fore){o.geometry=cuffGeo();o.material=M2.cuff;o.userData.fpGl=1}})}
+function gloveAll(){try{if(typeof camera!=='undefined'&&camera)gloveify(camera);if(typeof vmCache!=='undefined')for(const k in vmCache)gloveify(vmCache[k]);
+    if(typeof PKV!=='undefined'&&PKV){gloveify(PKV.armL);gloveify(PKV.armR)}if(typeof ixHand!=='undefined')gloveify(ixHand);
+    if(typeof tvArms!=='undefined'&&Array.isArray(tvArms)){const M2=glMats();for(const r of tvArms)if(r&&r.h&&r.h.material!==M2.plain)r.h.material=M2.plain}}catch(e){warn('gloveAll',e)}}
+function gearKind(){if(!P||!P.gear)return'work';for(const s in P.gear){const id=P.gear[s],it=id&&ITEMS[id];if(it&&(it.cat==='Armour'||(it.prot||0)>=.2))return'tac'}return'work'}
+
+/* =============================== arm placement (same maths as the hands module's two-handed grips) =============================== */
+const PV={p:new V3(),h:new V3(),e:new V3(),d:new V3(),z:new V3(),y:new V3(),x:new V3(),b:new V3(),up:new V3(),hx:new V3(),hy:new V3(),g:new V3(),Wp:new V3(0,0,.046),
+  qR:new THREE.Quaternion(),qH:new THREE.Quaternion(),m:new THREE.Matrix4()};
+function axisPoseV(a,fd,hx0,hy0,o){const up=Math.abs(fd.y)>.9?PV.up.set(1,0,0):PV.up.set(0,1,0);
+  const x=PV.x.crossVectors(up,fd).normalize(),y=PV.b.crossVectors(fd,x);PV.qR.setFromRotationMatrix(PV.m.makeBasis(x,y,fd));
+  const hx=PV.hx.copy(hx0).normalize(),hy=PV.hy.copy(hy0);hy.addScaledVector(hx,-hy.dot(hx)).normalize();const hz=PV.g.crossVectors(hx,hy);
+  PV.qH.setFromRotationMatrix(PV.m.makeBasis(hx,hy,hz));a.rg.quaternion.copy(PV.qR);a.W.quaternion.copy(PV.qR).invert().multiply(PV.qH);
+  const g=PV.g.set(-o[0],-o[1],-o[2]).sub(PV.Wp).applyQuaternion(a.W.quaternion).add(PV.Wp);a.asm.position.copy(g).multiplyScalar(-a.asm.scale.x)}
+// grip point p (the fist hole / hook centre) on axis h (thumb side +), forearm toward elbow point e; mir = mirrored (left) arm
+function place(A,mir,p0,h0,e0,o,bend){const a=A&&A.userData&&A.userData.hxArm;if(!a||!a.rg||!a.W||!a.asm)return;
+  const p=PV.p.copy(p0),h=PV.h.copy(h0).normalize(),e=PV.e.copy(e0);if(mir){p.x=-p.x;h.x=-h.x;e.x=-e.x}
+  const dm=PV.d.copy(e).sub(p);if(dm.lengthSq()<1e-8)dm.set(.5,-.3,.8);dm.normalize();
+  const zc=PV.z.copy(dm).addScaledVector(h,-dm.dot(h));if(zc.lengthSq()<1e-6)zc.set(.5,-.3,.8);zc.normalize();
+  const y=PV.y.crossVectors(zc,h);dm.lerp(zc,bend===undefined?.45:bend).normalize();axisPoseV(a,dm,h,y,o);a.rg.position.copy(p)}
+function fingers(A,f,t,k){const a=A&&A.userData&&A.userData.hxArm;if(!a||!a.hx)return;const hx=a.hx;k=k===undefined?1:k;
+  for(let i=0;i<4;i++){const F=hx.fs[i],c=f[i];if(!F)continue;F.rotation.x+=(c[0]-F.rotation.x)*k;F.userData.J.rotation.x+=(c[1]-F.userData.J.rotation.x)*k;F.userData.K.rotation.x+=(c[2]-F.userData.K.rotation.x)*k}
+  hx.th.rotation.x+=(t[0]-hx.th.rotation.x)*k;hx.tj.rotation.x+=(t[1]-hx.tj.rotation.x)*k;hx.tk.rotation.x+=(t[2]-hx.tk.rotation.x)*k}
+const O_FIST=[0,-.0286,.044],O_HOOK=[0,-.012,.095];
+const FP={// finger poses [index..pinky][knuckle,mid,tip] + thumb
+  fist:{f:[[.75,1.55,.55],[.8,1.62,.55],[.78,1.55,.6],[.75,1.25,.75]],t:[0,.5,.6]},
+  draw:{f:[[.3,1.45,.8],[.32,1.5,.8],[.36,1.45,.8],[1.25,1.5,.95]],t:[1.05,.85,.65]},// three fingers hooked on the string, pinky tucked
+  open:{f:[[.12,.2,.1],[.1,.18,.08],[.14,.2,.1],[.2,.24,.12]],t:[.1,.12,.08]},
+  pinch:{f:[[.55,.8,.5],[.7,1.0,.6],[.95,1.25,.7],[1.2,1.35,.75]],t:[.35,.3,.2]},
+  rest:{f:[[.35,.6,.35],[.4,.65,.4],[.5,.7,.42],[.62,.75,.5]],t:[.2,.3,.25]}};
+
+/* =============================== bow viewmodel =============================== */
+// Full-draw frame (camera space): the arrow rest sits just left of and below the crosshair, the nock anchors low-right under
+// the eye; the bow is canted (top to the right). Bow-local axes: x right, y up the riser, z toward the archer; origin = grip.
+const BW={PIV:[.02,-.1,-.42],REST_C:new V3(0,-.035,-.6),L:.383,cant:-.15,REST:new V3(-.0165,.075,0),limbY:.15,
+  LP:[[0,0],[.1,.012],[.2,.04],[.29,.08],[.36,.115],[.41,.125],[.445,.11]],ARL:.78,
+  idleRot:[-.3,.2,-.36],idleOff:[.0,-.13,.05],SH_L:new V3(-.24,-.42,.08),EL_FULL:new V3(.36,-.1,.1),EL_IDLE:new V3(.4,-.3,.12),
+  OVER:new V3(.2,.26,.1),EL_OVER:new V3(.36,.02,.2)};
+(function(){const zb=new V3(.035,-.02,.38).normalize();const yb=YP.clone().addScaledVector(zb,-zb.y).normalize().applyAxisAngle(zb,BW.cant);const xb=new V3().crossVectors(yb,zb).normalize();
+  BW.zb=zb;BW.yb=yb;BW.xb=xb;BW.Q=new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(xb,yb,zb));
+  BW.G=BW.REST_C.clone().addScaledVector(xb,-BW.REST.x).addScaledVector(yb,-BW.REST.y);
+  BW.idleQ=new THREE.Quaternion().setFromEuler(new THREE.Euler(BW.idleRot[0],BW.idleRot[1],BW.idleRot[2]))})();
+function limbGeo(sg){const LP=BW.LP,parts=[],n=LP.length-1;
+  for(let i=0;i<n;i++){const a=LP[i],b=LP[i+1],dy=(b[0]-a[0])*sg,dz=b[1]-a[1],len=Math.hypot(dy,dz),t=i/(n-1),w=lp(.038,.017,t),th=lp(.014,.0085,t);
+    const th0=Math.atan2(dz,dy);// rotate the box's +y onto the segment
+    parts.push({g:new THREE.BoxGeometry(w,len+.004,th),c:i===n-1?'#2f2318':'#6e4c2b',p:[0,(a[0]+b[0])/2*sg,(a[1]+b[1])/2],r:[th0-(sg>0?0:Math.PI),0,0],j:.05});
+    if(i<n-1)parts.push({g:new THREE.BoxGeometry(w*.55,len,.0024),c:'#a98458',p:[0,(a[0]+b[0])/2*sg,(a[1]+b[1])/2+th*.52],r:[th0-(sg>0?0:Math.PI),0,0],j:.05})}
+  const e=LP[n];parts.push({g:new THREE.BoxGeometry(.02,.022,.016),c:'#1e1712',p:[0,e[0]*sg,e[1]],j:.02});
+  return buildGeo(parts)}
+function arrowGeoFP(){const parts=[];const sh=new THREE.CylinderGeometry(.0042,.0042,.72,6);
+  parts.push({g:sh,c:'#b58d5c',p:[0,0,-.38],r:[HP,0,0],j:.04});
+  parts.push({g:new THREE.CylinderGeometry(.0047,.0047,.018,6),c:'#cf6a2a',p:[0,0,-.011],r:[HP,0,0],j:.02});// nock
+  parts.push({g:new THREE.ConeGeometry(.0115,.052,4),c:'#8b8e92',p:[0,0,-.766],r:[-HP,0,0],s:[1,1,.32],j:.02});// broadhead
+  parts.push({g:new THREE.CylinderGeometry(.0052,.0046,.02,6),c:'#55585c',p:[0,0,-.736],r:[HP,0,0],j:.02});// ferrule
+  for(let k=0;k<3;k++){const th=k*TAU/3;parts.push({g:new THREE.BoxGeometry(.0013,.0105,.068),c:k===0?'#b8362a':'#e6dcc4',p:[Math.sin(th)*.0094,Math.cos(th)*.0094,-.062],r:[0,0,-th],j:.03})}
+  return buildGeo(parts)}
+function segMesh(geo,mat){const m=new THREE.Mesh(geo,mat);m.matrixAutoUpdate=true;m.castShadow=false;m.receiveShadow=false;return m}
+const BT={a:new V3(),b:new V3(),c:new V3(),d:new V3(),n:new V3(),t:new V3(),bt:new V3(),q:new THREE.Quaternion(),q2:new THREE.Quaternion(),m:new THREE.Matrix4(),mi:new THREE.Matrix4(),e:new V3(),s:new V3(),o:new V3(),h:new V3()};
+function setSeg(m,a,b){const d=BT.d.subVectors(b,a),L=d.length();if(L<1e-5){m.visible=false;return}m.visible=true;m.position.addVectors(a,b).multiplyScalar(.5);m.quaternion.setFromUnitVectors(YP,d.divideScalar(L));m.scale.set(1,L,1)}
+function bowVM(){const root=new THREE.Group();root.name='fpBow';const g=new THREE.Group();root.add(g);g.position.set(-BW.PIV[0],-BW.PIV[1],-BW.PIV[2]);
+  const pose=new THREE.Group();g.add(pose);pose.position.copy(BW.G);const bow=new THREE.Group();pose.add(bow);bow.quaternion.copy(BW.Q);
+  const vc=M('#ffffff',{vertexColors:true,roughness:.66});vc.userData.fpBow=1;
+  const riser=buildGeo([{g:new THREE.BoxGeometry(.026,.1,.036),c:'#5c3b22',p:[.003,.1,0],j:.04},{g:new THREE.BoxGeometry(.028,.1,.038),c:'#5c3b22',p:[0,-.1,0],j:.04},
+    {g:new THREE.BoxGeometry(.03,.044,.04),c:'#4a2f1b',p:[.002,.142,.002],j:.03},{g:new THREE.BoxGeometry(.03,.044,.04),c:'#4a2f1b',p:[0,-.142,.002],j:.03},
+    {g:new THREE.BoxGeometry(.031,.112,.044),c:'#2b2018',p:[0,0,.004],j:.05},
+    {g:new THREE.BoxGeometry(.033,.007,.046),c:'#3a2a1e',p:[0,-.036,.004],j:.02},{g:new THREE.BoxGeometry(.033,.007,.046),c:'#3a2a1e',p:[0,0,.004],j:.02},{g:new THREE.BoxGeometry(.033,.007,.046),c:'#3a2a1e',p:[0,.036,.004],j:.02},
+    {g:new THREE.BoxGeometry(.011,.004,.02),c:'#1a1a1a',p:[-.0175,.0695,-.002],j:.01},// arrow rest (shelf) on the left of the riser
+    {g:new THREE.BoxGeometry(.004,.018,.022),c:'#1a1a1a',p:[-.012,.077,.0],j:.01}]);
+  bow.add(segMesh(riser,vc));
+  const lT=new THREE.Group(),lB=new THREE.Group();lT.position.y=BW.limbY;lB.position.y=-BW.limbY;lT.add(segMesh(limbGeo(1),vc));lB.add(segMesh(limbGeo(-1),vc));bow.add(lT,lB);
+  const sMat=M('#e4dccb',{roughness:.55});sMat.userData.fpBow=1;const sGeo=new THREE.CylinderGeometry(.0017,.0017,1,5,1,true);const sT=segMesh(sGeo,sMat),sB=segMesh(sGeo,sMat);bow.add(sT,sB);
+  const arrow=new THREE.Group();arrow.add(segMesh(arrowGeoFP(),vc));bow.add(arrow);
+  let LA=null,RA=null;if(hasH()){try{LA=HANDS.make({pose:'fist',side:-1});RA=HANDS.make({pose:'hook',side:1});bow.add(LA,RA);fingers(LA,FP.fist.f,FP.fist.t,1);fingers(RA,FP.draw.f,FP.draw.t,1)}catch(e){warn('bow hands',e);LA=RA=null}}
+  const U=root.userData;U.fpBow={root,g,pose,bow,lT,lB,sT,sB,arrow,LA,RA,d:0,vib:0,ph:'ready',t:0,lastS:0,raise:0,fol:new V3(),N:new V3(),T:new V3(),B:new V3(),gp:new V3(),hx:new V3(0,1,0),fk:0};
+  U.setDraw=(d,vib)=>{const s=U.fpBow;s.d=fin(d)?d:0;s.vib=fin(vib)?vib:0};// the core's per-frame call; the pose itself is solved in bowTick (outermost layer)
+  shadowAll(root,false,false);gloveify(root);bowPose(U.fpBow,0);return root}
+function bowAmmo(){try{return typeof wpXbowAmmo==='function'?wpXbowAmmo(vmId||'bow'):'arrow'}catch(e){return'arrow'}}
+// camera-space point → bow-local (approximate: ignores the vm sway rotation, fine for elbows / shoulders)
+function toBow(s,c,out){s.pose.updateMatrix();s.bow.updateMatrix();BT.m.multiplyMatrices(s.pose.matrix,s.bow.matrix);BT.mi.copy(BT.m).invert();return out.copy(c).sub(s.g.position).applyMatrix4(BT.mi)}
+function bowPose(s,dt){const P0=P||{},d=clamp(s.d,0,1),has0=!!(P0.inv&&P0.inv[bowAmmo()]>0);
+  // phases: ready (nocked) → rel (string snap, follow-through) → reach (over the shoulder) → ret (bring the arrow, nock it)
+  const sT=+P0.stringT||0;if(sT>s.lastS+.1&&s.ph==='ready'){s.ph='rel';s.t=0;s.fol.copy(s.N);s.hold=1}s.lastS=sT;if(s.ph!=='rel')s.hold=Math.max(0,(s.hold||0)-dt*2.2);
+  if(s.ph!=='ready'&&s.ph!=='empty'){s.t+=dt*(P0.drawing&&(+P0.draw||0)>.04?3.2:1);
+    if(s.ph==='rel'&&s.t>=.16){s.ph=has0?'reach':'empty';s.t=0}else if(s.ph==='reach'&&s.t>=.24){s.ph=has0?'ret':'empty';s.t=0}else if(s.ph==='ret'&&s.t>=.22){s.ph='ready';s.t=0}}
+  if(s.ph==='ready'&&!has0){s.ph='empty';s.t=0}else if(s.ph==='empty'&&has0){s.ph='reach';s.t=.12}
+  const ready=s.ph==='ready',raise=ss(0,.32,Math.max(d,s.hold||0)),pull=ready?lp(.26,1,ss(.03,1,d)):0;s.raise=raise;
+  // whole rig: relaxed (lowered, canted further) → aimed
+  const ir=1-raise,br=Math.sin((S?S.time:0)*1.3)*.006*ir;
+  s.pose.position.set(BW.G.x+BW.idleOff[0]*ir,BW.G.y+BW.idleOff[1]*ir+br,BW.G.z+BW.idleOff[2]*ir);s.pose.quaternion.identity().slerp(BW.idleQ,ir);
+  s.g.position.set(-BW.PIV[0]+.07*d,-BW.PIV[1]-.04*d,-BW.PIV[2]-.05*d);// undo the core's generic bow shift (px-=.07d, py+=.04d, pz+=.05d)
+  // limbs flex with the draw; string tips
+  const fx=.21*pull,c=Math.cos(fx),sn=Math.sin(fx),tip=BW.LP[BW.LP.length-1];s.lT.rotation.x=fx;s.lB.rotation.x=-fx;
+  s.T.set(0,BW.limbY+tip[0]*c-tip[1]*sn,tip[0]*sn+tip[1]*c);s.B.set(0,-BW.limbY-tip[0]*c+tip[1]*sn,tip[0]*sn+tip[1]*c);
+  const brace=s.T.z,vib=s.vib;let zN=brace+pull*(BW.L-brace);if(!ready)zN=brace+Math.sin(vib*80)*vib*.05;
+  s.N.set(0,BW.REST.y,zN);setSeg(s.sT,s.T,s.N);setSeg(s.sB,s.B,s.N);
+  const hx=s.hx.subVectors(s.T,s.B).normalize();
+  // the arrow: nocked on the string, lying on the rest; in the draw hand while it is brought back
+  const A=s.arrow;
+  if(ready&&has0){A.visible=true;A.position.copy(s.N);A.quaternion.setFromUnitVectors(ZN,BT.a.subVectors(BW.REST,s.N).normalize())}
+  else if(s.ph!=='ret')A.visible=false;
+  // draw hand
+  const RA=s.RA,LA=s.LA;if(!RA||!LA)return;
+  const el=toBow(s,BT.e.copy(BW.EL_IDLE).lerp(BW.EL_FULL,raise),BT.e);
+  if(ready||s.ph==='empty'){const gp=s.gp.copy(s.N).addScaledVector(hx,-.06);gp.z+=.004;gp.addScaledVector(BT.t.subVectors(gp,el).normalize(),.006);if(!ready){gp.z+=.012;gp.x+=.006}
+    place(RA,false,gp,hx,el,O_HOOK,.35);fingers(RA,ready?FP.draw.f:FP.rest.f,ready?FP.draw.t:FP.rest.t,Math.min(1,dt*18||1))}
+  else{const ov=toBow(s,BT.o.copy(BW.OVER),BT.o),eo=toBow(s,BT.c.copy(BW.EL_OVER),BT.c),fol=BT.a.copy(s.fol).addScaledVector(hx,-.057);
+    const back=BT.b.copy(fol);back.z+=.085;back.x+=.045;back.y-=.012;const gp=s.gp;
+    if(s.ph==='rel'){const k=ss(0,.16,s.t);gp.copy(fol).lerp(back,k);fingers(RA,FP.open.f,FP.open.t,Math.min(1,dt*30||1));place(RA,false,gp,hx,el,O_HOOK,.35)}
+    else if(s.ph==='reach'){const k=ss(0,.24,s.t);gp.copy(back).lerp(ov,k);el.lerp(eo,k);fingers(RA,FP.pinch.f,FP.pinch.t,Math.min(1,dt*16||1));place(RA,false,gp,hx,el,O_HOOK,.35)}
+    else{const k=ss(0,.22,s.t);const home=BT.n.copy(s.N).addScaledVector(hx,-.057);home.z+=.004;gp.copy(ov).lerp(home,k);const e2=BT.d.copy(el);el.copy(eo).lerp(e2,k);
+      fingers(RA,FP.pinch.f,FP.pinch.t,1);fingers(RA,FP.draw.f,FP.draw.t,ss(.6,1,k));place(RA,false,gp,hx,el,O_HOOK,.35);
+      // arrow travels with the fingers: from pointing up-forward over the shoulder to lying on the rest
+      A.visible=has0;const nk=BT.t.copy(gp).addScaledVector(hx,.057);A.position.copy(nk);BT.q.setFromUnitVectors(ZN,BT.a.subVectors(BW.REST,s.N).normalize());BT.q2.setFromUnitVectors(ZN,BT.c.set(-.15,.85,-.5).normalize());
+      A.quaternion.copy(BT.q2).slerp(BT.q,ss(.15,.85,k))}}
+  // bow hand: fist round the grip, thumb up the riser, forearm back to the left shoulder
+  const sh=toBow(s,BT.s.copy(BW.SH_L),BT.s);place(LA,true,BT.h.set(0,-.004,.002),YP,sh,O_FIST,.45)}
+function bowTick(dt){const U=vmCur&&vmCur.userData,s=U&&U.fpBow;if(!s)return false;
+  try{if(typeof HANDS!=='undefined'&&HANDS&&HANDS.left&&HANDS.left.g)HANDS.left.g.visible=false;bowPose(s,dt)}catch(e){warn('bow',e)}return true}
+
+/* =============================== left hand: spear two-handed, crossbow loading =============================== */
+const LX={w:0,id:null,p:new V3(),h:new V3(),e:new V3(),q:new V3(),t:new V3(),m:new THREE.Matrix4(),n:new THREE.Matrix4()};
+const SPEAR_RX=/^(spear|cr_spear|.*_spear)$/;
+function itemPt(itg,x,y,z,out){LX.n.copy(camera.matrixWorld).invert();LX.m.multiplyMatrices(LX.n,itg.matrixWorld);return out.set(x,y,z).applyMatrix4(LX.m)}
+function itemDir(itg,x,y,z,out){return out.set(x,y,z).transformDirection(LX.m)}
+function lhExtra(dt){if(typeof HANDS==='undefined'||!HANDS||!HANDS.left)return;const L=HANDS.left;if(!L.g||!L.A||!L.g.visible||!vmCur){LX.w=0;return}
+  const id=vmId,it=id&&ITEMS[id],g=vmCur.children[0],itg=g&&g.children&&g.children[g.children.length-1];if(!itg||!it)return;
+  const an=P.anim,ty=an&&an.type,U=vmCur.userData;let want=0,mode='';
+  const spear=(id==='spear'||it.ixBase==='spear'||SPEAR_RX.test(id))&&!it.ranged;
+  if(spear&&L.mode==='idle'&&(P.equipT||0)>.85&&ty!=='eat'&&ty!=='use'&&(P.sprintK||0)<.5){want=1;mode='spear'}
+  else if(U&&U.wpXbow&&an&&ty==='wpxr'&&typeof WP!=='undefined'&&an===WP.xrA){want=1;mode='xbow'}
+  LX.w+=((want?1:0)-LX.w)*Math.min(1,dt*(want?12:9));if(LX.w<.01||!mode&&LX.w<.02){if(!want)LX.mode='';return}
+  if(mode)LX.mode=mode;mode=LX.mode;vm.updateMatrixWorld(true);const w=ss(0,1,LX.w);let o=O_FIST,f=FP.fist,bend=.45;
+  if(mode==='spear'){itemPt(itg,0,-.004,-.36,LX.p);itemDir(itg,0,0,-1,LX.h);LX.e.set(-.24,-.5,.02)}
+  else if(mode==='xbow'){const X=U&&U.wpXbow;if(!X)return;const t=an&&ty==='wpxr'?clamp(an.t||0,0,1):1;const pa=X.sg&&X.sg.attributes&&X.sg.attributes.position;
+    // .14–.6: hook the string's middle and pull it back to the latch; .6–.84: seat the bolt; then back to the fore-stock
+    const kS=ss(.1,.2,t)*(1-ss(.56,.64,t)),kB=ss(.58,.66,t)*(1-ss(.8,.9,t));
+    const sx=pa?pa.getX(1):0,sy=pa?pa.getY(1):.06,sz=pa?pa.getZ(1):-.2;
+    const fx=0,fy=.02,fz=-.3;const bz=X.bolt?X.bolt.position.z+.25:-.14;
+    const px=lp(lp(fx,sx,kS),0,kB),py=lp(lp(fy,sy+.004,kS),.085,kB),pz=lp(lp(fz,sz-.012,kS),bz,kB);
+    itemPt(itg,px,py,pz,LX.p);if(kS>kB){itemDir(itg,1,0,0,LX.h);o=O_HOOK;f=FP.draw}else if(kB>0){itemDir(itg,0,0,-1,LX.h);f=FP.pinch}else itemDir(itg,0,0,1,LX.h);
+    LX.e.set(-.5,-.38,-.3);bend=.08}
+  if(!(LX.p.z<-.12&&LX.p.lengthSq()<2))return;
+  const tp=LX.t.copy(L.sP).lerp(LX.p,w),th=LX.q.copy(L.sH).lerp(LX.h,w);if(th.lengthSq()<1e-6)th.copy(LX.h);
+  place(L.A,true,tp,th,LX.e,o,bend);fingers(L.A,f.f,f.t,Math.min(1,dt*16))}
+
+/* =============================== body =============================== */
+const BD={r:null,sh:null,on:false,yaw:0,ph:0,cw:0,sw:0,aw:0,sit:0,ast:0,hang:0,chest:1,dirF:1,dirS:0,key:'',pitch:0,fwd:new V3(),p:new V3(),mode:'stand',hidT:0};
+const BSH=['#4d6a8a','#7a4a3a','#5d6b3f','#8a7a5a','#3f5f5a','#6b4f6f','#9a6a3a'],BPA=['#3e4a5a','#4a3f33','#3d3d3d','#5a5040'];
+function myHash(){const key=String((typeof NET!=='undefined'&&NET&&(NET.myId||NET.name))||'me');let h=2166136261;for(let i=0;i<key.length;i++){h^=key.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+function bodyCols(){const h=myHash();let shirt=BSH[h%BSH.length],pants=BPA[(h>>4)%BPA.length];
+  const ch=P&&P.gear&&P.gear.chest,lg=P&&P.gear&&P.gear.legs;if(ch&&ITEMS[ch]&&ITEMS[ch].c)shirt=ITEMS[ch].c;if(lg&&ITEMS[lg]&&ITEMS[lg].c)pants=ITEMS[lg].c;return{shirt,pants,key:h+'|'+shirt+'|'+pants}}
+const _bc=new THREE.Color();
+function slot(r,i,hex,mul){if(!r||!r.pal)return;_bc.copy(col(hex));r.pal[i*3]=_bc.r*mul;r.pal[i*3+1]=_bc.g*mul;r.pal[i*3+2]=_bc.b*mul}
+function recolour(){const c=bodyCols();if(c.key===BD.key)return;BD.key=c.key;for(const r of[BD.r,BD.sh]){if(!r)continue;slot(r,1,c.shirt,1);slot(r,2,c.shirt,.7);slot(r,3,c.pants,1);slot(r,4,c.pants,.78)}}
+function bodyBuild(){if(BD.r||BD.fail)return !!BD.r;if(typeof makeRig!=='function'||typeof scene==='undefined')return false;
+  try{const c=bodyCols(),o={shirt:c.shirt,pants:c.pants,hair:'#3a2a1c',hat:null,backpack:false,build:{h:.95,w:1}};
+    const r=makeRig(o);if(!r||!r.g||!r.bones)throw new Error('no rig');r.mesh.castShadow=false;r.mesh.receiveShadow=true;r.mesh.frustumCulled=false;r.g.visible=false;r.g.name='fpBody';
+    // collapse what first person must not show: head + neck (camera inside it) and both arms (the viewmodel owns the arms)
+    for(const b of[r.neck,r.armL,r.armR])b.scale.setScalar(.001);BD.th0=[r.thighL.position.clone(),r.thighR.position.clone()];scene.add(r.g);BD.r=r;
+    try{const s2=makeRig(Object.assign({},o,{backpack:true}));if(s2&&s2.mesh&&s2.mesh.material){const m=s2.mesh.material;m.colorWrite=false;m.depthWrite=false;s2.mesh.castShadow=true;s2.mesh.receiveShadow=false;s2.mesh.frustumCulled=false;
+      s2.g.visible=false;s2.g.name='fpBodyShadow';scene.add(s2.g);BD.sh=s2}}catch(e){warn('shadow body',e)}
+    BD.key='';recolour();return true}catch(e){BD.fail=1;warn('body build',e);return false}}
+function bodyHide(){ST.shown=false;if(BD.r)BD.r.g.visible=false;if(BD.sh)BD.sh.g.visible=false}
+function riding(){try{return typeof HRSR!=='undefined'&&HRSR&&HRSR.h?HRSR:null}catch(e){return null}}
+function bodyWhy(){// '' = show; otherwise the reason it is hidden
+  if(!ST.bodyOn)return'off';if(!S||!P||!P.alive)return'dead';if(typeof inGame==='function'&&!inGame())return'menu';
+  if(typeof PHM!=='undefined'&&PHM&&PHM.on)return'photo';if(typeof CINE!=='undefined'&&CINE&&CINE.C&&CINE.C.on)return'cinema';
+  if(P.vehicle){if(typeof vhCam!=='undefined'&&vhCam&&vhCam.mode)return'chase';return''}
+  const hr=riding();if(hr){if(typeof HRS!=='undefined'&&HRS&&HRS.cam&&HRS.cam.mode)return'chase';return''}
+  if(P.swim)return'swim';const a=typeof PK!=='undefined'&&PK?PK.act:null;if(a&&(a.type==='climb'||a.type==='ledge'||a.type==='wallrun'))return'climb';
+  if(P.grabbed)return'grab';return''}
+// pose channels (radians / body units), filled then applied to the bones
+const Q={pPX:0,pPY:0,pPZ:0,pRX:0,pRY:0,pRZ:0,sRX:0,sRY:0,cRX:0,tLX:0,tLZ:0,kL:0,fL:0,tRX:0,tRZ:0,kR:0,fR:0};
+function bodyTick(dt){const why=bodyWhy();ST.mode=why||BD.mode;if(why){bodyHide();return}if(!bodyBuild())return;const r=BD.r,H=r.H||.95;dt=clamp(+dt||0,0,.1);
+  recolour();const v=P.vehicle,hr=riding(),tv=!!(P.gliding||P.onZip),pk=typeof PK!=='undefined'&&PK?PK.act:null;
+  // --- body yaw / mode ---
+  let mode='stand',yawT=+P.yaw||0;if(v){mode=v.kind==='bike'?'astride':'seat';yawT=(+v.yaw||0)+Math.PI}else if(hr){mode='astride';yawT=(+hr.h.yaw||0)+Math.PI}else if(tv)mode='hang';BD.mode=mode;
+  const dy=wrapA(yawT-BD.yaw);if(!ST.shown)BD.yaw=yawT;else BD.yaw=wrapA(BD.yaw+dy*Math.min(1,dt*(mode==='stand'?14:20)));
+  const Y=BD.yaw,fx=-Math.sin(Y),fz=-Math.cos(Y),rx=Math.cos(Y),rz=-Math.sin(Y);
+  // --- weights ---
+  const k6=Math.min(1,dt*9),k12=Math.min(1,dt*12);const slide=!!(pk&&pk.type==='slide')&&mode==='stand';const vault=!!(pk&&pk.type==='vault');
+  const eye=fin(P.eye)?P.eye:1.62;const cwT=mode==='stand'&&!slide?ss(1.58,1.08,eye):0;BD.cw+=(cwT-BD.cw)*k12;BD.sw+=((slide?1:0)-BD.sw)*Math.min(1,dt*14);
+  const air=mode==='stand'&&(!P.onGround||vault)&&!slide;BD.aw+=((air?1:0)-BD.aw)*Math.min(1,dt*(air?10:16));BD.hang+=((mode==='hang'?1:0)-BD.hang)*k6;
+  BD.sit+=((mode==='seat'?1:0)-BD.sit)*k12;BD.ast+=((mode==='astride'?1:0)-BD.ast)*k12;if(!ST.shown){BD.sit=mode==='seat'?1:0;BD.ast=mode==='astride'?1:0;BD.hang=mode==='hang'?1:0}
+  const cw=BD.cw,sw=BD.sw,aw=Math.max(BD.aw,BD.hang),sit=BD.sit,ast=BD.ast,ground=Math.max(0,1-Math.max(sit,ast,aw*.85,sw));
+  // --- locomotion (ground only): direction-aware gait in step with the real speed ---
+  const vx=+P.vx||0,vz=+P.vz||0,spd=mode==='stand'?Math.hypot(vx,vz):0,f=vx*fx+vz*fz,sd=vx*rx+vz*rz;
+  if(spd>.15){BD.dirF+=(f/spd-BD.dirF)*k12;BD.dirS+=(sd/spd-BD.dirS)*k12}else{BD.dirF+=(1-BD.dirF)*k6;BD.dirS+=(0-BD.dirS)*k6}
+  const run=ss(3.4,6.4,spd),mv=ss(.25,1.1,spd)*ground,stride=lp(1.45,2.5,run)*(1-.25*cw)*H/.95;
+  if(P.onGround||mode!=='stand')BD.ph=(BD.ph+dt*TAU*spd/stride)%TAU;
+  const ph=BD.ph,A=lp(.4,.72,run)*mv*(1-.4*cw),dF=BD.dirF,dS=BD.dirS*.62,kA=lp(.85,1.6,run)*(1-.3*cw);
+  const sL=Math.sin(ph),sR=-sL,bL=Math.pow(Math.max(0,Math.cos(ph)),1.5),bR=Math.pow(Math.max(0,-Math.cos(ph)),1.5);
+  Q.tLX=A*sL*dF;Q.tRX=A*sR*dF;Q.tLZ=A*sL*dS-.045*ground;Q.tRZ=A*sR*dS+.045*ground;
+  Q.kL=-(.04+kA*bL)*mv-.03;Q.kR=-(.04+kA*bR)*mv-.03;
+  Q.pPX=.02*Math.cos(ph)*mv;Q.pPY=mv*lp(.02,-.03,run)*Math.cos(2*ph)-.04*run*mv;Q.pPZ=0;Q.pRX=0;Q.pRY=-lp(.1,.18,run)*Math.sin(ph)*mv*dF;Q.pRZ=.04*Math.cos(ph)*mv*(1-.5*run);
+  Q.sRX=-.1*run*mv*Math.max(0,dF);Q.sRY=-Q.pRY*.6;Q.cRX=0;
+  // idle breathing / weight shift
+  const t=S.time||0,idl=(1-mv)*ground;Q.pPY+=.004*Math.sin(t*1.7)*idl;Q.pRZ+=.02*Math.sin(t*.37)*idl;Q.kL-=.04*Math.max(0,Math.sin(t*.37))*idl;Q.kR-=.04*Math.max(0,-Math.sin(t*.37))*idl;
+  // crouch (deep enough that the eye height matches the camera's 1.05 m)
+  Q.pPY-=.5*cw;Q.pPZ+=.1*cw;Q.tLX+=1.4*cw;Q.tRX+=1.32*cw;Q.kL-=2.2*cw;Q.kR-=2.1*cw;Q.sRX-=.12*cw;Q.tLZ-=.08*cw;Q.tRZ+=.08*cw;
+  // slide: hips near the ground, legs out in front (lead leg straight, trail leg bent), torso leaning back
+  if(sw>.001){const k=sw;Q.pPY=lp(Q.pPY,-.66,k);Q.pPZ=lp(Q.pPZ,.06,k);Q.pRX=lp(Q.pRX,.42,k);Q.sRX=lp(Q.sRX,.2,k);Q.pRY=lp(Q.pRY,0,k);
+    Q.tLX=lp(Q.tLX,1.2,k);Q.kL=lp(Q.kL,-.12,k);Q.tRX=lp(Q.tRX,.85,k);Q.kR=lp(Q.kR,-1.05,k);Q.tLZ=lp(Q.tLZ,-.06,k);Q.tRZ=lp(Q.tRZ,.12,k)}
+  // jump / fall: legs tuck on the way up, reach down and splay on the way down; hanging (zipline / glider): dangle
+  if(aw>.001){const up=ss(-2,2.5,+P.vy||0)*(1-BD.hang),k=aw;const tl=lp(.18,.62,up),tr=lp(.36,.3,up),kl=lp(-.32,-1.15,up),kr=lp(-.62,-.7,up);
+    const sway=BD.hang*.08*Math.sin(t*2.1);Q.tLX=lp(Q.tLX,tl+sway,k);Q.tRX=lp(Q.tRX,tr-sway,k);Q.kL=lp(Q.kL,kl,k);Q.kR=lp(Q.kR,kr,k);Q.tLZ=lp(Q.tLZ,-.09,k);Q.tRZ=lp(Q.tRZ,.09,k);Q.pPY=lp(Q.pPY,0,k);Q.sRX=lp(Q.sRX,-.05,k)}
+  // seated in a vehicle / astride a bike or horse
+  if(sit>.001){const k=sit;Q.pPY=lp(Q.pPY,0,k);Q.pRX=lp(Q.pRX,.06,k);Q.tLX=lp(Q.tLX,1.5,k);Q.tRX=lp(Q.tRX,1.5,k);Q.kL=lp(Q.kL,-1.42,k);Q.kR=lp(Q.kR,-1.38,k);Q.tLZ=lp(Q.tLZ,-.13,k);Q.tRZ=lp(Q.tRZ,.13,k);Q.sRX=lp(Q.sRX,.05,k)}
+  if(ast>.001){const k=ast,bob=hr?Math.sin(t*(4+Math.abs(+hr.spd||0)*.8))*.05*ss(.5,3,Math.abs(+hr.spd||0)):0;Q.pPY=lp(Q.pPY,0,k);Q.pRX=lp(Q.pRX,0,k);
+    Q.tLX=lp(Q.tLX,.95+bob,k);Q.tRX=lp(Q.tRX,.95-bob,k);Q.tLZ=lp(Q.tLZ,-.5,k);Q.tRZ=lp(Q.tRZ,.5,k);Q.kL=lp(Q.kL,-1.25,k);Q.kR=lp(Q.kR,-1.25,k);Q.sRX=lp(Q.sRX,0,k)}
+  // feet stay roughly level with the ground
+  Q.fL=-(Q.tLX+Q.kL)*(.75*ground+.35*(1-ground))+.1*sw;Q.fR=-(Q.tRX+Q.kR)*(.75*ground+.35*(1-ground))+.1*sw;
+  // --- body awareness: when looking down the legs lean forward from the hips (hips behind the eye, feet in view)
+  const lean=(.3*ss(-.15,-.85,+P.pitch||0)+.14*ss(-1,-1.45,+P.pitch||0))*Math.max(0,ground-cw)*(1-mv*.2);Q.pRX+=lean;Q.sRX-=lean;Q.fL-=lean;Q.fR-=lean;
+  // --- chest: folds away when looking steeply down or when the camera is low (crouch / slide) ---
+  const pit=+P.pitch||0;const chT=1-Math.max(ss(-.3,-.62,pit),cw,sw,ss(.2,.9,sit+ast)*ss(-.2,-.5,pit));BD.chest+=(chT-BD.chest)*Math.min(1,dt*10);
+  // --- apply to the visible rig ---
+  const B=r.bones;B[1].position.set(Q.pPX*H,r.hipY+Q.pPY*H,Q.pPZ*H);B[1].rotation.set(Q.pRX,Q.pRY,Q.pRZ);B[2].rotation.set(Q.sRX,Q.sRY,0);B[3].rotation.set(Q.cRX,0,0);
+  const cs=Math.max(.001,BD.chest);B[2].scale.set(1,Math.max(.001,ss(0,.5,BD.chest)),1);B[3].scale.set(cs,ss(.5,1,BD.chest)||.001,cs);
+  // hips: the belt / seat block would fill the view from above, so it collapses with the torso; the thighs are counter-scaled
+  // (and re-spaced) so the legs keep their real size and hip width
+  const hs=Math.max(.02,ss(0,.5,BD.chest)),ih=1/hs;B[1].scale.setScalar(hs);B[12].scale.setScalar(ih);B[15].scale.setScalar(ih);B[12].position.copy(BD.th0[0]).multiplyScalar(ih);B[15].position.copy(BD.th0[1]).multiplyScalar(ih);
+  B[12].rotation.set(Q.tLX,0,Q.tLZ);B[13].rotation.set(Math.min(0,Q.kL),0,0);B[14].rotation.set(Q.fL,0,0);B[15].rotation.set(Q.tRX,0,Q.tRZ);B[16].rotation.set(Math.min(0,Q.kR),0,0);B[17].rotation.set(Q.fR,0,0);
+  // --- place: standing = feet on the ground, offset behind the eye; seated / astride = hips under the camera ---
+  const cam=camera.position;let px,py,pz;const back=.16+.05*cw+.1*sw+.16*ss(-.85,-1.45,pit)*ground;
+  if(mode==='stand'||mode==='hang'){px=P.x-fx*back;pz=P.z-fz*back;py=P.y;if(mode==='hang')py=cam.y-1.6}
+  else{const drop=mode==='seat'?.58:.74,bk=mode==='seat'?.1:.12;px=cam.x-fx*bk;pz=cam.z-fz*bk;py=cam.y-drop-r.hipY}
+  r.g.position.set(px,py,pz);r.g.rotation.set(0,Y,0);r.g.visible=true;
+  // --- shadow copy: full body (head, arms, backpack) at the player's real position, same leg pose ---
+  const s2=BD.sh;if(s2){const C=s2.bones;for(let i=0;i<18;i++){if(i===3||(i>=6&&i<=11)||i===4||i===5)continue;C[i].position.copy(B[i].position);C[i].quaternion.copy(B[i].quaternion)}C[12].position.copy(BD.th0[0]);C[15].position.copy(BD.th0[1]);
+    C[3].rotation.set(Q.cRX,0,0);C[4].rotation.set(-.15*pit,0,0);C[5].rotation.set(-.5*pit,0,0);
+    const hold=vmCur?1:0;C[6].rotation.set(.35+.5*hold,0,-.12);C[7].rotation.set(.6+.5*hold,0,0);C[9].rotation.set(.35+.75*hold,0,.12);C[10].rotation.set(.6+.6*hold,0,0);
+    s2.g.position.set(mode==='stand'?P.x:px,py,mode==='stand'?P.z:pz);s2.g.rotation.set(0,Y,0);s2.g.visible=true}
+  ST.shown=true}
+
+/* =============================== wrappers & hooks =============================== */
+VMB.bow=BW.PIV.slice();
+if(typeof WP_ADS!=='undefined'&&WP_ADS)WP_ADS.bow={p:BW.PIV.slice(),r:[0,0,0]};// the weapons ADS blend now only steadies the sway
+{const _vf=vmFor;vmFor=function(id){
+  if(vmCache[id]&&vmCache[id].userData.fpBow)return vmCache[id];
+  if(id==='bow'||(typeof wpClass==='function'&&wpClass(id)==='bow')){try{const r=bowVM();vmCache[id]=r;return r}catch(e){warn('bowVM',e)}}
+  const r=_vf.apply(this,arguments);try{if(r&&!(r.userData&&r.userData.fpGlv)){r.userData.fpGlv=1;gloveify(r)}}catch(e){warn('vmglove',e)}return r}}
+try{if(typeof vmCache!=='undefined'&&vmCache.bow){if(vmCur===vmCache.bow){vm.remove(vmCur);vmCur=null;vmId=null}delete vmCache.bow}}catch(e){}
+{const _uvm=updateVM;updateVM=function(dt){const r=_uvm.apply(this,arguments);const d=clamp(+dt||0,0,.1);
+  try{if(!bowTick(d))lhExtra(d)}catch(e){warn('vm',e)}
+  try{ST.scanT-=d;if(ST.scanT<=0){ST.scanT=1;gloveAll();glKind(gearKind())}}catch(e){warn('gl tick',e)}return r}}
+if(typeof onHook==='function'){onHook('render',dt=>{try{bodyTick(dt)}catch(e){warn('body',e);bodyHide()}});
+  onHook('newGame',()=>{bodyHide();BD.key='';ST.scanT=0});onHook('death',()=>bodyHide())}
+try{gloveAll()}catch(e){}
+
+/* =============================== debug / checks =============================== */
+// minimum gap (m) between the arrow (shaft r .0042, fletching r .015 near the nock) and every vertex of each hand, now
+function bowClearance(){const U=vmCur&&vmCur.userData,s=U&&U.fpBow;if(!s||!s.arrow.visible)return null;vm.updateMatrixWorld(true);s.root.updateMatrixWorld(true);
+  const n=new V3().setFromMatrixPosition(s.arrow.matrixWorld),dir=new V3(0,0,-1).transformDirection(s.arrow.matrixWorld),v=new V3(),out={};
+  for(const [k,A] of[['bowHand',s.LA],['drawHand',s.RA]]){let best=9,bi=null;if(!A)continue;A.updateMatrixWorld(true);
+    A.traverse(m=>{if(!m.isMesh||!m.visible)return;const pa=m.geometry.attributes.position;for(let i=0;i<pa.count;i++){v.fromBufferAttribute(pa,i).applyMatrix4(m.matrixWorld);const w=v.clone().sub(n);let t=w.dot(dir);
+      const tc=clamp(t,0,BW.ARL+.02);const dd=w.clone().addScaledVector(dir,-tc).length();const rad=tc>.015&&tc<.1?.0153:.0047;const gap=dd-rad;if(gap<best){best=gap;bi=[+tc.toFixed(3),m.geometry===(GL.cuff)?'cuff':'hand']}}});out[k]={gap:+best.toFixed(4),at:bi}}
+  return out}
+return{setBody:on=>{ST.bodyOn=!!on;try{localStorage.setItem('fpb_body',on?'1':'0')}catch(e){}if(!on)bodyHide();return ST.bodyOn},body:()=>({on:ST.bodyOn,shown:ST.shown,mode:ST.mode}),
+  bowClearance,gloveify,glKind,BW,BD,ST,_bowPose:bowPose}})();
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
