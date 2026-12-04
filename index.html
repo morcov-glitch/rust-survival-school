@@ -28173,6 +28173,819 @@ const SOCIAL={cfg:SO_CFG,state:SO,types:SO_PT,emotes:SO_EML.slice(),
   _dbg:{goDown:soGoDown,standUp:soStandUp,bleedOut:soBleedOut,wheelOpen:soWheelOpen,wheelMove:soWheelMove,wheelClose:soWheelClose,fpk:SO_FPK,hp:SO_HP,avPose:soAvPose,quickPing:soQuickPing,peerSt:soPeerSt,sys:soSys}};
 try{window.SOCIAL=SOCIAL}catch(e){}
 
+/* ================= PROGRESS: ACHIEVEMENTS, BOUNTY BOARDS, STATISTICS AND WHAT NEXT ================= */
+// Wave-6 module "progress": the motivation layer (competence, autonomy, relatedness). Several progression tracks advance
+// at different rates: bounties (daily / two-day / weekly), medals (achievements), a Survivor Rank and lifetime statistics.
+// · Medals: 66 achievements in bronze / silver / gold (some hidden) with original names and SVG medal icons. Detected from
+//   hooks ('kill','craft','gain','death','respawn','playerTick','anyTick','survivorEvent','netMsg') and wraps of core and
+//   module functions (zmDamage, damageNpc, addPiece, setPieceTier, placeDep, gainXP reasons, lpSuccess, fmApply/fmResult/
+//   fmGotResult, suSay, phmEnter/phmShoot, BPX.learn, research, techUnlock, eat, interact) plus slow polls (bsBases, PW
+//   wires, hrsMine, STORY2 endings and decisions, districts, nights). Toast with medal, name and a synthesized fanfare;
+//   silver and gold get a bigger toast. Stored per account in localStorage ('ob_prog_<account>', so medals carry across
+//   worlds) and in ch.ext.prog (the host keeps clients' characters); both are merged as a union on load.
+// · Survivor Rank: account level from medal points (10 / 25 / 50) plus 5 renown per collected bounty.
+// · Bounty boards (physical props, E to open) at Haven Camp and at every secured story safe zone. The host (or solo player)
+//   posts 3 daily bounties, 1 two-day job and 1 weekly bounty at dawn (world.ext.prog). Progress is per player
+//   (ch.ext.prog); weekly bounties are TEAM bounties: everyone's progress counts on the host ('pg_tc' -> host, 'pg_b' ->
+//   all). Finished bounties wait in "Ready to collect" and pay out at any board: scrap, XP (skAddXP), a blueprint
+//   (BPX.learn) and rare items.
+// · Statistics: time played, distance walked / sprinted / driven / flown / by boat / ridden / swum / rooftops / grapnel /
+//   ziplines, kills by type, headshot %, deaths by cause, longest life, nights, crafting, gathering, building, locks,
+//   crops, fish, story choices ... for this world (ch.ext.prog) and for all worlds (account).
+// · "What next?": 3 goals at three timescales (now / today / this week) from what the player has not done yet.
+// · UI: a PROGRESS tab in the unified menu (Achievements · Bounties · Statistics), key F4 (remappable through
+//   OPT.key('progress','F4')), a "What next?" card in the Quests journal and on the pause screen, a pause-menu button.
+// Public: PROG.event(type,data) · PROG.stats() · PROG.goals() · PROG.open(sub) · PROG.close() · PROG.board() · PROG.rank()
+//         PROG.addChallenge(def) · PROG.provide(type) · ACH.unlock(id) · ACH.has(id) · ACH.list() · ACH.define(def)
+// Deaths are counted from the core 'death' hook, which only runs for real deaths (social's downed state wraps die() and skips it).
+// Event types other modules report (on the acting player's machine): discover {id}, collect {id}, elite_kill {name},
+//   trial_done {win,time}, encounter_done {type,ok}, chase_done, ping, emote, revive (you revived someone), revived (you got up),
+//   downed, codex {id}, fast_travel.
+//   Any other type is counted as a generic statistic. PROG.provide(type) tells the board that a module can emit it.
+// Net: pg_b (host->all: board) · pg_req (client->host) · pg_tc (client->host: team progress) · pg_k (host->client: kill
+//   credit for NPCs / animals; infected kills already reach clients through 'z_kill').
+const PG_TIER={b:{n:'Bronze',c:'#d39462',d:'#5a3218',pts:10},s:{n:'Silver',c:'#d7dee4',d:'#48525b',pts:25},g:{n:'Gold',c:'#f6c94e',d:'#6e4508',pts:50}};
+const PG_CATS=[['surv','Survival'],['build','Building'],['combat','Combat'],['parkour','Parkour'],['explore','Exploration'],['craft','Crafting'],['skill','Lockpicking'],
+ ['vehicle','Vehicles'],['horse','Horses'],['farm','Farming'],['power','Electricity'],['people','Survivors'],['story','Story'],['coop','Co-op'],['fish','Fishing'],
+ ['photo','Photo mode'],['bounty','Bounties'],['secret','Secrets']];
+const pgC=(x,y,r)=>`M${x-r} ${y}a${r} ${r} 0 1 0 ${2*r} 0a${r} ${r} 0 1 0 ${-2*r} 0`;
+// original line-art glyphs (24x24, stroked)
+const PG_IC={
+ q:'M9 9a3 3 0 1 1 4.4 2.7c-.9.5-1.4 1.1-1.4 2.3M12 17.6v.01',
+ dawn:'M3 17h18M6.5 17a5.5 5.5 0 0 1 11 0M12 5.5v3M5.6 9.1l2 2M18.4 9.1l-2 2M5 20.5h14',
+ moon:'M19.5 14.5A8 8 0 1 1 9.5 4.5a6.4 6.4 0 0 0 10 10z',
+ redmoon:'M17.5 12.5A7 7 0 1 1 9.5 4.5a5.4 5.4 0 0 0 8 8zM18.5 16.5v2.2M15.5 19v1.6M20.8 19.6v1.2',
+ cycle:'M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4v4h-4M12 8.5V12l2.5 2',
+ house:'M3 11l9-7 9 7M5.5 9.5V20h13V9.5M10 20v-5h4v5',
+ houses:'M1.5 20.5h21M2.5 20.5v-8l4.5-4 4.5 4v8M12.5 20.5v-6l4.5-4 4.5 4v6M5.5 20.5v-3h3v3',
+ stone:'M4 8l8-4 8 4v8l-8 4-8-4zM4 8l8 4 8-4M12 12v8',
+ shield:'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM8.5 12l2.5 2.5 4.5-5',
+ skull:'M12 3.5a7 7 0 0 0-7 7c0 2.4 1.2 4.2 3 5.2v3.3h8v-3.3c1.8-1 3-2.8 3-5.2a7 7 0 0 0-7-7zM9 11v.01M15 11v.01M10.5 19v1.8M13.5 19v1.8M11 15h2',
+ claw:'M6 4c3 5 3 11 0 16M11.5 3c3 6 3 12 0 18M17 4c3 5 3 11 0 16',
+ horde:pgC(7,8,2.4)+pgC(17,8,2.4)+pgC(12,6,2.8)+'M3 20c0-3.2 1.8-5.5 4-5.5M21 20c0-3.2-1.8-5.5-4-5.5M7.5 20c0-3.6 2-6.2 4.5-6.2s4.5 2.6 4.5 6.2',
+ runner:pgC(14.5,4.5,1.8)+'M10.5 21l2.6-5.6-2.4-3.6 3.6-3 2.4 3.5h3.3M10.5 9.2L7 10.8l-1.5 3.6M13.1 15.4l3.4 1.6.9 4',
+ burst:'M12 2v3.5M12 18.5V22M2 12h3.5M18.5 12H22M5 5l2.6 2.6M16.4 16.4L19 19M19 5l-2.6 2.6M7.6 16.4L5 19'+pgC(12,12,3.2),
+ fist:'M7 11V7.5a1.5 1.5 0 0 1 3 0V10M10 10V6.5a1.5 1.5 0 0 1 3 0V10M13 10V7.5a1.5 1.5 0 0 1 3 0V11M16 11V9.5a1.5 1.5 0 0 1 3 0V15c0 3.6-2.6 6-6.2 6C9.4 21 7 18.7 7 15.5V11a1.5 1.5 0 0 0-3 0v2',
+ eye:'M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z'+pgC(12,12,3)+'M12 12v.01',
+ cross:pgC(12,12,7.5)+'M12 2v5M12 17v5M2 12h5M17 12h5M12 12v.01',
+ blade:'M4 20l4-4M5.6 14.4l4 4M8.6 15.4L20 4V3h-1L7.6 14.4',
+ flame:'M12 21c-3.9 0-6.8-2.6-6.8-6.2 0-3.4 2.8-5.3 3.8-8.8 2 1.5 3 3.4 3 4.9 1-1 1.5-2.4 1.5-3.9 2.9 2.4 5.3 5.3 5.3 8.2 0 3.4-2.9 5.8-6.8 5.8z',
+ crown:'M3 18.5h18M4 18.5L3 8l5 4 4-7 4 7 5-4-1 10.5',
+ roofs:'M1.5 21h21M2.5 21V11h5v10M7.5 21V6h6v15M13.5 21V9h4v12M17.5 21v-7h4v7M9.5 9h2M9.5 12h2',
+ hook:'M12 3v11M12 14c-3 0-5 2-5 4.5M12 14c3 0 5 2 5 4.5M7 18.5L5 17M17 18.5l2-1.5M10 5l2-2 2 2',
+ wall:'M4 3v18M4 7h3M4 12h3M4 17h3M10.5 18.5l2.5-2.5M13.5 13.5l2.5-2.5M16.5 8.5L19 6',
+ tower:'M9 21V5h6v16M6.5 21h11M12 5V1.8M9 9.5h6M9 14h6M15 3.5h3',
+ boot:'M7.5 3h5v8.5l1.4 2.2c3.2.4 6.1 1.6 6.1 4.3v2H4v-4.2l3.5-2.6z',
+ pin:'M12 21s-6.5-5.6-6.5-10.6a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z'+pgC(12,10.4,2.4),
+ compass:pgC(12,12,9)+'M15.6 8.4l-2.1 5.1-5.1 2.1 2.1-5.1z',
+ map:'M3 6.5l6-3 6 3 6-3v14l-6 3-6-3-6 3zM9 3.5v14M15 6.5v14',
+ wrench:'M14.5 5.5a4 4 0 0 0-5 5L4 16l4 4 5.5-5.5a4 4 0 0 0 5-5l-2.5 2.5-2.5-.5-.5-2.5z',
+ gears:pgC(9,9,3)+'M9 3.5v2M9 12.5v2M3.5 9h2M12.5 9h2'+pgC(16.5,16.5,2.4)+'M16.5 12v1.8M16.5 19.2V21M12 16.5h1.8M19.2 16.5H21',
+ bottle:'M10 2.5h4V6l2 3v12H8V9l2-3zM8 13.5h8M12 2.5c0-1 .8-1.5 1.8-1.5',
+ scroll:'M6 3h10l3 3v15H6zM16 3v3h3M9 9h7M9 12.5h7M9 16h4',
+ lock:'M6 11h12v10H6zM8.5 11V7.5a3.5 3.5 0 0 1 7 0V11M12 15v2.5',
+ safe:'M4 4h16v15H4zM6 19v2M18 19v2'+pgC(12,11.5,3.8)+'M12 7.7v1.4M12 13.9v1.4M8.2 11.5h1.4M14.4 11.5h1.4',
+ rotor:'M2 5.5h20M12 5.5V9M6 13c0-2.2 2.7-4 6-4s6 1.8 6 4-2.7 3-6 3-6-.8-6-3zM12 16v3M8 20.5h8',
+ boat:'M3 15h18l-3.2 5H6.2zM12 3v12M12 4.5l6 8.5h-6',
+ horse:'M7 3.5C5 5.6 4 8.3 4 11.5a8 8 0 0 0 16 0c0-3.2-1-5.9-3-8M7 3.5h3M14 3.5h3M6.4 10v.01M17.6 10v.01M7.4 15v.01M16.6 15v.01',
+ bolt:'M13 2L4.5 13.5h7L10 22l8.5-11.5h-7z',
+ sprout:'M12 21v-9M12 12c0-4-3-6-7-6 0 4 3 6 7 6zM12 14.5c0-3 2.5-5 6-5 0 3-2.5 5-6 5zM6 21h12',
+ dna:'M8 3c0 6 8 6 8 9s-8 3-8 9M16 3c0 6-8 6-8 9s8 3 8 9M9.4 6.5h5.2M9.4 17.5h5.2M10.8 12h2.4',
+ plug:'M9 3v5M15 3v5M7 8h10v4a5 5 0 0 1-10 0zM12 17v4.5',
+ people:pgC(8.5,8,3)+pgC(16.5,9,2.4)+'M2.5 20c0-3.3 2.7-6 6-6s6 2.7 6 6M15 14.6c3 0 6.5 2 6.5 5.4',
+ speech:'M4 4.5h16v10.5H9.5l-4.5 4v-4H4zM8.5 9.8v.01M12 9.8v.01M15.5 9.8v.01',
+ book:'M4 5c3-1 6-1 8 1 2-2 5-2 8-1v14c-3-1-6-1-8 1-2-2-5-2-8-1zM12 6v14',
+ lamp:'M9 3h6M10 3v2M14 3v2M8 5h8l1 4-1 9H8L7 9zM12 9v5M10 21h4M12 18v3',
+ wave:'M2 12.5c2.5-3 5-3 7.5 0s5 3 7.5 0 4-2.5 5-1M2 17.5c2.5-3 5-3 7.5 0s5 3 7.5 0 4-2.5 5-1M7 7.5l5-4 5 4',
+ ledger:'M5 3h12a2 2 0 0 1 2 2v16H7a2 2 0 0 1-2-2zM5 17a2 2 0 0 1 2-2h12M9 7h6M9 10.5h6',
+ hearth:'M3 11l9-7 9 7M5.5 9.5V21h13V9.5M12 19c-1.9 0-3-1.2-3-2.7 0-1.5 1.3-2.4 2-4 .8.7 1.3 1.6 1.3 2.4.5-.5.7-1.2.7-1.8 1.4 1.1 2 2.4 2 3.4 0 1.5-1.1 2.7-3 2.7z',
+ embers:'M4.5 21h15M7 18c0-3 2-4 2-7 1.5 1 2 2.5 2 3.5 1-1 1.2-2.5 1-4 2.5 2 4 4.5 4 7.5M6 6v.01M16 4v.01M19 9v.01M11 3v.01',
+ heart:'M12 20s-8-5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 6-8 11-8 11zM12 9v5M9.5 11.5h5',
+ pair:pgC(7,7.5,2.5)+pgC(17,7.5,2.5)+'M2 19.5c0-3 2.2-5.5 5-5.5s5 2.5 5 5.5M12 19.5c0-3 2.2-5.5 5-5.5s5 2.5 5 5.5',
+ fish:'M2 12c3-5 9-6.5 14-3l5-3v12l-5-3c-5 3.5-11 2-14-3zM7 11v.01',
+ plaque:'M4 4h16v12H4zM8 20.5h8M12 16v4.5M6.5 10c2-2.5 5-3 7-1.5l2-1.5v6l-2-1.5c-2 1.5-5 1-7-1.5z',
+ deepfish:'M2 13c3-5 9-6.5 14-3l5-3v12l-5-3c-5 3.5-11 2-14-3zM7 12v.01M18.5 2v3M17 3.5h3M13.5 3v1.6M12.7 3.8h1.6',
+ camera:'M3 7.5h4l2-3h6l2 3h4V19H3z'+pgC(12,13,3.8),
+ board:'M4 4h16v11H4zM7 15v6M17 15v6M7 7.5h5M7 10.5h7M14.5 7.5h2.5',
+ ticket:'M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4zM14 7v10',
+ drop:'M12 3s-6 7-6 11a6 6 0 0 0 12 0c0-4-6-11-6-11zM9 15c.5 1.5 1.5 2.5 3 2.5',
+ meat:'M14 4c4 0 6 3 6 6 0 5-6 9-11 9-3 0-5-2-5-4 0-3 2-4 3-6 1.5-3 3.5-5 7-5zM6 18l-3 3'+pgC(14,10,2),
+ fall:'M12 2.5v11M8 9.5l4 4 4-4M4 20.5h16M7 17.5l2 3M17 17.5l-2 3',
+ kick:'M4 15l6.5-6.5 3 3 4-1 3 3-2.2 3H8zM10.5 8.5l2-5.5',
+ paw:pgC(6.8,9.5,1.7)+pgC(17.2,9.5,1.7)+pgC(10,5.6,1.7)+pgC(14,5.6,1.7)+'M12 12c-3 0-5.5 3-5.5 5.5 0 1.5 1.2 2.5 2.8 2.5 1 0 1.7-.5 2.7-.5s1.7.5 2.7.5c1.6 0 2.8-1 2.8-2.5C17.5 15 15 12 12 12z',
+ rank:'M5 15l7-5 7 5M5 20l7-5 7 5M5 10l7-5 7 5',
+ ping:'M12 21s-5-4.6-5-8.6a5 5 0 0 1 10 0c0 4-5 8.6-5 8.6zM5 5.6a9.6 9.6 0 0 1 14 0M7.7 8.2a5.8 5.8 0 0 1 8.6 0'+pgC(12,12.4,1.7),
+ scrap:'M12 3l8 4.5v9L12 21l-8-4.5v-9zM8 12h8M12 8v8',
+ xp:'M12 3l2.4 5.2 5.6.6-4.2 3.8 1.2 5.6L12 15.4l-5 2.8 1.2-5.6L4 8.8l5.6-.6z',
+ gift:'M4 10h16v11H4zM3 7h18v3H3zM12 7v14M12 7c-2-4-6-4-6-1.5S10 7 12 7zM12 7c2-4 6-4 6-1.5S14 7 12 7z'};
+// k = statistic key and g = goal for counter medals; p() = custom progress [cur,max]
+const PG_ACH=[
+ {id:'night1',c:'surv',t:'b',ic:'dawn',n:'First Dawn',d:'Survive your first night.',k:'nights',g:1},
+ {id:'night5',c:'surv',t:'s',ic:'moon',n:'Creature of Habit',d:'Survive 5 nights.',k:'nights',g:5},
+ {id:'night15',c:'surv',t:'g',ic:'moon',n:'The Long Haul',d:'Survive 15 nights.',k:'nights',g:15},
+ {id:'redmoon',c:'surv',t:'s',ic:'redmoon',n:'Under a Red Sky',d:'Survive a Red Moon until dawn.',k:'redmoons',g:1},
+ {id:'life_day',c:'surv',t:'s',ic:'cycle',n:'Full Circle',d:'Stay alive through a whole day and night.',p:()=>[pgLifeNow(),(S&&S.dayLen)||600],fmt:'gtime'},
+ {id:'base_first',c:'build',t:'b',ic:'house',n:'Groundbreaker',d:'Lay your first foundation.'},
+ {id:'base_three',c:'build',t:'s',ic:'houses',n:'Property Ladder',d:'Own 3 bases at the same time.',p:()=>[PG.baseN|0,3]},
+ {id:'base_stone',c:'build',t:'s',ic:'stone',n:'Set in Stone',d:'Upgrade a base of 6 or more pieces entirely to stone or better.'},
+ {id:'raid_repel',c:'build',t:'g',ic:'shield',n:'Not On My Watch',d:'Repel a Cinder Dog raid on a base.',k:'raids',g:1},
+ {id:'inf1',c:'combat',t:'b',ic:'skull',n:'Put to Rest',d:'Kill your first infected.',k:'k_inf',g:1},
+ {id:'inf100',c:'combat',t:'s',ic:'claw',n:'Pest Control',d:'Kill 100 infected.',k:'k_inf',g:100},
+ {id:'inf500',c:'combat',t:'g',ic:'horde',n:'Quarantine Officer',d:'Kill 500 infected.',k:'k_inf',g:500},
+ {id:'runner10',c:'combat',t:'b',ic:'runner',n:'Faster Than You',d:'Kill 10 Runners.',k:'k_runner',g:10},
+ {id:'burster10',c:'combat',t:'b',ic:'burst',n:'Arm\'s Length',d:'Kill 10 Bursters.',k:'k_burster',g:10},
+ {id:'brute1',c:'combat',t:'s',ic:'fist',n:'The Bigger They Come',d:'Kill a Brute.',k:'k_brute',g:1},
+ {id:'stalker_night',c:'combat',t:'g',ic:'eye',n:'Graveyard Shift',d:'Kill a Night Stalker at night.'},
+ {id:'head25',c:'combat',t:'s',ic:'cross',n:'Between the Eyes',d:'Score 25 headshot kills.',k:'k_head',g:25},
+ {id:'melee50',c:'combat',t:'s',ic:'blade',n:'Close Quarters',d:'Kill 50 enemies with melee weapons.',k:'k_melee',g:50},
+ {id:'nest',c:'combat',t:'s',ic:'flame',n:'Scorched Earth',d:'Clear an infected nest.',k:'nests',g:1},
+ {id:'elite',c:'combat',t:'g',ic:'crown',n:'Wanted: Dead',d:'Defeat a named elite.',k:'k_elite',g:1},
+ {id:'roof1k',c:'parkour',t:'s',ic:'roofs',n:'Rooftop Commuter',d:'Travel 1 km across rooftops.',k:'d_roof',g:1000,fmt:'dist'},
+ {id:'grapple500',c:'parkour',t:'s',ic:'hook',n:'Hooked on Heights',d:'Travel 500 m on the grapnel line.',k:'d_grap',g:500,fmt:'dist'},
+ {id:'wallrun25',c:'parkour',t:'b',ic:'wall',n:'Gravity Is Optional',d:'Perform 25 wall-runs.',k:'wallruns',g:25},
+ {id:'skyline',c:'parkour',t:'s',ic:'tower',n:'Skyline',d:'Stand on a roof 25 m above the street.',h:1},
+ {id:'walk10k',c:'explore',t:'s',ic:'boot',n:'Boots on the Ground',d:'Travel 10 km on foot.',k:'d_foot',g:10000,fmt:'dist'},
+ {id:'districts3',c:'explore',t:'b',ic:'pin',n:'Day Tripper',d:'Visit 3 towns or districts.',k:'districts',g:3},
+ {id:'districts_all',c:'explore',t:'g',ic:'compass',n:'Every Street Corner',d:'Visit every town and district.',p:()=>[pgVisN(),pgDistricts().length||12]},
+ {id:'discover10',c:'explore',t:'s',ic:'map',n:'Pathfinder',d:'Discover 10 locations.',k:'discover',g:10},
+ {id:'craft1',c:'craft',t:'b',ic:'wrench',n:'Handmade',d:'Craft your first item.',k:'crafted',g:1},
+ {id:'craft100',c:'craft',t:'s',ic:'gears',n:'Production Line',d:'Craft 100 items.',k:'crafted',g:100},
+ {id:'molotov5',c:'craft',t:'b',ic:'bottle',n:'Cocktail Hour',d:'Craft 5 Molotovs.',k:'c_molotov',g:5},
+ {id:'bp10',c:'craft',t:'s',ic:'scroll',n:'Schematic Mind',d:'Learn 10 blueprints.',k:'bp',g:10},
+ {id:'lock1',c:'skill',t:'b',ic:'lock',n:'Tumbler',d:'Pick your first lock.',k:'locks',g:1},
+ {id:'safe',c:'skill',t:'g',ic:'safe',n:'Safecracker',d:'Pick a hard lock on a safe.'},
+ {id:'heli',c:'vehicle',t:'s',ic:'rotor',n:'Rotor Head',d:'Fly the Gadfly minicopter 20 m above the ground.'},
+ {id:'strait',c:'vehicle',t:'s',ic:'boat',n:'Across the Strait',d:'Cross the strait between the island and the mainland by boat.'},
+ {id:'horse_tame',c:'horse',t:'s',ic:'horse',n:'Steady Now',d:'Tame a wild horse.'},
+ {id:'gallop2k',c:'horse',t:'s',ic:'bolt',n:'Thunder Run',d:'Gallop 2 km on horseback.',k:'d_gallop',g:2000,fmt:'dist'},
+ {id:'harvest25',c:'farm',t:'b',ic:'sprout',n:'Green Thumb',d:'Harvest 25 crops.',k:'crops',g:25},
+ {id:'perfect',c:'farm',t:'g',ic:'dna',n:'Pedigree',d:'Harvest a ripe crop with six good genes.'},
+ {id:'wire1',c:'power',t:'b',ic:'bolt',n:'First Spark',d:'Connect your first wire.'},
+ {id:'circuit10',c:'power',t:'g',ic:'plug',n:'Live Wire',d:'Build a circuit of 10 connected parts.',p:()=>[PG.circ|0,10]},
+ {id:'recruit',c:'people',t:'s',ic:'people',n:'Strength in Numbers',d:'Recruit a survivor as a companion.',k:'recruits',g:1},
+ {id:'friendly',c:'people',t:'b',ic:'speech',n:'Open Palms',d:'Say "friendly friendly" to a survivor.'},
+ {id:'end_a',c:'story',t:'g',ic:'lamp',n:'Keep the Light On',d:'Reach the Lamplight ending.'},
+ {id:'end_b',c:'story',t:'g',ic:'wave',n:'Pulled Under',d:'Reach the Undertow ending.',h:1},
+ {id:'end_c',c:'story',t:'g',ic:'ledger',n:'Balanced Books',d:'Reach the Grey Ledger ending.',h:1},
+ {id:'end_d',c:'story',t:'g',ic:'hearth',n:'Home Fires',d:'Reach the Hearthfire ending.',h:1},
+ {id:'end_e',c:'story',t:'g',ic:'embers',n:'Only Embers',d:'Reach the Embers ending.',h:1},
+ {id:'choices10',c:'story',t:'b',ic:'book',n:'Decisive',d:'Make 10 story decisions.',k:'choices',g:10},
+ {id:'coop',c:'coop',t:'b',ic:'pair',n:'Better Together',d:'Play 10 minutes with a friend.',k:'coopT',g:600,fmt:'time'},
+ {id:'revive',c:'coop',t:'s',ic:'heart',n:'Not Today',d:'Revive a downed friend.',k:'revives',g:1},
+ {id:'team_bounty',c:'coop',t:'s',ic:'ticket',n:'Shared Spoils',d:'Collect a team bounty in a co-op game.'},
+ {id:'ping50',c:'coop',t:'b',ic:'ping',n:'Spotter',d:'Ping 50 things for your team.',k:'pings',g:50},
+ {id:'fish1',c:'fish',t:'b',ic:'fish',n:'Nibble',d:'Catch your first fish.',k:'fish',g:1},
+ {id:'trophy',c:'fish',t:'s',ic:'plaque',n:'Wall Mount',d:'Land a trophy fish.',k:'fish_trophy',g:1},
+ {id:'rare_fish',c:'fish',t:'g',ic:'deepfish',n:'Deep Water Legend',d:'Catch a rare fish.',k:'fish_rare',g:1},
+ {id:'photo',c:'photo',t:'b',ic:'camera',n:'Shutterbug',d:'Take a picture in photo mode.',k:'photos',g:1},
+ {id:'bounty1',c:'bounty',t:'b',ic:'board',n:'Odd Jobs',d:'Collect a bounty reward.',k:'bounties',g:1},
+ {id:'bounty10',c:'bounty',t:'s',ic:'ticket',n:'Board Regular',d:'Collect 10 bounty rewards.',k:'bounties',g:10},
+ {id:'weekly',c:'bounty',t:'g',ic:'crown',n:'Big Ticket',d:'Complete a weekly bounty.',k:'bounty_w',g:1},
+ {id:'salt',c:'secret',t:'b',ic:'drop',n:'Briny Regret',d:'Drink sea water.',h:1},
+ {id:'raw',c:'secret',t:'b',ic:'meat',n:'Steak Tartare',d:'Eat raw meat.',h:1},
+ {id:'fall',c:'secret',t:'b',ic:'fall',n:'Gravity Always Wins',d:'Die from a fall.',h:1},
+ {id:'dropkick',c:'secret',t:'s',ic:'kick',n:'Flying Feet',d:'Kill an infected with a dropkick.',h:1},
+ {id:'dog',c:'secret',t:'b',ic:'paw',n:'Good Boy',d:'Befriend a dog.',h:1}];
+const PG_BY={},PG_BYK={};
+function pgIndex(){for(const k in PG_BY)delete PG_BY[k];for(const k in PG_BYK)delete PG_BYK[k];for(const a of PG_ACH){PG_BY[a.id]=a;if(a.k)(PG_BYK[a.k]||(PG_BYK[a.k]=[])).push(a)}}
+pgIndex();
+const PG_RANKS=[[0,'Drifter'],[40,'Scavenger'],[110,'Forager'],[220,'Survivor'],[360,'Pathfinder'],[540,'Veteran'],[760,'Warden'],[1020,'Vanguard'],[1320,'Bastion'],[1680,'Legend'],[2100,'Undying']];
+const PG_RAW={wood:1,stone:1,metal_ore:1,sulfur_ore:1,hqm_ore:1,cloth:1,leather:1,animal_fat:1,bone:1,raw_meat:1};
+const PG_DEATH={npc:'Hostile survivors',animal:'Wildlife',infected:'The infected',starve:'Starvation',rad:'Radiation',poison:'Food poisoning',bleed:'Bleeding out',
+ drown:'Drowning',cold:'Freezing',fall:'Falls',burn:'Fire',fire:'Fire',explosion:'Explosions',blast:'Explosions',shock:'Electric shock',vehicle:'Vehicles',crash:'Crashes'};
+// bounty templates · k: d daily, m two-day, w weekly (team = shared progress) · ev: event type · f: filter · a: amount
+const PG_TPL=[
+ {id:'inf_melee',k:'d',n:'Up Close',d:'Kill {n} infected with a melee weapon',ic:'blade',ev:'kill',f:d=>d.cat==='infected'&&d.melee,r:[10,15],tr:'power',req:()=>pgHasZ()},
+ {id:'inf_any',k:'d',n:'Thin the Herd',d:'Kill {n} infected',ic:'claw',ev:'kill',f:d=>d.cat==='infected',r:[20,30],tr:'power',req:()=>pgHasZ()},
+ {id:'inf_head',k:'d',n:'Clean Shots',d:'Kill {n} infected with headshots',ic:'cross',ev:'kill',f:d=>d.cat==='infected'&&d.head,r:[5,8],tr:'power',req:()=>pgHasZ()},
+ {id:'inf_runner',k:'d',n:'Catch the Runners',d:'Kill {n} Runners',ic:'runner',ev:'kill',f:d=>d.kind==='runner',r:[4,6],tr:'power',req:()=>pgHasZ()},
+ {id:'craft_mol',k:'d',n:'Cocktail Order',d:'Craft {n} Molotovs',ic:'bottle',ev:'craft',f:d=>d.id==='molotov',r:[2,3],tr:'survivor',req:()=>pgRecipe('molotov')},
+ {id:'craft_band',k:'d',n:'Field Dressing',d:'Craft {n} Bandages',ic:'heart',ev:'craft',f:d=>d.id==='bandage',r:[3,5],tr:'survivor',req:()=>pgRecipe('bandage')},
+ {id:'craft_any',k:'d',n:'Busy Hands',d:'Craft {n} items',ic:'wrench',ev:'craft',a:d=>d.n||1,r:[8,12],tr:'survivor'},
+ {id:'harvest',k:'d',n:'Harvest Day',d:'Harvest {n} crops',ic:'sprout',ev:'harvest',r:[4,6],tr:'survivor',req:()=>typeof FARM!=='undefined'},
+ {id:'locks',k:'d',n:'Light Fingers',d:'Pick {n} locks',ic:'lock',ev:'lockpick',r:[2,3],tr:'survivor',req:()=>typeof LP!=='undefined'&&!Array.isArray(LP)},
+ {id:'fish',k:'d',n:'Catch of the Day',d:'Catch {n} fish',ic:'fish',ev:'fish',r:[3,5],tr:'survivor',req:()=>typeof FSH!=='undefined'},
+ {id:'wood',k:'d',n:'Woodpile',d:'Gather {n} wood',ic:'scrap',ev:'gather',f:d=>d.id==='wood',a:d=>d.n,r:[600,1000],step:50,tr:'survivor'},
+ {id:'ore',k:'d',n:'Rock Bottom',d:'Gather {n} ore',ic:'stone',ev:'gather',f:d=>/_ore$/.test(d.id),a:d=>d.n,r:[250,450],step:50,tr:'survivor'},
+ {id:'roofs',k:'d',n:'Over the Rooftops',d:'Travel {n} across rooftops',ic:'roofs',ev:'dist',f:d=>d.m==='roof',a:d=>d.v,r:[300,500],step:50,tr:'agility',u:'m'},
+ {id:'search',k:'d',n:'Scavenger Run',d:'Search {n} containers',ic:'gift',ev:'search',r:[8,12],tr:'survivor'},
+ {id:'hunt',k:'d',n:'Fresh Meat',d:'Hunt {n} animals',ic:'meat',ev:'kill',f:d=>d.cat==='animal',r:[3,5],tr:'power'},
+ {id:'night',k:'d',n:'Night Watch',d:'Survive a night',ic:'moon',ev:'night',r:[1,1],tr:'survivor'},
+ {id:'crash',k:'d',n:'Wreck Diver',d:'Recover a crash-site crate',ic:'rotor',ev:'crash_crate',r:[1,1],tr:'survivor',req:()=>typeof EV!=='undefined'},
+ {id:'trial',k:'d',n:'Rooftop Race',d:'Win a rooftop race',ic:'roofs',ev:'trial_done',f:d=>d.win!==false,r:[1,1],tr:'agility',req:()=>pgProv('trial_done')},
+ {id:'brute',k:'m',n:'Big Game',d:'Kill {n} Brutes',ic:'fist',ev:'kill',f:d=>d.kind==='brute',r:[1,2],tr:'power',req:()=>pgHasZ()},
+ {id:'stalker',k:'m',n:'Stalker Hunt',d:'Kill a Night Stalker',ic:'eye',ev:'kill',f:d=>d.kind==='stalker',r:[1,1],tr:'power',req:()=>pgHasZ()},
+ {id:'nest',k:'m',n:'Burn the Nest',d:'Clear an infected nest',ic:'flame',ev:'nest',r:[1,1],tr:'power',req:()=>typeof RAIDS!=='undefined'},
+ {id:'build',k:'m',n:'Builder\'s Week',d:'Place {n} building pieces',ic:'house',ev:'build',r:[15,25],tr:'survivor'},
+ {id:'grapple',k:'m',n:'Line Work',d:'Travel {n} on the grapnel line',ic:'hook',ev:'dist',f:d=>d.m==='grap',a:d=>d.v,r:[150,250],step:25,tr:'agility',u:'m',req:()=>typeof PK!=='undefined'},
+ {id:'ride',k:'m',n:'Saddle Up',d:'Ride {n} on horseback',ic:'horse',ev:'dist',f:d=>d.m==='ride',a:d=>d.v,r:[800,1500],step:100,tr:'agility',u:'m',req:()=>typeof HRS!=='undefined'},
+ {id:'climb',k:'m',n:'Ledge Work',d:'Climb {n} ledges',ic:'wall',ev:'parkour',f:d=>d.a==='climb',a:d=>d.n||1,r:[25,40],tr:'agility',req:()=>typeof PK!=='undefined'},
+ {id:'discover',k:'m',n:'Off the Map',d:'Discover {n} new locations',ic:'map',ev:'discover',r:[2,4],tr:'agility',req:()=>pgProv('discover')},
+ {id:'encounter',k:'m',n:'Roadside Trouble',d:'Resolve {n} random encounters',ic:'pin',ev:'encounter_done',f:d=>d.ok!==false,r:[2,3],tr:'survivor',req:()=>pgProv('encounter_done')},
+ {id:'w_inf',k:'w',team:1,n:'The Purge',d:'Kill {n} infected',ic:'horde',ev:'kill',f:d=>d.cat==='infected',r:[150,250],step:10,tr:'power',req:()=>pgHasZ()},
+ {id:'w_craft',k:'w',team:1,n:'Workshop Week',d:'Craft {n} items',ic:'gears',ev:'craft',a:d=>d.n||1,r:[60,100],step:5,tr:'survivor'},
+ {id:'w_travel',k:'w',team:1,n:'The Long Road',d:'Travel {n} by any means',ic:'compass',ev:'dist',a:d=>d.v,r:[8000,12000],step:500,tr:'agility',u:'m'},
+ {id:'w_red',k:'w',n:'Moon Survivors',d:'Survive a Red Moon',ic:'redmoon',ev:'redmoon',r:[1,1],tr:'survivor',req:()=>typeof EV!=='undefined'},
+ {id:'w_raid',k:'w',n:'Hold the Line',d:'Repel a Cinder Dog raid',ic:'shield',ev:'raid_repelled',r:[1,1],tr:'power',req:()=>typeof RAIDS!=='undefined'},
+ {id:'w_elite',k:'w',n:'Wanted',d:'Defeat a named elite',ic:'crown',ev:'elite_kill',r:[1,1],tr:'power',req:()=>pgProv('elite_kill')}];
+const PG_KN={d:'Daily',m:'Two-day job',w:'Weekly'};
+const PG_POOL={d:[['bandage',3],['cooked_meat',3],['arrow',12],['pistol_ammo',8],['lgf',30],['cloth',40],['duct_tape',1]],
+ m:[['medical_syringe',1],['molotov',2],['pistol_ammo',16],['duct_tape',3],['battery',2],['uv_flare',2],['lockpick',3],['stamina_shot',1]],
+ w:[['adv_lockpick',2],['medical_syringe',3],['pipe_bomb',2],['uv_flashlight',1],['katana',1],['stamina_shot',3],['revolver',1],['uv_flare',4]]};
+const PG={ready:false,acct:null,A:null,W:null,B:null,boards:[],sitesOK:false,geo:null,tex:null,mat:null,sub:'ach',cat:'all',dirtyA:false,saveAT:0,slowT:0,slow2:0,
+ baseN:0,baseInit:false,circ:0,pwVer:-1,decInit:false,endSeen:'',prov:{},seen:{},teamQ:{},teamT:0,bSendT:0,bDirty:false,bReqT:0,bGot:false,fmTag:null,
+ nt:{on:false,t0:0,died:false},red:{on:false,kills:0},toastQ:[],toastEl:null,toastEnd:0,toastHold:false,uiT:0,el:{},css:false,err:{},disc:null,mk:false,lastR:0,
+ rankN:-1,lastHealth:0,bMsgT:0,goalsT:0,goalsC:null,fbOpen:false};
+const PGM={x:0,z:0,ok:false,acc:{walk:0,sprint:0,drive:0,fly:0,boat:0,ride:0,swim:0,roof:0,grap:0,zip:0,gallop:0},act:null,pk:{climb:0,vault:0,slide:0,wallrun:0,roll:0},side:0,heli:false,sky:false};
+function pgErr(k,e){if(PG.err[k])return;PG.err[k]=1;try{console.warn('progress: '+k,e)}catch(_){}}
+const pgEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pgRI=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+function pgQuiet(){return !PG.ready||!S||!P||(typeof SAV!=='undefined'&&SAV&&!!SAV.restoring)}
+function pgHasZ(){return typeof zombies!=='undefined'&&typeof ZKINDS!=='undefined'}
+function pgRecipe(id){try{if(!ITEMS[id])return false;const r=typeof recipeOf==='function'?recipeOf(id):null;if(r)return typeof bpKnown==='function'?bpKnown(r):true;
+  if(typeof BPX!=='undefined'&&BPX&&typeof BPX.list==='function')return BPX.list().some(b=>b.result&&b.result.id===id&&b.known)}catch(e){}return false}
+function pgProv(t){if(PG.prov[t]||PG.seen[t])return true;
+  if((t==='trial_done'||t==='encounter_done'||t==='elite_kill')&&typeof ENC!=='undefined')return true;
+  if((t==='discover'||t==='collect')&&typeof EXP!=='undefined')return true;return false}
+function pgMe(){try{if(typeof savMe==='function')return savMe()}catch(e){}return String((NET&&NET.name)||'survivor').trim().toLowerCase().slice(0,16)||'survivor'}
+
+/* ---------------- stores ---------------- */
+function pgNewA(){return{v:1,ach:{},st:{},vis:{},disc:{},n:0}}
+function pgNewW(){return{v:1,st:{},ach:{},vis:{},cp:{},got:{},ready:[],life0:S?S.time:0,decN:null}}
+function pgNewB(){return{v:1,seq:1,ver:1,list:[],recent:[]}}
+function pgLoadA(acct){let a=null;try{a=JSON.parse(localStorage.getItem('ob_prog_'+acct)||'null')}catch(e){a=null}const o=pgNewA();
+  if(a&&typeof a==='object'){for(const k of['ach','st','vis','disc'])if(a[k]&&typeof a[k]==='object')o[k]=a[k];o.n=+a.n||0}return o}
+function pgSaveA(){if(!PG.A||!PG.acct)return;try{localStorage.setItem('ob_prog_'+PG.acct,JSON.stringify(PG.A,(k,v)=>typeof v==='number'&&!Number.isInteger(v)?Math.round(v*10)/10:v))}catch(e){pgErr('saveA',e)}PG.dirtyA=false;PG.saveAT=performance.now()}
+function pgEnsure(){const acct=pgMe();if(!PG.A||PG.acct!==acct){if(PG.A&&PG.dirtyA)pgSaveA();PG.acct=acct;PG.A=pgLoadA(acct);PG.A.n++;PG.dirtyA=true}
+  if(!PG.W)PG.W=pgNewW();if(!PG.B)PG.B=pgNewB()}
+function pgAdd(k,n){if(!(n>0)||!PG.A)return;const A=PG.A.st,W=PG.W.st;A[k]=(A[k]||0)+n;W[k]=(W[k]||0)+n;PG.dirtyA=true;const L=PG_BYK[k];if(L)for(const a of L)if(!PG.A.ach[a.id]&&A[k]>=a.g)pgUnlock(a.id)}
+function pgMax(k,v){if(!PG.A||!(v>0))return;const A=PG.A.st,W=PG.W.st;if(!(A[k]>=v)){A[k]=v;PG.dirtyA=true}if(!(W[k]>=v))W[k]=v;const L=PG_BYK[k];if(L)for(const a of L)if(!PG.A.ach[a.id]&&A[k]>=a.g)pgUnlock(a.id)}
+function pgPoints(){let p=0;if(!PG.A)return 0;for(const id in PG.A.ach){const a=PG_BY[id];if(a)p+=(PG_TIER[a.t]||PG_TIER.b).pts}return p+5*((PG.A.st.bounties)|0)}
+function pgRank(){const p=pgPoints();let i=0;for(let j=0;j<PG_RANKS.length;j++)if(p>=PG_RANKS[j][0])i=j;const nx=PG_RANKS[i+1]||null;return{n:i+1,name:PG_RANKS[i][1],pts:p,lo:PG_RANKS[i][0],hi:nx?nx[0]:null,next:nx?nx[1]:null}}
+function pgUnlock(id,quiet){if(!PG.A)return false;const a=PG_BY[id];if(!a||PG.A.ach[id])return false;const r0=pgRank().n;PG.A.ach[id]=Date.now();if(PG.W)PG.W.ach[id]=1;PG.dirtyA=true;
+  if(!quiet)pgToast({kind:'ach',a});void r0;pgSaveA();PG.uiT=0;PG.goalsC=null;return true}
+function pgHasAch(id){return !!(PG.A&&PG.A.ach[id])}
+function pgLifeNow(){return P&&P.alive&&PG.W&&S?Math.max(0,S.time-(+PG.W.life0||0)):0}
+
+/* ---------------- event bus ---------------- */
+function pgEv(type,d){if(pgQuiet())return;d=d||{};try{pgEvInner(type,d)}catch(e){pgErr('ev '+type,e)}try{pgChalEv(type,d)}catch(e){pgErr('chal '+type,e)}}
+function pgEvInner(type,d){
+  switch(type){
+   case 'kill':{pgAdd('kills',1);const c=d.cat,k=d.kind;
+     if(c==='infected'){pgAdd('k_inf',1);if(k&&/^[a-z_]{2,16}$/.test(k))pgAdd('k_'+k,1);if(k==='stalker'&&typeof isNight==='function'&&isNight())pgUnlock('stalker_night');if(PG.red.on)PG.red.kills++;if(d.w==='Dropkick')pgUnlock('dropkick')}
+     else if(c==='human'){pgAdd('k_human',1);if(k==='raider')pgAdd('k_raider',1)}else if(c==='animal')pgAdd('k_animal',1);
+     if(d.head)pgAdd('k_head',1);if(d.melee)pgAdd('k_melee',1);if(d.elite)pgAdd('k_elite',1);break}
+   case 'craft':pgAdd('crafted',d.n||1);if(d.id==='molotov')pgAdd('c_molotov',d.n||1);break;
+   case 'gather':pgAdd('gathered',d.n||0);break;
+   case 'build':pgAdd('pieces',1);if(d.kind==='foundation')pgUnlock('base_first');break;
+   case 'upgrade':pgAdd('upgrades',1);break;
+   case 'deploy':pgAdd('deployed',1);break;
+   case 'bp':pgAdd('bp',1);break;
+   case 'lockpick':pgAdd('locks',1);if((d.tier|0)>=3)pgAdd('locks_hard',1);if((d.tier|0)>=3&&d.t==='safe')pgUnlock('safe');break;
+   case 'harvest':pgAdd('crops',1);if(d.st===4&&/^[SBTD]{6}$/.test(String(d.g||'')))pgUnlock('perfect');break;
+   case 'fish':pgAdd('fish',1);if(d.trophy)pgAdd('fish_trophy',1);if(d.rare)pgAdd('fish_rare',1);break;
+   case 'search':pgAdd('searched',1);break;
+   case 'night':pgAdd('nights',1);break;
+   case 'redmoon':pgAdd('redmoons',1);break;
+   case 'raid_repelled':pgAdd('raids',1);break;
+   case 'nest':pgAdd('nests',1);break;
+   case 'photo':pgAdd('photos',1);break;
+   case 'recruit':pgAdd('recruits',1);break;
+   case 'revive':pgAdd('revives',1);break;
+   case 'revived':pgAdd('revived',1);break;
+   case 'elite_kill':pgAdd('k_elite',1);break;
+   case 'discover':{const id=d.id!=null?String(d.id).slice(0,40):'';if(id&&PG.A.disc[id])break;if(id){PG.A.disc[id]=1;PG.dirtyA=true}pgAdd('discover',1);break}
+   case 'collect':pgAdd('collect',1);break;
+   case 'trial_done':pgAdd('trials',1);break;
+   case 'encounter_done':pgAdd('encounters',1);break;
+   case 'ping':pgAdd('pings',1);break;
+   case 'emote':pgAdd('emotes',1);break;
+   case 'downed':pgAdd('downed',1);break;
+   default:if(/^[a-z][a-z0-9_]{1,23}$/.test(type)&&!/^(dist|parkour|crash_crate|moon_cache|strait|gain)$/.test(type))pgAdd('ev_'+type,1)}}
+function pgOnKillInfo(t){const H=t&&t._pgH;const fresh=H&&S&&S.time-H.t<3;let cat='other',kind='';
+  if(t.t==='z'){cat='infected';kind=String(t.kind||'')}else if(t.t==='npc'){cat='human';kind=(t.role==='raider'||t.team==='rd')?'raider':t.sv?'survivor':'human'}
+  else if(typeof ANIM!=='undefined'&&ANIM[t.t]||t.t==='horse'||t.t==='bear'){cat='animal';kind=String(t.t)}
+  let melee=!!(fresh&&H.m);if(!fresh&&P){const id=P.hot[P.sel];const it=id&&ITEMS[id];if(it&&it.melee&&dist2(P.x,P.z,t.x||0,t.z||0)<4.5)melee=true}
+  return{cat,kind,head:!!(fresh&&H.h),melee,w:fresh?H.w||'':'',elite:!!(t.elite||t.boss||t.named||t.encElite)}}
+
+/* ---------------- wrappers and hooks: detection ---------------- */
+const PG_MELEE=new Set();function pgMeleeNames(){if(PG_MELEE.size)return PG_MELEE;try{for(const id in ITEMS)if(ITEMS[id]&&ITEMS[id].melee)PG_MELEE.add(ITEMS[id].n)}catch(e){}return PG_MELEE}
+if(typeof zmDamage==='function'){const _zd=zmDamage;zmDamage=function(zb,dmg,src,o){try{if(zb&&!zb.dead&&(src==='player'||src===P)&&S){const q=o||{};zb._pgH={t:S.time,h:!!q.head,m:!!q.melee,w:String(q.wname||'')}}}catch(e){}return _zd.apply(this,arguments)}}
+if(typeof damageNpc==='function'){const _dn=damageNpc;damageNpc=function(n,dmg,att,head,wname){try{if(n&&!n.dead&&S)n._pgH={t:S.time,h:!!head,m:pgMeleeNames().has(String(wname||'')),w:String(wname||'')}}catch(e){}return _dn.apply(this,arguments)}}
+onHook('kill',(t,src)=>{try{if(!t||!S||pgQuiet())return;const mine=src==='player'||src===P;
+  if(!mine){if(NET.role==='host'&&src&&typeof src==='object'&&src.t==='rplayer'&&t.t!=='z'&&src.id){const k=pgOnKillInfo(t);sendTo(src.id,{k:'pg_k',c:k.cat,kd:k.kind,h:k.head?1:0,m:k.melee?1:0,e:k.elite?1:0})}return}
+  pgEv('kill',pgOnKillInfo(t))}catch(e){pgErr('kill',e)}});
+onHook('craft',(id,n)=>{if(!pgQuiet())pgEv('craft',{id:String(id),n:+n||1})});
+onHook('gain',(id,n,silent)=>{if(silent||pgQuiet()||!PG_RAW[id])return;pgEv('gather',{id,n:+n||0})});
+onHook('death',cause=>{try{if(!PG.A||!S)return;const c=String(cause||'unknown').replace(/[^a-z0-9_]/gi,'').slice(0,16)||'unknown';const life=PG.W?Math.max(0,S.time-(+PG.W.life0||0)):0;
+  if(PG.ready&&!(typeof SAV!=='undefined'&&SAV&&SAV.restoring)){pgAdd('deaths',1);pgAdd('d_'+c,1);if(life>0)pgMax('lifeMax',life);if(c==='fall')pgUnlock('fall')}
+  if(PG.nt.on)PG.nt.died=true;PGM.ok=false}catch(e){pgErr('death',e)}});
+onHook('respawn',()=>{if(PG.W&&S)PG.W.life0=S.time;PGM.ok=false});
+if(typeof addPiece==='function'){const _ap=addPiece;addPiece=function(p){const r=_ap.apply(this,arguments);try{if(p&&!pgQuiet())pgEv('build',{kind:p.kind})}catch(e){}return r}}
+if(typeof setPieceTier==='function'){const _st=setPieceTier;setPieceTier=function(p,t){const was=p&&p.tier;const r=_st.apply(this,arguments);try{if(p&&was!==t&&!pgQuiet())pgEv('upgrade',{tier:t})}catch(e){}return r}}
+if(typeof placeDep==='function'){const _pd=placeDep;placeDep=function(id){const n0=(deps?deps.length:0)+(S&&S.bags?S.bags.length:0);const r=_pd.apply(this,arguments);
+  try{if(!pgQuiet()&&(deps.length+(S.bags?S.bags.length:0))>n0)pgEv('deploy',{id:String(id)})}catch(e){}return r}}
+if(typeof gainXP==='function'){const _gx=gainXP;gainXP=function(tree,amount,reason){const r=_gx.apply(this,arguments);try{if(!pgQuiet())pgOnXP(String(reason||''),+amount||0)}catch(e){pgErr('xp',e)}return r}}
+function pgOnXP(why,amt){
+  if(why==='Survived the Red Moon'){pgEv('redmoon');return}
+  if(why==='Crash crate'){pgEv('crash_crate');return}
+  if(why==='Moon Cache'){pgEv('moon_cache');return}
+  if(why==='Fishing'){pgEv('fish',{trophy:amt===6||amt===8||amt===16,rare:amt>=12});return}
+  if(why==='Tamed a dog'){pgUnlock('dog');return}
+  if(why==='Raid repelled'){pgEv('raid_repelled');return}
+  if(why==='Nest cleared'){pgEv('nest');return}
+  if(why==='search'){pgEv('search');return}}
+if(typeof lpSuccess==='function'){const _ls=lpSuccess;lpSuccess=function(){let tier=0,t='';try{const c=LP.cur;tier=c?c.tier|0:0;t=c&&c.e?String(c.e.t||''):''}catch(e){}
+  const r=_ls.apply(this,arguments);try{if(!pgQuiet())pgEv('lockpick',{tier,t})}catch(e){}return r}}
+if(typeof fmApply==='function'&&typeof fmResult==='function'){
+  const _fa=fmApply;fmApply=function(m){PG.fmTag=null;try{if(m&&m.a==='harvest'&&typeof FM!=='undefined'&&FM&&Array.isArray(FM.plants)){const p=FM.plants.find(q=>q.id===m.id);if(p&&p.st>=3)PG.fmTag={st:p.st|0,g:String(p.g||''),sp:String(p.sp||'')}}}catch(e){}
+    try{return _fa.apply(this,arguments)}finally{PG.fmTag=null}};
+  const _fr=fmResult;fmResult=function(res){try{if(PG.fmTag&&res&&res.items)res.pgh=PG.fmTag}catch(e){}return _fr.apply(this,arguments)}}
+if(typeof fmGotResult==='function'){const _fg=fmGotResult;fmGotResult=function(r){const x=_fg.apply(this,arguments);try{if(r&&r.pgh&&typeof r.pgh==='object'&&!pgQuiet())pgEv('harvest',{st:r.pgh.st|0,g:String(r.pgh.g||'')})}catch(e){}return x}}
+if(typeof suSay==='function'){const _ss=suSay;suSay=function(raw){const r=_ss.apply(this,arguments);try{if(r&&!pgQuiet()&&/friendly\W{0,4}friendly/i.test(String(raw||'')))pgUnlock('friendly')}catch(e){}return r}}
+// phmShoot renders synchronously and phmCapture (the success path, called from the photo module's hud hook) saves the PNG
+if(typeof phmCapture==='function'){const _pc=phmCapture;phmCapture=function(){const r=_pc.apply(this,arguments);try{if(!pgQuiet())pgEv('photo')}catch(e){}return r}}
+if(typeof BPX!=='undefined'&&BPX&&typeof BPX.learn==='function'){const _bl=BPX.learn;BPX.learn=function(){const r=_bl.apply(this,arguments);try{if(r&&!pgQuiet())pgEv('bp')}catch(e){}return r}}
+if(typeof research==='function'){const _rs=research;research=function(){const n=S&&S.bps?S.bps.length:0;const r=_rs.apply(this,arguments);try{if(S&&S.bps&&S.bps.length>n&&!pgQuiet())pgEv('bp')}catch(e){}return r}}
+if(typeof techUnlock==='function'){const _tu=techUnlock;techUnlock=function(){const n=S&&S.bps?S.bps.length:0;const r=_tu.apply(this,arguments);try{if(S&&S.bps&&S.bps.length>n&&!pgQuiet())pgEv('bp')}catch(e){}return r}}
+if(typeof eat==='function'){const _eat=eat;eat=function(id){let raw=false;try{const f=ITEMS[id]&&ITEMS[id].food;raw=!!(f&&f.poison&&has(id))}catch(e){}const r=_eat.apply(this,arguments);try{if(raw&&!pgQuiet())pgUnlock('raw')}catch(e){}return r}}
+if(typeof interact==='function'){const _in=interact;interact=function(){let salt=false,h0=0;try{if(P&&P.alive&&!pgQuiet()){const t=interactTarget();salt=!!(t&&t.kind==='ocean');h0=P.hyd}}catch(e){}
+  const r=_in.apply(this,arguments);try{if(salt&&P&&P.hyd<h0)pgUnlock('salt')}catch(e){}return r}}
+try{if(typeof SURV!=='undefined'&&SURV&&typeof SURV.on==='function')SURV.on(ev=>{try{if(!ev||pgQuiet())return;const me=NET.myId||'me';
+  if(ev.type==='recruited'&&ev.by===me)pgEv('recruit');else if(ev.type==='revived'&&ev.by===me)pgAdd('sv_revives',1)}catch(e){}})}catch(e){}
+
+/* ---------------- per-frame movement + parkour (allocation-free) ---------------- */
+function pgBoatSide(x,z){const s=(x<1380&&z<1380)?1:(x>1470||z>1480)?2:0;if(!s)return;if(!PGM.side){PGM.side=s;return}if(s!==PGM.side){PGM.side=s;if(pgUnlock('strait'))pgEv('strait')}}
+function pgMoveTick(dt){if(!P||!P.alive){PGM.ok=false;return}const x=P.x,z=P.z;if(!PGM.ok){PGM.x=x;PGM.z=z;PGM.ok=true;return}
+  const dx=x-PGM.x,dz=z-PGM.z;PGM.x=x;PGM.z=z;const d=Math.sqrt(dx*dx+dz*dz);
+  // parkour actions (count each new action object once)
+  if(typeof PK!=='undefined'&&PK){const A=PK.act;if(A!==PGM.act){PGM.act=A;if(A&&PGM.pk[A.type]!==undefined)PGM.pk[A.type]++}}
+  if(!(d>.0005)||d>Math.max(6,dt*70))return; // standing still, or a teleport / respawn
+  const C=PGM.acc;let mode;const h=typeof hrsRiding==='function'?hrsRiding():null;
+  let v=P.vehicle;if(!v&&!h&&typeof AIRSEA!=='undefined'&&AIRSEA&&typeof AIRSEA.passengerOf==='function'){try{v=AIRSEA.passengerOf()}catch(e){v=null}}
+  if(h){mode='ride';if(h.hs&&h.hs.gait===3)C.gallop+=d}
+  else if(v){const k=v.kind;mode=k==='gadfly'?'fly':(k==='rowboat'||k==='runner'||k==='raft')?'boat':'drive';
+    if(k==='gadfly'&&!PGM.heli&&(+v.alt||0)>20){PGM.heli=true;pgUnlock('heli')}if(mode==='boat')pgBoatSide(x,z)}
+  else if(P.onZip)mode='zip';else if(P.gliding)mode='fly';else if(P.swim)mode='swim';
+  else if(typeof PK!=='undefined'&&PK&&PK.gr&&PK.gr.phase==='pull')mode='grap';
+  else{mode=keys.shift&&d>dt*5.2?'sprint':'walk';if(P.onGround){const gh=groundH(x,z);if(gh>.3){const up=P.y-gh;if(up>2.6){C.roof+=d;if(up>25&&!PGM.sky){PGM.sky=true;pgUnlock('skyline')}}}}}
+  if(mode!=='boat')PGM.side=0;C[mode]+=d}
+function pgFlushMove(){const C=PGM.acc;let foot=0;for(const k in C){const v=C[k];if(!(v>0))continue;C[k]=0;pgAdd('d_'+k,v);if(k==='walk'||k==='sprint')foot+=v;if(k!=='gallop')pgEv('dist',{m:k,v})}
+  if(foot>0)pgAdd('d_foot',foot);
+  const K=PGM.pk;for(const k in K){const n=K[k];if(!n)continue;K[k]=0;pgAdd(k==='wallrun'?'wallruns':k==='climb'?'climbs':k==='vault'?'vaults':k==='slide'?'slides':'rolls',n);pgEv('parkour',{a:k,n})}}
+
+/* ---------------- districts (towns and city districts; the same map in every world) ---------------- */
+function pgDistricts(){if(PG.disc)return PG.disc;const L=[];
+  try{if(typeof TOWN!=='undefined'&&TOWN)L.push({id:'mc',n:TOWN.name||'Marrow Creek',x0:TOWN.x0,x1:TOWN.x1,z0:TOWN.z0,z1:TOWN.z1})}catch(e){}
+  try{if(typeof CITY!=='undefined'&&CITY&&Array.isArray(CITY.districts))for(const d of CITY.districts)if(d&&d.id)L.push({id:d.id,n:d.name,x0:d.x0,x1:d.x1,z0:d.z0,z1:d.z1})}catch(e){}
+  try{if(typeof CITY2!=='undefined'&&CITY2&&Array.isArray(CITY2.towns))for(const t of CITY2.towns)if(t&&t.id)L.push({id:t.id,n:t.name,x0:t.x0,x1:t.x1,z0:t.z0,z1:t.z1})}catch(e){}
+  try{if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready)L.push({id:'camp',n:CAMP.name||'Haven Camp',cx:CAMP.x,cz:CAMP.z,r:CAMP.r||45})}catch(e){}
+  if(L.length&&(typeof CAMP==='undefined'||!CAMP||CAMP.ready))PG.disc=L;return L}
+function pgVisN(){if(!PG.A)return 0;let n=0;for(const d of pgDistricts())if(PG.A.vis[d.id])n++;return n}
+function pgDistrictTick(){if(!P||!P.alive)return;const x=P.x,z=P.z;for(const d of pgDistricts()){const inside=d.r?Math.hypot(x-d.cx,z-d.cz)<d.r:(x>d.x0-6&&x<d.x1+6&&z>d.z0-6&&z<d.z1+6);
+  if(!inside)continue;if(!PG.W.vis[d.id])PG.W.vis[d.id]=1;if(!PG.A.vis[d.id]){PG.A.vis[d.id]=1;PG.dirtyA=true;pgAdd('districts',1);pgEv('discover',{id:'pgd_'+d.id});
+    try{if(typeof EXP==='undefined'&&typeof hudToast==='function')hudToast('New place: '+d.n,'info')}catch(e){}if(pgVisN()>=pgDistricts().length)pgUnlock('districts_all')}}}
+
+/* ---------------- slow checks ---------------- */
+function pgPowerTick(){if(typeof PW==='undefined'||!PW||!Array.isArray(PW.wires))return;if(PW.ver===PG.pwVer)return;PG.pwVer=PW.ver;const W=PW.wires;if(W.length)pgUnlock('wire1');
+  const par={};const f=a=>{while(par[a]!==a){par[a]=par[par[a]];a=par[a]}return a};for(const w of W){for(const k of[w.a,w.b])if(par[k]===undefined)par[k]=k;const ra=f(w.a),rb=f(w.b);if(ra!==rb)par[ra]=rb}
+  const cnt={};let best=0;for(const k in par){const r=f(par[k]);cnt[r]=(cnt[r]||0)+1;if(cnt[r]>best)best=cnt[r]}PG.circ=best;if(best>=10)pgUnlock('circuit10');
+  const nW=W.length;if(nW>(PG.W.wN|0)){if(PG.W.wN!=null&&PG.ready)pgAdd('wires',nW-(PG.W.wN|0));PG.W.wN=nW}}
+function pgBaseTick(){let n=0;try{if(typeof bsBases==='function'){const L=bsBases();n=L.length;
+    for(const b of L){if(!b||!b.pieces||b.pieces.length<6)continue;let ok=true;for(const p of b.pieces){const i=TIERS.indexOf(p.tier);if(i>=0&&i<2){ok=false;break}}if(ok){pgUnlock('base_stone');break}}}
+  else n=cells&&cells.size?1:0}catch(e){pgErr('bases',e)}
+  if(cells&&cells.size)pgUnlock('base_first');if(PG.baseInit&&n>PG.baseN)pgAdd('bases',n-PG.baseN);PG.baseN=n;PG.baseInit=true;if(n>=3)pgUnlock('base_three')}
+function pgStoryTick(){let st=null;try{st=typeof STORY2!=='undefined'&&STORY2&&typeof STORY2.st==='function'?STORY2.st():null}catch(e){st=null}
+  const dec=st&&Array.isArray(st.dec)?st.dec.length:0;if(PG.W.decN==null||!PG.decInit){PG.decInit=true;if(PG.W.decN==null)PG.W.decN=dec}if(dec>PG.W.decN){pgAdd('choices',dec-PG.W.decN);PG.W.decN=dec}else if(dec<PG.W.decN)PG.W.decN=dec;
+  let end=st&&st.end?String(st.end):'';try{if(!end&&typeof SY!=='undefined'&&SY&&SY.st&&SY.st.fin&&SY.st.end)end=String(SY.st.end)}catch(e){}
+  const grace=NET.role==='client'&&performance.now()-PG.t0<20000;if(end&&/^[a-e]$/.test(end)&&end!==PG.endSeen){const first=PG.endSeen==='';PG.endSeen=end;if(!(first&&NET.role==='client'&&(PG.endFromJoin||grace)))pgUnlock('end_'+end)}else if(!end&&!grace)PG.endFromJoin=false}
+function pgHorseTick(){try{if(typeof hrsMine==='function'&&hrsMine().length)pgUnlock('horse_tame')}catch(e){}}
+function pgNightTick(){if(typeof isNight!=='function')return;const n=isNight();
+  if(n&&!PG.nt.on){PG.nt.on=true;PG.nt.t0=S.time;PG.nt.died=!P.alive}
+  else if(!n&&PG.nt.on){PG.nt.on=false;if(P.alive&&!PG.nt.died&&S.time-PG.nt.t0>(S.dayLen||600)*.25)pgEv('night')}
+  const red=typeof redMoon==='function'&&redMoon();if(red&&!PG.red.on){PG.red.on=true;PG.red.kills=0}else if(!red&&PG.red.on)PG.red.on=false}
+function pgSlow(el){if(pgQuiet())return;pgFlushMove();pgDistrictTick();pgNightTick();pgStoryTick();
+  if(P.alive&&pgLifeNow()>=((S&&S.dayLen)||600))pgUnlock('life_day');if(P.alive)pgMax('lifeMax',pgLifeNow());
+  if(NET.role){let any=false;for(const k in avatars){any=true;break}if(any)pgAdd('coopT',el)}
+  PG.slow2+=el;if(PG.slow2>=2){PG.slow2=0;pgBaseTick();pgPowerTick();pgHorseTick();pgBoardsTick();pgMarkTick()}
+  pgBoardTick();pgTeamFlush();{const rk=pgRank();if(PG.rankN<0)PG.rankN=rk.n;else if(rk.n>PG.rankN){PG.rankN=rk.n;pgToast({kind:'rank',r:rk})}}if(PG.dirtyA&&performance.now()-PG.saveAT>15000)pgSaveA()}
+onHook('playerTick',dt=>{if(!PG.ready||!S||!P||!(dt>0))return;try{pgMoveTick(dt)}catch(e){pgErr('move',e)}});
+onHook('anyTick',dt=>{if(!PG.ready||!S||!P||!(dt>0))return;try{if(typeof inGame==='function'&&inGame()&&(S.active||(typeof UIM!=='undefined'&&UIM.open)||NET.role))pgAdd('playT',Math.min(dt,.25));
+  PG.slowT+=dt;if(PG.slowT>=1){const el=PG.slowT;PG.slowT=0;pgSlow(Math.min(el,2))}}catch(e){pgErr('tick',e)}});
+
+/* ---------------- bounty board: challenges ---------------- */
+function pgTpl(id){for(const t of PG_TPL)if(t.id===id)return t;return null}
+function pgChalName(c){const t=pgTpl(c.t);return t?t.n:'Bounty'}
+function pgDistS(v){v=+v||0;return v>=1000?String(+(v/1000).toFixed(v%1000?1:0))+' km':Math.round(v)+' m'}
+function pgChalDesc(c){const t=pgTpl(c.t);if(!t)return'';return t.d.replace('{n}',t.u==='m'?pgDistS(c.n):String(c.n))}
+function pgChalProg(c){return c.team?(+c.p||0):(+(PG.W&&PG.W.cp[c.id])||0)}
+function pgPickItem(k){const L=(PG_POOL[k]||[]).filter(e=>ITEMS[e[0]]);return L.length?L[Math.floor(Math.random()*L.length)].slice():null}
+function pgReward(k,t){const R={};const tr=t.tr||'survivor';
+  if(k==='d'){R.scrap=pgRI(5,9)*5;R.xp=[tr,pgRI(6,12)*10];if(Math.random()<.4)R.it=pgPickItem('d')}
+  else if(k==='m'){R.scrap=pgRI(12,20)*5;R.xp=[tr,pgRI(15,25)*10];R.it=pgPickItem('m')}
+  else{R.scrap=pgRI(30,50)*5;R.xp=[tr,400];R.bp=1;R.it=pgPickItem('w')}return R}
+function pgDayStart(t){const L=(S&&S.dayLen)||600;return Math.floor(t/L)*L}
+function pgMakeChal(k){const B=PG.B;const used=new Set(B.list.map(c=>c.t));const rec=new Set(B.recent||[]);
+  let C=PG_TPL.filter(t=>t.k===k&&!used.has(t.id)&&(!t.req||(()=>{try{return !!t.req()}catch(e){return false}})()));if(!C.length)return null;
+  const fresh=C.filter(t=>!rec.has(t.id));if(fresh.length)C=fresh;
+  if(k==='w'&&NET.role){const tm=C.filter(t=>t.team);if(tm.length)C=tm}
+  const t=C[Math.floor(Math.random()*C.length)];const st=t.step||1;let n=t.r[0]+Math.floor(Math.random()*((t.r[1]-t.r[0])/st+1))*st;n=Math.max(1,Math.min(t.r[1],n));
+  const L=(S&&S.dayLen)||600,now=S.time;let exp=pgDayStart(now)+L*(k==='w'?7:k==='m'?2:1);if(k==='d'&&exp-now<L*.5)exp+=L;if(k==='m'&&exp-now<L*1.5)exp+=L;
+  B.recent=(B.recent||[]).concat(t.id).slice(-8);
+  return{id:'c'+(B.seq++),t:t.id,k,n,team:t.team?1:0,rw:pgReward(k,t),exp,p:0,done:0,at:now}}
+function pgBoardTick(){if(NET.role==='client'){if(!PG.bGot){PG.bReqT-=1;if(PG.bReqT<=0){PG.bReqT=8;hostSend({k:'pg_req'})}}pgBoardCheckDone();return}
+  if(typeof SAV!=='undefined'&&SAV&&!SAV.ready)return;const B=PG.B;let ch=false,posted=0;const n0=B.list.length;
+  B.list=B.list.filter(c=>{if(S.time>=c.exp){ch=true;return false}return true});
+  const need={d:3,m:1,w:1};for(const c of B.list)if(need[c.k]!==undefined)need[c.k]--;
+  for(const k of['d','m','w'])while(need[k]>0){const c=pgMakeChal(k);if(!c)break;B.list.push(c);need[k]--;ch=true;posted++}
+  if(ch){B.ver=(B.ver|0)+1;PG.bDirty=true;pgPruneCp();PG.uiT=0;PG.goalsC=null;if(posted&&n0>0&&performance.now()-PG.bMsgT>20000){PG.bMsgT=performance.now();try{if(typeof hudToast==='function')hudToast('New bounties posted on the boards','quest')}catch(e){}}}
+  if(PG.bDirty&&NET.role==='host'){PG.bDirty=false;netBroadcast({k:'pg_b',b:pgBoardOut()})}else if(!NET.role)PG.bDirty=false;pgBoardCheckDone()}
+function pgBoardOut(){const B=PG.B;return{v:1,ver:B.ver|0,list:B.list.map(c=>({id:c.id,t:c.t,k:c.k,n:c.n,team:c.team,rw:c.rw,exp:c.exp,p:Math.floor((+c.p||0)*10)/10,done:c.done?1:0,at:c.at}))}}
+function pgSanChal(c){if(!c||typeof c!=='object'||typeof c.id!=='string'||!pgTpl(c.t)||!PG_KN[c.k])return null;const rw={};const r=c.rw||{};
+  if(isFinite(r.scrap))rw.scrap=Math.max(0,Math.min(500,r.scrap|0));if(Array.isArray(r.xp)&&typeof r.xp[0]==='string')rw.xp=[r.xp[0].slice(0,12),Math.max(0,Math.min(800,+r.xp[1]||0))];
+  if(Array.isArray(r.it)&&ITEMS[r.it[0]])rw.it=[r.it[0],Math.max(1,Math.min(50,r.it[1]|0))];if(r.bp)rw.bp=1;
+  return{id:c.id.slice(0,12),t:c.t,k:c.k,n:Math.max(1,+c.n||1),team:c.team?1:0,rw,exp:+c.exp||0,p:+c.p||0,done:c.done?1:0,at:+c.at||0}}
+function pgBoardIn(b){if(!b||!Array.isArray(b.list))return;const L=[];for(const c of b.list.slice(0,8)){const s=pgSanChal(c);if(s)L.push(s)}PG.B.list=L;PG.B.ver=b.ver|0;PG.bGot=true;pgPruneCp();PG.uiT=0;PG.goalsC=null;pgBoardCheckDone()}
+function pgPruneCp(){const W=PG.W;if(!W)return;const ids=new Set(PG.B.list.map(c=>c.id));for(const id in W.cp)if(!ids.has(id))delete W.cp[id]}
+function pgChalEv(type,d){const B=PG.B;if(!B||!B.list.length)return;for(const c of B.list){const t=pgTpl(c.t);if(!t||t.ev!==type)continue;if(t.f){let ok=false;try{ok=!!t.f(d)}catch(e){ok=false}if(!ok)continue}
+  let a=1;if(t.a){try{a=+t.a(d)||0}catch(e){a=0}}if(!(a>0))continue;
+  if(c.team){if(c.done)continue;if(NET.role==='client'){PG.teamQ[c.id]=(PG.teamQ[c.id]||0)+a;c.p=Math.min(c.n,(+c.p||0)+a)}else pgTeamAdd(c.id,a)}
+  else{const W=PG.W;if(W.got[c.id])continue;const before=+W.cp[c.id]||0,now=Math.min(c.n,before+a);W.cp[c.id]=now;
+    if(now>=c.n)pgChalDone(c);else if(c.n>=6&&before<c.n/2&&now>=c.n/2)try{feedMsg('Bounty "'+pgChalName(c)+'": '+Math.floor(now)+' / '+c.n)}catch(e){}}}}
+function pgTeamAdd(id,a){const c=PG.B.list.find(q=>q.id===id);if(!c||!c.team||c.done)return;const tp=pgTpl(c.t);a=Math.max(0,Math.min(tp&&tp.u==='m'?3000:600,+a||0));if(!(a>0))return;c.p=Math.min(c.n,(+c.p||0)+a);if(c.p>=c.n)c.done=1;PG.bDirty=true;PG.uiT=0;
+  if(NET.role==='host'&&performance.now()-PG.bSendT>900){PG.bSendT=performance.now();PG.bDirty=false;netBroadcast({k:'pg_b',b:pgBoardOut()})}pgBoardCheckDone()}
+function pgTeamFlush(){if(NET.role!=='client')return;for(const id in PG.teamQ){const n=PG.teamQ[id];delete PG.teamQ[id];if(n>0)hostSend({k:'pg_tc',id,n:Math.round(n*10)/10})}}
+function pgBoardCheckDone(){const W=PG.W;if(!W)return;for(const c of PG.B.list)if(c.team&&c.done&&!W.got[c.id])pgChalDone(c)}
+function pgChalDone(c){const W=PG.W;if(W.got[c.id])return;W.got[c.id]=1;W.ready.push({id:c.id,t:c.t,k:c.k,n:c.n,team:c.team?1:0,rw:c.rw});if(W.ready.length>12)W.ready.splice(0,W.ready.length-12);
+  pgSfx('bounty');try{if(typeof hudToast==='function')hudToast('Bounty complete: '+pgChalName(c)+' · collect the reward at a bounty board','good');else feedMsg('Bounty complete: '+pgChalName(c))}catch(e){}
+  PG.uiT=0;PG.goalsC=null;PG.mk=false}
+function pgRewardText(R){const o=[];if(!R)return'';if(R.scrap)o.push(R.scrap+' scrap');if(R.xp)o.push(R.xp[1]+' '+(R.xp[0]==='power'?'Power':R.xp[0]==='agility'?'Agility':'Survivor')+' XP');
+  if(R.it&&ITEMS[R.it[0]])o.push((R.it[1]>1?R.it[1]+'× ':'')+ITEMS[R.it[0]].n);if(R.bp)o.push('a blueprint');return o.join(' · ')}
+function pgCollect(i){const W=PG.W;const r=W&&W.ready[i];if(!r)return false;if(!pgAtBoard()){pgSfx('deny');try{if(typeof hudToast==='function')hudToast('Collect bounty rewards at a bounty board','warn')}catch(e){}return false}
+  const R=r.rw||{};W.ready.splice(i,1);
+  try{if(R.scrap&&ITEMS.scrap)gain('scrap',R.scrap)}catch(e){}
+  try{if(R.xp&&R.xp[1]>0){if(typeof skAddXP==='function')skAddXP(R.xp[0],R.xp[1],'Bounty');else if(typeof gainXP==='function')gainXP(R.xp[0],R.xp[1],'Bounty')}}catch(e){}
+  try{if(R.it&&ITEMS[R.it[0]])gain(R.it[0],R.it[1]|0||1)}catch(e){}
+  if(R.bp){let ok=false;try{if(typeof BPX!=='undefined'&&BPX&&typeof BPX.list==='function'&&typeof BPX.learn==='function'){const L=BPX.list().filter(b=>!b.known);if(L.length){const b=L[Math.floor(Math.random()*L.length)];ok=!!BPX.learn(b.id,'bounty');if(ok)feedMsg('Blueprint learned: '+b.name)}}}catch(e){}
+    if(!ok)try{gain('scrap',60)}catch(e){}}
+  pgAdd('bounties',1);if(r.k==='w')pgAdd('bounty_w',1);if(r.team&&NET.role)pgUnlock('team_bounty');pgSfx('collect');PG.uiT=0;PG.goalsC=null;PG.mk=false;pgSaveA();
+  try{if(typeof hudToast==='function')hudToast('Bounty reward: '+pgRewardText(R),'good')}catch(e){}return true}
+
+/* ---------------- bounty boards in the world ---------------- */
+function pgBoardGeo(){if(PG.geo)return PG.geo;const D='#4a3220',W='#6e4c2c',L='#8b6a45';
+  PG.geo=buildGeo([{g:new THREE.BoxGeometry(.14,2.7,.14),c:D,p:[-1.06,1.35,0]},{g:new THREE.BoxGeometry(.14,2.7,.14),c:D,p:[1.06,1.35,0]},
+    {g:new THREE.BoxGeometry(2.0,1.32,.07),c:L,p:[0,1.66,-.02]},{g:new THREE.BoxGeometry(2.2,.1,.13),c:W,p:[0,2.37,0]},{g:new THREE.BoxGeometry(2.2,.1,.13),c:W,p:[0,.96,0]},
+    {g:new THREE.BoxGeometry(2.56,.06,.74),c:'#5b3b23',p:[0,2.72,.06],r:[.24,0,0]},{g:new THREE.BoxGeometry(2.56,.05,.06),c:'#3b2716',p:[0,2.62,.42]},
+    {g:new THREE.BoxGeometry(.46,.05,.3),c:D,p:[0,.92,.17]},{g:new THREE.BoxGeometry(.2,.16,.14),c:'#7a6a3a',p:[.14,1.0,.18]},{g:new THREE.BoxGeometry(.08,.05,.08),c:'#c8b060',p:[-.12,.97,.18]},
+    {g:new THREE.BoxGeometry(.22,.06,.22),c:'#3a2a1a',p:[-1.06,.03,0]},{g:new THREE.BoxGeometry(.22,.06,.22),c:'#3a2a1a',p:[1.06,.03,0]}]);return PG.geo}
+function pgBoardTex(){if(PG.tex)return PG.tex;PG.tex=canvasTex(512,(g,s)=>{g.clearRect(0,0,s,s);
+    // header plank
+    g.fillStyle='#2b1d12';g.fillRect(40,8,432,74);g.fillStyle='#e8c46a';g.font='bold 54px Roboto Condensed,Arial';g.textAlign='center';g.fillText('BOUNTIES',256,66);
+    const notes=[[44,104,128,150,-3,'#e9dfc6'],[192,96,128,168,2,'#efe4c8'],[340,108,128,146,-1.5,'#e2d6b8'],[60,282,170,150,1.5,'#ece2cb'],[262,290,200,140,-2,'#e6dbc0']];
+    for(const [x,y,w,h,r,c] of notes){g.save();g.translate(x+w/2,y+h/2);g.rotate(r*Math.PI/180);g.fillStyle='rgba(0,0,0,.25)';g.fillRect(-w/2+4,-h/2+5,w,h);g.fillStyle=c;g.fillRect(-w/2,-h/2,w,h);
+      g.fillStyle='#3a3226';g.font='bold 15px Roboto Condensed,Arial';g.textAlign='left';g.fillText(['WANTED','JOB','REWARD','NOTICE','HELP'][Math.abs(x+y)%5],-w/2+10,-h/2+24);
+      g.strokeStyle='rgba(58,50,38,.55)';g.lineWidth=3;for(let i=0;i<4;i++){g.beginPath();g.moveTo(-w/2+10,-h/2+44+i*20);g.lineTo(w/2-10-((i*37+x)%40),-h/2+44+i*20);g.stroke()}
+      g.fillStyle='#b8402e';g.beginPath();g.arc(0,-h/2+8,6,0,7);g.fill();g.restore()}
+    g.fillStyle='#d9b23a';g.font='bold 22px Roboto Condensed,Arial';g.textAlign='center';g.fillText('PRESS E',256,470)});return PG.tex}
+function pgBoardMesh(){const g=new THREE.Group();const body=new THREE.Mesh(pgBoardGeo(),MAT.vc);body.castShadow=true;body.receiveShadow=true;g.add(body);
+  if(!PG.mat)PG.mat=new THREE.MeshStandardMaterial({map:pgBoardTex(),transparent:true,alphaTest:.05,roughness:.95});
+  const pl=new THREE.Mesh(PG.pgPlane||(PG.pgPlane=new THREE.PlaneGeometry(1.94,1.94)),PG.mat);pl.position.set(0,1.62,.02);pl.scale.set(1,.68,1);g.add(pl);return g}
+function pgSiteOK(x,z,y,ry,avoid){const ca=Math.abs(Math.cos(ry))>.5;const hw=ca?1.25:.3,hd=ca?.3:1.25;
+  for(const [ox,oz] of[[-hw,-hd],[hw,-hd],[-hw,hd],[hw,hd],[0,0]]){const h=typeof supportH==='function'?supportH(x+ox,z+oz,y+1.2,.2):groundH(x+ox,z+oz);if(!isFinite(h)||Math.abs(h-y)>.45)return false}
+  try{for(const b of nearBoxes(x,z,3))if(b.maxx>x-hw-.15&&b.minx<x+hw+.15&&b.maxz>z-hd-.15&&b.minz<z+hd+.15&&b.maxy>y+.15&&b.miny<y+2.6)return false}catch(e){}
+  for(const a of avoid)if(Math.hypot(a.x-x,a.z-z)<(a.r||1.6))return false;return true}
+function pgFindSite(cx,cz,y0,rMin,rMax,avoid,face){for(let r=rMin;r<=rMax;r+=1.2)for(let k=0;k<16;k++){const ang=k/16*Math.PI*2+r*.37;const x=cx+Math.sin(ang)*r,z=cz+Math.cos(ang)*r;
+    // face the zone centre, snapped to a cardinal direction so the collision box stays tight
+    const fx=(face?face.x:cx)-x,fz=(face?face.z:cz)-z;const ry=Math.abs(fx)>Math.abs(fz)?(fx>0?Math.PI/2:-Math.PI/2):(fz>0?0:Math.PI);
+    const y=typeof supportH==='function'?supportH(x,z,y0+1.5,.2):groundH(x,z);if(!isFinite(y)||Math.abs(y-y0)>1.2)continue;if(pgSiteOK(x,z,y,ry,avoid))return{x,z,y,ry}}return null}
+function pgSites(){const L=[];
+  try{if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready){const s=pgSiteOK(CAMP.x+3,CAMP.z+6.5,CAMP.y,Math.PI,[])?{x:CAMP.x+3,z:CAMP.z+6.5,y:CAMP.y,ry:Math.PI}:pgFindSite(CAMP.x,CAMP.z,CAMP.y,5,14,[{x:CAMP.x-7,z:CAMP.z+1,r:2.5}],null);
+    if(s)L.push(Object.assign({id:'camp',zone:null,name:CAMP.name||'Haven Camp'},s))}}catch(e){pgErr('site camp',e)}
+  try{if(typeof SY_ZONES!=='undefined'&&Array.isArray(SY_ZONES))for(const Z of SY_ZONES){if(!Z||!Z.id)continue;const av=[];const add=(o,r)=>{if(o&&isFinite(o.x)&&isFinite(o.z))av.push({x:o.x,z:o.z,r:r||1.8})};
+      add(Z.bed,2);add(Z.stash,1.8);add(Z.gen,1.8);add(Z.radio,1.8);add(Z.canopy,3);if(Array.isArray(Z.lamps))for(const l of Z.lamps)add(l,1.4);if(Z.npcs)for(const k in Z.npcs)add(Z.npcs[k],1.8);
+      const c=Z.c||Z;const y0=isFinite(Z.y)?Z.y:groundH(c.x,c.z);const s=pgFindSite(c.x,c.z,y0,3.2,Math.max(6,Math.min(14,(Z.r||12)-3)),av,c);
+      if(s)L.push(Object.assign({id:'z_'+Z.id,zone:Z,name:Z.n||'Safe zone'},s))}}catch(e){pgErr('site zones',e)}
+  return L}
+function pgBoardsBuild(){if(PG.sitesOK)return;if(typeof CAMP!=='undefined'&&CAMP&&!CAMP.ready)return;let L;try{L=pgSites()}catch(e){pgErr('sites',e);L=[]}PG.sitesOK=true;
+  for(const s of L){try{const m=pgBoardMesh();m.position.set(s.x,s.y,s.z);m.rotation.y=s.ry;m.visible=false;scene.add(m);const ca=Math.abs(Math.cos(s.ry))>.5;const hw=ca?1.15:.12,hd=ca?.12:1.15;
+      s.mesh=m;s.box={minx:s.x-hw,maxx:s.x+hw,minz:s.z-hd,maxz:s.z+hd,miny:s.y,maxy:s.y+2.75,mon:1,pgb:1};s.on=false;PG.boards.push(s)}catch(e){pgErr('board mesh',e)}}}
+function pgBoardOn(b){if(!b.zone)return typeof CAMP!=='undefined'&&CAMP&&!!CAMP.ready;try{return !!(typeof SY!=='undefined'&&SY&&SY.st&&SY.st.zn&&SY.st.zn[b.zone.id])}catch(e){return false}}
+function pgBoardsTick(){if(!PG.sitesOK)pgBoardsBuild();for(const b of PG.boards){const on=pgBoardOn(b);if(on!==b.on){b.on=on;b.mesh.visible=on}const i=boxes.indexOf(b.box);if(on&&i<0)boxes.push(b.box);else if(!on&&i>=0)boxes.splice(i,1)}}
+function pgAtBoard(){if(!P||!P.alive)return null;let best=null,bd=7;for(const b of PG.boards){if(!b.on)continue;const d=Math.hypot(b.x-P.x,b.z-P.z);if(d<bd&&Math.abs(b.y-P.y)<3.5){bd=d;best=b}}return best}
+function pgNearestBoard(){let best=null,bd=1e9;if(!P)return null;for(const b of PG.boards){if(!b.on)continue;const d=Math.hypot(b.x-P.x,b.z-P.z);if(d<bd){bd=d;best=b}}return best}
+function pgMarkTick(){const W=PG.W;if(!W)return;const want=W.ready.length>0;const b=want?pgNearestBoard():null;const key=b?b.id:'';
+  if(key===PG.mkKey)return;PG.mkKey=key;try{if(typeof hudMarkerRemove==='function')hudMarkerRemove('pg_reward');if(b&&typeof hudMarker==='function')hudMarker('pg_reward',{x:b.x,z:b.z,label:'Bounty reward',color:'#f2c94c',icon:'wp'})}catch(e){}}
+onHook('newGame',()=>{try{for(const b of PG.boards){b.on=false;if(b.mesh)b.mesh.visible=false}PG.mkKey=null}catch(e){}});
+AIM_EXT.push((o,d,maxT,consider)=>{for(const b of PG.boards){if(!b.on)continue;if(Math.abs(b.x-o.x)>maxT+3||Math.abs(b.z-o.z)>maxT+3)continue;consider(rayBox(o,d,b.box,maxT),{kind:'pg_board',e:b})}});
+INTERACT_EXT.push(a=>a&&a.kind==='pg_board'?{kind:'pg_board',e:a.e}:null);
+HIT_EXT.pg_board=a=>{try{sfx('thud',.4);if(a.point)burst(a.point,CHIP.build,5,1.5,1.2)}catch(e){}return true};
+PROMPTS.pg_board='Read the bounty board';
+INTERACT_DO.pg_board=t=>{pgOpen('bnt')};
+INFO.pg_board={k:'Safe zone',t:'Bounty Board',d:'Jobs posted at dawn: three daily bounties, a two-day job and a weekly team bounty. Press E to read them and to collect finished rewards.',
+ rows:[['Rewards','Scrap, XP, blueprints and rare gear'],['Refresh','Dailies at dawn · the weekly every 7 days']],g:'progress'};
+onHook('bigmap',(g,s)=>{try{for(const b of PG.boards){if(!b.on)continue;const x=b.x*s,y=b.z*s;g.fillStyle='#f2c94c';g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.rect(x-4.5,y-4.5,9,9);g.fill();g.stroke();g.fillStyle='#3a2a14';g.fillRect(x-2.5,y-1.5,5,1);g.fillRect(x-2.5,y+.8,5,1)}}catch(e){}});
+onHook('minimap',(m,s)=>{try{for(const b of PG.boards){if(!b.on)continue;if(P&&Math.abs(b.x-P.x)>170&&Math.abs(b.z-P.z)>170)continue;m.fillStyle='#f2c94c';m.strokeStyle='rgba(0,0,0,.8)';m.lineWidth=.6;const r=2.6;m.beginPath();m.moveTo(b.x*s,b.z*s-r);m.lineTo(b.x*s+r,b.z*s);m.lineTo(b.x*s,b.z*s+r);m.lineTo(b.x*s-r,b.z*s);m.closePath();m.fill();m.stroke()}}catch(e){}});
+
+/* ---------------- saves and sync ---------------- */
+onHook('newGame',()=>{try{PG.ready=false;pgEnsure();PG.W=pgNewW();PG.B=pgNewB();PG.teamQ={};PG.bGot=false;PG.bReqT=1.5;PG.bDirty=false;PG.baseInit=false;PG.baseN=0;PG.pwVer=-1;PG.circ=0;
+  PG.decInit=false;PG.endSeen='';PG.endFromJoin=NET.role==='client';PG.t0=performance.now();PG.rankN=-1;PG.nt={on:false,t0:0,died:false};PG.red={on:false,kills:0};PG.slowT=0;PG.slow2=0;PG.mkKey=null;PG.goalsC=null;
+  PGM.ok=false;PGM.act=null;PGM.side=0;for(const k in PGM.acc)PGM.acc[k]=0;for(const k in PGM.pk)PGM.pk[k]=0;
+  for(const b of PG.boards){const i=boxes.indexOf(b.box);if(i>=0)boxes.splice(i,1)}
+  PG.ready=true}catch(e){pgErr('newGame',e)}});
+onHook('saveChar',ch=>{try{if(!PG.W||!ch||!ch.ext)return;const W=PG.W;
+  ch.ext.prog={v:1,st:pgRound(W.st),ach:Object.assign({},W.ach,PG.A?PG.A.ach:{}),vis:Object.assign({},W.vis),cp:pgRound(W.cp),got:W.got,ready:W.ready.slice(0,12),life0:+W.life0||0,decN:W.decN,wN:W.wN|0};
+  if(PG.dirtyA)pgSaveA()}catch(e){pgErr('saveChar',e)}});
+function pgRound(o){const r={};for(const k in o){const v=o[k];if(typeof v==='number'&&isFinite(v))r[k]=Number.isInteger(v)?v:Math.round(v*10)/10}return r}
+onHook('loadChar',ch=>{try{pgEnsure();const x=ch&&ch.ext&&ch.ext.prog;if(!x||typeof x!=='object')return;const W=PG.W;const num=o=>{const r={};if(o&&typeof o==='object')for(const k in o){const v=+o[k];if(isFinite(v)&&v>=0)r[k]=v}return r};
+  W.st=num(x.st);W.cp=num(x.cp);W.vis=x.vis&&typeof x.vis==='object'?Object.assign({},x.vis):{};W.got=x.got&&typeof x.got==='object'?Object.assign({},x.got):{};
+  W.ready=Array.isArray(x.ready)?x.ready.filter(r=>r&&typeof r.id==='string'&&pgTpl(r.t)).slice(0,12):[];if(isFinite(x.life0))W.life0=+x.life0;W.decN=isFinite(x.decN)?+x.decN:null;W.wN=x.wN|0;
+  // medals earned in this world on another browser come back with the character (union)
+  if(x.ach&&typeof x.ach==='object'&&PG.A){let n=0;for(const id in x.ach)if(PG_BY[id]&&!PG.A.ach[id]){PG.A.ach[id]=+x.ach[id]>1e12?+x.ach[id]:Date.now();n++}if(n){PG.dirtyA=true}}
+  W.ach=Object.assign({},x.ach||{})}catch(e){pgErr('loadChar',e)}});
+onHook('saveState',w=>{try{if(!PG.B||NET.role==='client')return;w.ext.prog={v:1,seq:PG.B.seq|0,ver:PG.B.ver|0,recent:(PG.B.recent||[]).slice(-8),list:pgBoardOut().list}}catch(e){pgErr('saveState',e)}});
+onHook('loadState',w=>{try{const x=w&&w.ext&&w.ext.prog;if(!x||!Array.isArray(x.list))return;pgEnsure();const B=PG.B;B.seq=Math.max(1,x.seq|0);B.ver=x.ver|0;B.recent=Array.isArray(x.recent)?x.recent.filter(s=>typeof s==='string').slice(-8):[];
+  B.list=[];for(const c of x.list){const s=pgSanChal(c);if(s)B.list.push(s)}}catch(e){pgErr('loadState',e)}});
+onHook('netMsg',m=>{if(!m||typeof m.k!=='string'||m.k.length<4||m.k.charCodeAt(0)!==112||m.k.slice(0,3)!=='pg_')return;try{
+  if(m.k==='pg_b'){if(NET.role==='client')pgBoardIn(m.b)}
+  else if(m.k==='pg_req'){if(NET.role==='host'&&m.from)sendTo(m.from,{k:'pg_b',b:pgBoardOut()})}
+  else if(m.k==='pg_tc'){if(NET.role==='host'&&typeof m.id==='string')pgTeamAdd(m.id,+m.n||0)}
+  else if(m.k==='pg_k'){if(NET.role==='client'&&!pgQuiet())pgEv('kill',{cat:['infected','human','animal','other'].includes(m.c)?m.c:'other',kind:String(m.kd||'').slice(0,16),head:!!m.h,melee:!!m.m,elite:!!m.e})}}catch(e){pgErr('net',e)}});
+try{addEventListener('beforeunload',()=>{if(PG.dirtyA)pgSaveA()})}catch(e){}
+try{document.addEventListener('visibilitychange',()=>{if(document.hidden&&PG.dirtyA)pgSaveA()})}catch(e){}
+
+/* ---------------- audio: short synthesized fanfares ---------------- */
+function pgSfx(type){try{if(muted||typeof ac!=='function'||!ac())return;if(AC.state==='suspended')AC.resume();const t=AC.currentTime+.02;let d;
+  switch(type){
+   case 'g':d=bus(null,.5,.8);[392,523.3,659.3,784,1046.5].forEach((f,i)=>{tn(t+i*.11,'triangle',f,f*1.002,.26,.008,.7+i*.12,d);tn(t+i*.11,'sine',f*2,f*2.003,.06,.006,.5,d)});
+     tn(t+.56,'sine',1568,1570,.1,.01,1.4,d);tn(t+.56,'triangle',784,786,.12,.02,1.6,d);tn(t,'sine',98,49,.35,.01,1.1,d);nz(t+.5,1.6,'highpass',6000,.7,.05,.05,1.5,d);break;
+   case 's':d=bus(null,.45,.6);[523.3,659.3,987.8].forEach((f,i)=>{tn(t+i*.09,'triangle',f,f,.24,.006,.6+i*.1,d);tn(t+i*.09,'sine',f*2,f*2,.05,.005,.4,d)});nz(t+.3,1,'highpass',5600,.7,.045,.04,1,d);break;
+   case 'b':d=bus(null,.4,.45);tn(t,'triangle',659.3,660,.22,.006,.45,d);tn(t+.1,'triangle',987.8,989,.22,.006,.7,d);tn(t+.1,'sine',1975,1977,.045,.004,.4,d);break;
+   case 'rank':d=bus(null,.45,.7);[261.6,392,523.3,659.3].forEach((f,i)=>tn(t+i*.07,'sawtooth',f,f,.05,.01,.9,bp(d,1800,.7,'lowpass')));tn(t+.3,'triangle',1046.5,1048,.18,.01,1.2,d);break;
+   case 'bounty':d=bus(null,.38,.4);tn(t,'sine',880,882,.2,.005,.25,d);tn(t+.08,'sine',1318.5,1320,.2,.005,.45,d);break;
+   case 'collect':d=bus(null,.42,.4);for(let i=0;i<5;i++)tn(t+i*.05,'triangle',1200+i*180,1210+i*180,.1,.004,.18,d);tn(t,'sine',196,98,.25,.01,.4,d);break;
+   case 'deny':d=bus(null,.28,0);tn(t,'square',150,130,.14,.004,.1,bp(d,700,1.5));break;
+   case 'tick':d=bus(null,.16,.1);tn(t,'sine',1400,1380,.12,.003,.06,d);break}}catch(e){}}
+
+/* ---------------- medals, toasts ---------------- */
+function pgMedal(ic,tier,locked,hidden,sz){const T=PG_TIER[tier]||PG_TIER.b;const c=locked?'#55595e':T.c,dk=locked?'#25272a':T.d;const glyph=PG_IC[hidden&&locked?'q':ic]||PG_IC.q;
+  const nt=tier==='g'?12:tier==='s'?8:0;let ticks='';for(let i=0;i<nt;i++){const a=i/nt*Math.PI*2,x1=32+Math.sin(a)*29.5,y1=32-Math.cos(a)*29.5,x2=32+Math.sin(a)*31.5,y2=32-Math.cos(a)*31.5;ticks+=`M${x1.toFixed(1)} ${y1.toFixed(1)}L${x2.toFixed(1)} ${y2.toFixed(1)}`}
+  return `<svg class="pgMd${locked?' lk':''}" width="${sz}" height="${sz}" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="28" fill="${dk}"/><circle cx="32" cy="32" r="28" fill="none" stroke="${c}" stroke-width="2.6"/>`+
+   (ticks?`<path d="${ticks}" stroke="${c}" stroke-width="2" stroke-linecap="round"/>`:'')+`<circle cx="32" cy="32" r="22.5" fill="#101214" stroke="${c}" stroke-opacity=".5" stroke-width="1.1"/>`+
+   `<path d="M15 22a19 19 0 0 1 22-11" stroke="#fff" stroke-opacity="${locked?.06:.22}" stroke-width="2" fill="none" stroke-linecap="round"/>`+
+   `<g transform="translate(17.6 17.6) scale(1.2)" fill="none" stroke="${locked?'#777b80':c}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${glyph}"/></g></svg>`}
+function pgIcon(ic,cls){return `<svg class="${cls||''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${PG_IC[ic]||PG_IC.q}"/></svg>`}
+function pgToast(o){PG.toastQ.push(o);if(PG.toastQ.length>8)PG.toastQ.shift()}
+function pgToastTick(){const now=performance.now();if(PG.toastEnd){if(now<PG.toastEnd)return;const el=PG.toastEl;if(el&&el.cur){const c=el.cur;el.cur=null;c.classList.add('out');setTimeout(()=>{try{c.remove()}catch(e){}},520)}PG.toastEnd=0;PG.toastGap=now+380;return}
+  if(!PG.toastQ.length||now<(PG.toastGap||0))return;if(typeof PHM!=='undefined'&&PHM&&PHM.on)return;try{if(typeof CINE!=='undefined'&&CINE&&CINE.C&&CINE.C.on)return}catch(e){}
+  pgCss();let root=PG.toastEl;if(!root||!root.isConnected){root=document.createElement('div');root.id='pgToasts';document.body.appendChild(root);PG.toastEl=root}
+  const o=PG.toastQ.shift();const el=document.createElement('div');let tier='b',hold=4200;
+  if(o.kind==='ach'){const a=o.a,T=PG_TIER[a.t]||PG_TIER.b;tier=a.t;hold=a.t==='g'?7000:a.t==='s'?5400:4200;
+    el.className='pgT t-'+a.t;el.style.setProperty('--tc',T.c);el.innerHTML=`<div class="md">${pgMedal(a.ic,a.t,false,false,a.t==='g'?76:a.t==='s'?62:50)}</div><div class="tx"><div class="k">${T.n.toUpperCase()} MEDAL${a.h?' · SECRET':''}</div><div class="n">${pgEsc(a.n)}</div><div class="d">${pgEsc(a.d)}</div></div>${pgFlash()?'':'<i class="sh"></i>'}`;pgSfx(a.t)}
+  else if(o.kind==='rank'){tier='s';hold=5200;el.className='pgT t-r';el.style.setProperty('--tc','#7fd0ff');el.innerHTML=`<div class="md">${pgRankSvg(o.r.n,58)}</div><div class="tx"><div class="k">SURVIVOR RANK UP</div><div class="n">Rank ${o.r.n} · ${pgEsc(o.r.name)}</div><div class="d">${o.r.next?'Next: '+pgEsc(o.r.next)+' at '+o.r.hi+' renown':'The highest rank there is.'}</div></div>${pgFlash()?'':'<i class="sh"></i>'}`;pgSfx('rank')}
+  root.appendChild(el);root.cur=el;PG.toastEnd=now+hold;void tier}
+function pgFlash(){try{return typeof OPT!=='undefined'&&OPT&&typeof OPT.get==='function'&&!!OPT.get('reduceFlashes')}catch(e){return false}}
+function pgRankSvg(n,sz){const c='#7fd0ff';const k=Math.min(3,1+Math.floor((n-1)/4));let ch='';for(let i=0;i<k;i++){const y=40-i*9;ch+=`M18 ${y}l14-9 14 9`}
+  return `<svg width="${sz}" height="${sz}" viewBox="0 0 64 64" aria-hidden="true"><path d="M32 4l24 10v17c0 15-10 25-24 29C18 56 8 46 8 31V14z" fill="#0f1a22" stroke="${c}" stroke-width="2.4"/><path d="${ch}" fill="none" stroke="${c}" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="${c}" font-family="Roboto Condensed,Arial">${n}</text></svg>`}
+
+/* ---------------- what next? ---------------- */
+function pgDayP(){try{return typeof dayP==='function'?dayP():0}catch(e){return 0}}
+function pgInSafe(){try{return typeof safeZone==='function'&&safeZone(P.x,P.z)}catch(e){return false}}
+function pgBestChal(k){let best=null,bf=-1;for(const c of PG.B.list){if(c.k!==k)continue;if(!c.team&&PG.W.got[c.id])continue;if(c.team&&c.done)continue;const f=pgChalProg(c)/c.n;if(f>bf){bf=f;best=c}}return best}
+function pgAchProg(a){try{if(a.p){const r=a.p();return[+r[0]||0,+r[1]||1]}if(a.k)return[+(PG.A.st[a.k]||0),a.g]}catch(e){}return null}
+function pgClosestAch(tiers){let best=null,bf=-1;for(const a of PG_ACH){if(PG.A.ach[a.id]||a.h||tiers.indexOf(a.t)<0)continue;const pr=pgAchProg(a);if(!pr)continue;const f=pr[0]/pr[1];if(f>=1)continue;if(f>bf){bf=f;best=a}}return best}
+function pgGoalsCompute(){if(!S||!P||!PG.A)return[];const out=[];const W=PG.W;
+  const chalGoal=(c,scale,when)=>({scale,when,title:(c.team?'Team bounty: ':'Bounty: ')+pgChalName(c),text:pgChalDesc(c),prog:[Math.floor(pgChalProg(c)),c.n],icon:(pgTpl(c.t)||{}).ic||'board'});
+  // NOW
+  let g=null;
+  if(W.ready.length)g={title:'Collect your bounty reward',text:W.ready.length+' reward'+(W.ready.length>1?'s':'')+' waiting at a bounty board',icon:'gift'};
+  else if(P.hp<35)g={title:'Patch yourself up',text:'You are badly hurt. Heal before the next fight.',icon:'heart'};
+  else if(P.cal<90||P.hyd<60)g={title:P.hyd<60?'Find something to drink':'Find something to eat',text:'Keep your strength up: hunger and thirst drain your health.',icon:P.hyd<60?'drop':'meat'};
+  else if(pgDayP()>.55&&pgDayP()<.66&&!pgInSafe()&&!(typeof playerInside==='function'&&playerInside()))g={title:'Get to shelter',text:'Night is close, and the infected grow bolder in the dark.',icon:'moon'};
+  else{let pts=0;try{if(typeof sklPoints==='function')for(const t of['agility','power','survivor'])pts+=sklPoints(t)|0}catch(e){}
+    if(pts>0)g={title:'Spend your skill points',text:pts+' perk point'+(pts>1?'s':'')+' waiting in the Skills tab.',icon:'xp'};
+    else{const c=pgBestChal('d');if(c)g=chalGoal(c,'short','Now');
+      else if(!has('stone_hatchet')&&!has('stone_pickaxe'))g={title:'Make better tools',text:'A stone hatchet and pickaxe gather far faster than a rock.',icon:'wrench'};
+      else if(!(S.bags&&S.bags.length))g={title:'Place a sleeping bag',text:'Choose where you come back after you die.',icon:'house'}}}
+  if(!g){const d=pgDistricts().find(q=>!PG.A.vis[q.id]);g=d?{title:'Explore '+d.n,text:'You have not been there yet.',icon:'pin'}:{title:'Scavenge the towns',text:'Containers restock after a while.',icon:'gift'}}
+  out.push(Object.assign({scale:'short',when:'Now'},g));
+  // TODAY
+  g=null;let q=null;try{q=typeof HUD!=='undefined'&&HUD&&HUD.quest}catch(e){q=null}
+  if(q&&q.title)g={title:'Story: '+q.title,text:q.text||'Keep the story moving.',icon:'book'};
+  else if(!(cells&&cells.size))g={title:'Build a shelter',text:'A foundation, walls, a door and a roof keep the night out.',icon:'house'};
+  else{const c=pgBestChal('m');if(c)g=chalGoal(c,'medium','Today');
+    else if(!pgHasAch('base_stone'))g={title:'Upgrade your base to stone',text:'Twig and wood walls do not stop a raid.',icon:'stone'};
+    else if(typeof HRS!=='undefined'&&!pgHasAch('horse_tame'))g={title:'Tame a horse',text:'Wild herds graze on the island and the mainland pastures.',icon:'horse'};
+    else{const a=pgClosestAch(['b','s']);if(a){const pr=pgAchProg(a);g={title:'Medal: '+a.n,text:a.d,prog:pr?[Math.floor(pr[0]),pr[1]]:null,icon:a.ic}}}}
+  if(!g)g={title:'Survive the night',text:'Make it to dawn without dying.',icon:'moon'};
+  out.push(Object.assign({scale:'medium',when:'Today'},g));
+  // THIS WEEK
+  g=null;const wc=pgBestChal('w');let st2=null;try{st2=typeof STORY2!=='undefined'&&STORY2&&STORY2.st?STORY2.st():null}catch(e){}
+  if(wc)g=chalGoal(wc,'long','This week');
+  else if(typeof SY!=='undefined'&&SY&&SY.st&&!SY.st.fin&&!(st2&&st2.end))g={title:'Finish the Lamplight story',text:'Every choice changes who stands with you at the end.',icon:'lamp'};
+  else if(!pgHasAch('redmoon')&&typeof EV!=='undefined')g={title:'Survive a Red Moon',text:'Every third night the moon rises red and the infected swarm.',icon:'redmoon'};
+  else if(pgVisN()<pgDistricts().length)g={title:'See every town',text:'Visit every town and district on the island and the mainland.',prog:[pgVisN(),pgDistricts().length],icon:'compass'};
+  else{const a=pgClosestAch(['g']);if(a){const pr=pgAchProg(a);g={title:'Gold medal: '+a.n,text:a.d,prog:pr?[Math.floor(pr[0]),pr[1]]:null,icon:a.ic}}}
+  if(!g){const r=pgRank();g={title:r.next?'Reach Survivor Rank '+(r.n+1):'Stay Undying',text:r.next?'Earn medals and bounties: '+r.pts+' / '+r.hi+' renown.':'You have seen it all. Keep the lights on.',prog:r.next?[r.pts,r.hi]:null,icon:'rank'}}
+  out.push(Object.assign({scale:'long',when:'This week'},g));return out}
+function pgGoals(){const now=performance.now();if(!PG.goalsC||now-PG.goalsT>1500){try{PG.goalsC=pgGoalsCompute()}catch(e){pgErr('goals',e);PG.goalsC=[]}PG.goalsT=now}return PG.goalsC.map(g=>Object.assign({},g,{prog:g.prog?g.prog.slice():null}))}
+function pgGoalsHtml(compact){const G=pgGoals();if(!G.length)return'';return G.map(g=>`<div class="pgG s-${g.scale}"><div class="ic">${pgIcon(g.icon)}</div><div class="tx"><div class="w">${pgEsc(g.when.toUpperCase())}</div><div class="t">${pgEsc(g.title)}</div>${compact?'':`<div class="d">${pgEsc(g.text)}</div>`}${g.prog?`<div class="pb"><i style="width:${Math.min(100,g.prog[0]/Math.max(1,g.prog[1])*100).toFixed(0)}%"></i></div>`:''}</div></div>`).join('')}
+
+/* ---------------- formatting ---------------- */
+function pgFmt(v,f){v=+v||0;if(f==='dist')return v>=1000?(v/1000).toFixed(v>=10000?1:2)+' km':Math.floor(v)+' m';
+  if(f==='time'){const s=Math.floor(v);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s'}
+  if(f==='gtime'){const L=(S&&S.dayLen)||600;const d=Math.floor(v/L),h=Math.floor(v%L/L*24);return (d?d+'d ':'')+h+'h'}
+  if(f==='pct')return Math.round(v)+'%';return v>=10000?(v/1000).toFixed(1)+'k':String(Math.floor(v))}
+const PG_STATS=[
+ ['General',[['playT','Time played','time'],['lifeMax','Longest life (in-game)','gtime'],['nights','Nights survived'],['redmoons','Red Moons survived'],['deaths','Deaths'],['bounties','Bounties collected'],['coopT','Time with friends','time']]],
+ ['Travel',[['d_walk','Walked','dist'],['d_sprint','Sprinted','dist'],['d_drive','Driven','dist'],['d_fly','Flown and glided','dist'],['d_boat','By boat','dist'],['d_ride','Ridden','dist'],['d_swim','Swum','dist'],
+   ['d_roof','Across rooftops','dist'],['d_grap','On the grapnel','dist'],['d_zip','On ziplines','dist'],['districts','Towns and districts visited']]],
+ ['Combat',[['kills','Total kills'],['k_inf','Infected'],['k_shambler','Shamblers'],['k_runner','Runners'],['k_burster','Bursters'],['k_brute','Brutes'],['k_stalker','Night Stalkers'],
+   ['k_human','Hostile humans'],['k_raider','Cinder Dog raiders'],['k_animal','Animals hunted'],['k_head','Headshot kills'],['%hs','Headshot rate','pct'],['k_melee','Melee kills'],['k_elite','Elites defeated'],['nests','Nests cleared'],['raids','Raids repelled']]],
+ ['Building and crafting',[['crafted','Items crafted'],['gathered','Resources gathered'],['bases','Bases founded'],['pieces','Building pieces placed'],['upgrades','Upgrades'],['deployed','Deployables placed'],['bp','Blueprints learned'],['wires','Wires connected']]],
+ ['Activities',[['locks','Locks picked'],['crops','Crops harvested'],['fish','Fish caught'],['searched','Containers searched'],['choices','Story choices made'],['photos','Photos taken'],['recruits','Companions recruited'],
+   ['revives','Friends revived'],['revived','Revived by friends'],['downed','Times downed'],['pings','Pings'],['emotes','Emotes'],['discover','Locations discovered'],['climbs','Ledges climbed'],['vaults','Vaults'],['wallruns','Wall-runs'],['slides','Slides']]]];
+function pgStatVal(o,k){if(k==='%hs'){const n=(o.k_inf||0)+(o.k_human||0);return n?100*(o.k_head||0)/n:0}if(k==='districts'&&o===PG.W.st){let n=0;for(const id in PG.W.vis)n++;return n}return o[k]||0}
+
+/* ---------------- UI: the Progress tab ---------------- */
+function pgCss(){if(PG.css)return;PG.css=true;const st=document.createElement('style');st.id='pgCss';st.textContent=`
+#pgToasts{position:fixed;left:18px;top:45vh;z-index:41;pointer-events:none;display:flex;flex-direction:column;align-items:flex-start;font-family:"Roboto Condensed",Arial Narrow,Arial,sans-serif}
+.pgT{position:relative;overflow:hidden;display:flex;align-items:center;gap:14px;min-width:300px;max-width:560px;padding:9px 22px 9px 10px;color:#efebe3;background:linear-gradient(100deg,rgba(14,15,17,.95),rgba(24,22,18,.93));border:1px solid rgba(255,255,255,.1);border-left:3px solid var(--tc);box-shadow:0 12px 34px rgba(0,0,0,.55);animation:pgTin .55s cubic-bezier(.2,1.25,.4,1) both}
+.pgT.out{animation:pgTout .5s ease-in both}
+.pgT .md{flex:none;display:flex;animation:pgSpin .8s cubic-bezier(.2,1.2,.4,1) both}
+.pgT .k{font-size:11px;letter-spacing:.3em;color:var(--tc);font-weight:700}.pgT .n{font-size:20px;font-weight:700;letter-spacing:.04em;line-height:1.15}.pgT .d{font-size:13px;color:#b9b3a8;margin-top:1px}
+.pgT.t-s{min-width:350px;padding:11px 26px 11px 12px}.pgT.t-s .n{font-size:23px}
+.pgT.t-g{min-width:420px;padding:14px 30px 14px 14px;border:1px solid rgba(246,201,78,.55);border-left:4px solid var(--tc);background:radial-gradient(ellipse at 20% 50%,rgba(246,201,78,.16),transparent 60%),linear-gradient(100deg,rgba(18,16,10,.96),rgba(30,24,12,.94));box-shadow:0 0 46px rgba(246,190,60,.32),0 12px 34px rgba(0,0,0,.6)}
+.pgT.t-g .n{font-size:28px;color:#fff4d4;text-shadow:0 0 18px rgba(246,201,78,.45)}.pgT.t-g .k{font-size:12px}
+.pgT.t-r{min-width:360px}
+.pgT .sh{position:absolute;inset:0;background:linear-gradient(105deg,transparent 38%,rgba(255,255,255,.16) 50%,transparent 62%);transform:translateX(-110%);animation:pgShine 1.5s .4s ease-out forwards;pointer-events:none}
+@keyframes pgTin{from{opacity:0;transform:translateX(-46px) scale(.94)}}@keyframes pgTout{to{opacity:0;transform:translateX(-30px) scale(.97)}}@keyframes pgShine{to{transform:translateX(110%)}}
+@keyframes pgSpin{from{transform:perspective(200px) rotateY(160deg) scale(.55);opacity:0}}
+#pgPane{flex-direction:column;gap:12px!important;min-height:0;overflow:hidden}
+#pgPane .pgTop{display:flex;gap:18px;align-items:stretch;flex:none}
+#pgPane .pgRank{display:flex;gap:12px;align-items:center;padding:10px 16px 10px 10px;background:linear-gradient(90deg,rgba(127,208,255,.08),rgba(255,255,255,.02));border:1px solid rgba(127,208,255,.18);min-width:290px}
+#pgPane .pgRank .k{font-size:11px;letter-spacing:.26em;color:#7fd0ff;font-weight:700}#pgPane .pgRank .n{font-size:22px;font-weight:700;letter-spacing:.05em}
+#pgPane .pgRank .bar{height:5px;background:rgba(255,255,255,.08);margin:6px 0 4px;width:190px}#pgPane .pgRank .bar i{display:block;height:100%;background:linear-gradient(90deg,#3f8fc4,#9fe0ff)}
+#pgPane .pgRank .s{font-size:12px;color:var(--uiDim,#8f8b83)}
+#pgPane .pgSum{display:flex;flex-direction:column;justify-content:center;padding:0 6px;min-width:150px}
+#pgPane .pgSum b{font-size:30px;line-height:1}#pgPane .pgSum b small{font-size:15px;color:var(--uiDim,#8f8b83);font-weight:400}#pgPane .pgSum .l{font-size:11px;letter-spacing:.22em;color:var(--uiA,#f2a23a);font-weight:700;margin-bottom:4px}
+#pgPane .pgSum .m{display:flex;gap:10px;font-size:13px;margin-top:6px}#pgPane .pgSum .m span:before{content:'';display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--c);margin-right:5px;box-shadow:0 0 6px var(--c)}
+#pgPane .pgWN{flex:1;display:flex;gap:10px;min-width:0}
+.pgG{flex:1;min-width:0;display:flex;gap:10px;align-items:flex-start;padding:9px 12px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);border-top:2px solid var(--gc,#f2a23a)}
+.pgG.s-short{--gc:#9bd35a}.pgG.s-medium{--gc:#f2a23a}.pgG.s-long{--gc:#b48cff}
+.pgG .ic{flex:none;width:26px;height:26px;color:var(--gc)}.pgG .ic svg{width:26px;height:26px}
+.pgG .tx{min-width:0;flex:1}.pgG .w{font-size:10px;letter-spacing:.26em;color:var(--gc);font-weight:700}.pgG .t{font-size:15px;font-weight:700;line-height:1.2;color:#f0ece4}.pgG .d{font-size:12.5px;color:#a9a397;line-height:1.3;margin-top:2px}
+.pgG .pb{height:4px;background:rgba(255,255,255,.08);margin-top:6px}.pgG .pb i{display:block;height:100%;background:var(--gc)}
+#pgPane .pgSubs{display:flex;gap:4px;flex:none;border-bottom:1px solid rgba(255,255,255,.08)}
+#pgPane .pgSubs button{all:unset;cursor:pointer;padding:8px 16px 9px;font-weight:700;font-size:15px;letter-spacing:.14em;text-transform:uppercase;color:#85817a;position:relative}
+#pgPane .pgSubs button:hover{color:#dcd6cb}#pgPane .pgSubs button.on{color:#fff}#pgPane .pgSubs button.on:after{content:'';position:absolute;left:8px;right:8px;bottom:-1px;height:2px;background:var(--uiA,#f2a23a)}
+#pgPane .pgSubs em{font-style:normal;font-size:11px;color:var(--uiA,#f2a23a);margin-left:7px;letter-spacing:.04em}#pgPane .pgSubs kbd{margin-right:6px}
+#pgPane .pgBody{flex:1;min-height:0;display:flex;gap:16px}
+#pgPane .pgCats{flex:none;width:190px;overflow:auto;display:flex;flex-direction:column;gap:1px;padding-right:4px}
+#pgPane .pgCats button{all:unset;cursor:pointer;display:flex;justify-content:space-between;padding:6px 10px;font-size:14px;color:#bdb7ac;border-left:2px solid transparent}
+#pgPane .pgCats button:hover{background:rgba(255,255,255,.04);color:#fff}#pgPane .pgCats button.on{border-left-color:var(--uiA,#f2a23a);background:rgba(242,162,58,.08);color:#fff}
+#pgPane .pgCats em{font-style:normal;color:#77736c;font-size:12px}
+#pgPane .pgGrid{flex:1;min-width:0;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));align-content:start;gap:8px;padding-right:6px}
+.pgCard{display:flex;gap:12px;align-items:center;padding:9px 12px 9px 9px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);position:relative;transition:background .15s,border-color .15s}
+.pgCard:hover{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.14)}
+.pgCard.on{background:linear-gradient(90deg,color-mix(in srgb,var(--tc) 9%,transparent),rgba(255,255,255,.025));border-color:color-mix(in srgb,var(--tc) 32%,transparent)}
+.pgCard.on.t-g .pgMd{filter:drop-shadow(0 0 7px rgba(246,201,78,.55))}
+.pgCard .pgMd{flex:none}.pgCard .pgMd.lk{opacity:.85}
+.pgCard .cx{flex:1;min-width:0}.pgCard b{display:block;font-size:15.5px;letter-spacing:.02em;color:#f2eee6}.pgCard.lk b{color:#bdb8ae}
+.pgCard small{display:block;font-size:12.5px;color:#a19b90;line-height:1.3}
+.pgCard .pr{display:flex;align-items:center;gap:8px;margin-top:5px;font-size:11.5px;color:#8d887f}.pgCard .pr i{flex:1;height:4px;background:rgba(255,255,255,.08);display:block}.pgCard .pr i b{display:block;height:100%;background:var(--tc)}
+.pgCard .dt{font-size:11.5px;color:var(--tc);margin-top:4px;letter-spacing:.06em}
+.pgCard .tr{position:absolute;right:8px;top:6px;font-size:9.5px;letter-spacing:.2em;font-weight:700;color:var(--tc);opacity:.85}
+#pgPane .pgBn{flex:1;min-width:0;overflow:auto;padding-right:6px}
+#pgPane .pgBnH{display:flex;align-items:center;gap:12px;padding:10px 14px;margin-bottom:12px;background:linear-gradient(90deg,rgba(242,201,76,.1),transparent);border-left:3px solid #f2c94c}
+#pgPane .pgBnH svg{width:30px;height:30px;color:#f2c94c;flex:none}#pgPane .pgBnH b{font-size:17px;letter-spacing:.1em}#pgPane .pgBnH span{display:block;font-size:13px;color:#aaa497}
+#pgPane .pgSec{font-size:12px;letter-spacing:.22em;color:var(--uiA,#f2a23a);font-weight:700;margin:14px 0 7px;display:flex;align-items:center;gap:8px}#pgPane .pgSec:after{content:'';flex:1;height:1px;background:linear-gradient(90deg,rgba(255,255,255,.1),transparent)}
+.pgB{display:flex;gap:14px;align-items:center;padding:10px 14px;margin-bottom:7px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);border-left:3px solid var(--bc,#f2a23a)}
+.pgB.k-d{--bc:#9bd35a}.pgB.k-m{--bc:#f2a23a}.pgB.k-w{--bc:#b48cff}.pgB.rd{--bc:#f2c94c;background:linear-gradient(90deg,rgba(242,201,76,.12),rgba(255,255,255,.03))}
+.pgB .ic{flex:none;width:38px;height:38px;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35);color:var(--bc)}.pgB .ic svg{width:24px;height:24px}
+.pgB .cx{flex:1;min-width:0}.pgB .t{font-size:16px;font-weight:700;color:#f3efe7}.pgB .t em{font-style:normal;font-size:10.5px;letter-spacing:.18em;color:var(--bc);margin-left:8px;vertical-align:2px}
+.pgB .d{font-size:13px;color:#aaa497}.pgB .rw{font-size:12.5px;color:#e6c46a;margin-top:3px}.pgB .rw svg{width:13px;height:13px;vertical-align:-2px;margin-right:4px}
+.pgB .pr{display:flex;align-items:center;gap:10px;margin-top:6px;font-size:12px;color:#c9c3b8}.pgB .pr i{flex:1;max-width:360px;height:5px;background:rgba(255,255,255,.08);display:block}.pgB .pr i b{display:block;height:100%;background:var(--bc)}
+.pgB .ex{flex:none;text-align:right;font-size:12px;color:#8d887f;min-width:92px}.pgB .ex b{display:block;color:#d8d2c6;font-size:13px}
+.pgB .btn{flex:none}.pgB .ok{color:#9bd35a;font-weight:700;font-size:12px;letter-spacing:.14em}
+#pgPane .pgNote{font-size:12.5px;color:#8f8a80;margin:10px 0 4px}
+#pgPane .pgSt{flex:1;min-width:0;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;align-content:start;padding-right:6px}
+#pgPane .pgSt section{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);padding:10px 14px}
+#pgPane .pgSt h4{margin:0 0 6px;font-size:12px;letter-spacing:.22em;color:var(--uiA,#f2a23a)}
+#pgPane .pgSt table{width:100%;border-collapse:collapse;font-size:13.5px}#pgPane .pgSt th{font-size:10.5px;letter-spacing:.16em;color:#77736c;font-weight:700;text-align:right;padding:0 0 4px}
+#pgPane .pgSt td{padding:3px 0;border-top:1px solid rgba(255,255,255,.04);color:#cfc9be}#pgPane .pgSt td+td{text-align:right;color:#f0ece4;font-variant-numeric:tabular-nums;width:86px}
+#pgPane .pgSt td+td+td{color:#9bd0ff}
+#pgPane .pgEmpty{padding:30px;text-align:center;color:#8f8a80}
+#pause .pgPWN{display:flex;flex-direction:column;gap:6px;margin-bottom:16px}#pause .pgPWN .pgG{flex:none}
+.uiCard.pgWNc .pgG{margin-top:6px}
+#pgFb{position:fixed;inset:0;z-index:22;display:flex;flex-direction:column;padding:3vh 3vw;background:linear-gradient(180deg,rgba(4,6,8,.94),rgba(8,10,12,.9));color:#ebe7df;font-family:"Roboto Condensed",Arial Narrow,Arial,sans-serif}
+#pgFb>.hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;font-weight:700;letter-spacing:.2em}#pgFb #pgPane{display:flex;flex:1}
+@media(max-width:1200px){#pgPane .pgTop{flex-wrap:wrap}#pgPane .pgWN{flex-basis:100%}#pgPane .pgCats{width:150px}}
+@media(max-width:1250px){#uiM .uiTab{padding:10px 8px 13px;letter-spacing:.08em}}@media(max-width:1120px){#uiM .uiTab i{display:none}}`;document.head.appendChild(st)}
+function pgPaneEl(){if(typeof UIM!=='undefined'&&UIM&&UIM.el&&UIM.el.pane&&UIM.el.pane.prog)return UIM.el.pane.prog;return document.getElementById('pgPane')}
+function pgAddPane(){if(typeof UIM==='undefined'||!UIM.el||!UIM.el.root||UIM.el.pane.prog)return;pgCss();const body=UIM.el.root.querySelector('.uiBody');if(!body)return;
+  const p=document.createElement('div');p.className='uiPane';p.dataset.p='prog';p.id='pgPane';body.appendChild(p);UIM.el.pane.prog=p;pgPaneWire(p);
+  const tabs=UIM.el.root.querySelector('.uiTabs');const ex=tabs&&tabs.querySelector('[data-tab="prog"]');if(ex)ex.innerHTML='Progress<i>'+pgEsc(pgKeyLabel())+'</i>';if(tabs&&!ex){const b=document.createElement('button');b.className='uiTab';b.dataset.tab='prog';b.innerHTML='Progress<i>'+pgEsc(pgKeyLabel())+'</i>';b.onclick=()=>uiShow('prog');
+    const kb=tabs.querySelectorAll('kbd');const last=kb.length?kb[kb.length-1]:null;if(last&&last.parentNode===tabs)tabs.insertBefore(b,last);else tabs.appendChild(b)}}
+function pgPaneWire(p){p.addEventListener('click',e=>{const t=e.target;if(!t||!t.closest)return;let b=t.closest('[data-s]');if(b){PG.sub=b.dataset.s;pgSfx('tick');pgRender(true);return}
+  b=t.closest('[data-c]');if(b){PG.cat=b.dataset.c;pgRender(true);return}b=t.closest('[data-col]');if(b&&!b.disabled){pgCollect(+b.dataset.col);pgRender(true);return}})}
+if(typeof UIM!=='undefined'&&typeof UIM_TABS!=='undefined'&&typeof uiShow==='function'){
+  if(!UIM_TABS.some(t=>t.id==='prog'))UIM_TABS.push({id:'prog',n:'Progress',k:pgKeyLabel()});
+  if(typeof uiBuild==='function'){const _b=uiBuild;uiBuild=function(){const r=_b.apply(this,arguments);try{pgAddPane()}catch(e){pgErr('pane',e)}return r}}
+  if(UIM.built)try{pgAddPane()}catch(e){}
+  const _show=uiShow;uiShow=function(tab){const r=_show.apply(this,arguments);
+    try{if(UIM.open&&UIM.tab==='prog'){UIM.busy++;try{openOverlay('#uiBp')}finally{UIM.busy--}const bp=$('#uiBp');if(bp)bp.classList.add('hidden');pgRender(true);
+      const f=$('#uiFoot');if(f)f.innerHTML='<span><kbd>Q</kbd><kbd>E</kbd> Switch tab</span><span><kbd>Esc</kbd> Close</span><span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Medals · Bounties · Statistics</span><span>Collect bounty rewards at a board in a safe zone</span>'}}catch(e){pgErr('show',e)}return r}}
+function pgKey(){try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.key==='function'){const k=OPT.key('progress','F4');if(k)return String(k)}}catch(e){}return'F4'}
+function pgKeyLabel(){const k=pgKey();return k.length===1?k.toUpperCase():k}
+function pgOpen(sub){if(sub)PG.sub=sub;if(!S||!P||!P.alive)return;if(typeof uiShow==='function'&&typeof UIM!=='undefined'){uiShow('prog');if(UIM.open&&UIM.tab==='prog')return}pgFbOpen()}
+function pgFbOpen(){pgCss();let o=document.getElementById('pgFb');if(!o){o=document.createElement('div');o.id='pgFb';o.className='hidden';o.innerHTML='<div class="hd"><span>PROGRESS</span><button class="btn gray" id="pgFbX">Close [Esc]</button></div><div id="pgPane"></div>';document.body.appendChild(o);
+    pgPaneWire(o.querySelector('#pgPane'));o.querySelector('#pgFbX').onclick=()=>closeAll()}PG.fbOpen=true;openOverlay('#pgFb');pgRender(true)}
+{const _ao=anyOpen;anyOpen=function(){return PG.fbOpen||_ao.apply(this,arguments)}}
+{const _ca=closeAll;closeAll=function(){if(PG.fbOpen){PG.fbOpen=false;const o=document.getElementById('pgFb');if(o)o.classList.add('hidden')}return _ca.apply(this,arguments)}}
+function pgVisible(){if(PG.fbOpen)return true;return typeof UIM!=='undefined'&&UIM&&UIM.open&&UIM.tab==='prog'}
+function pgRender(force){const p=pgPaneEl();if(!p||!PG.A||!S||!P)return;if(!force&&!pgVisible())return;PG.uiT=performance.now();
+  const r=pgRank();const nA=PG_ACH.length;let got=0;const tc={b:0,s:0,g:0};for(const a of PG_ACH)if(PG.A.ach[a.id]){got++;tc[a.t]++}
+  const ready=PG.W.ready.length;const span=r.hi?Math.max(1,r.hi-r.lo):1;const f=r.hi?Math.min(1,(r.pts-r.lo)/span):1;
+  let h=`<div class="pgTop"><div class="pgRank">${pgRankSvg(r.n,56)}<div><div class="k">SURVIVOR RANK</div><div class="n">${r.n} · ${pgEsc(r.name)}</div><div class="bar"><i style="width:${(f*100).toFixed(0)}%"></i></div><div class="s">${r.pts} renown${r.next?' · '+(r.hi-r.pts)+' to '+pgEsc(r.next):''}</div></div></div>
+    <div class="pgSum"><div class="l">MEDALS</div><b>${got}<small> / ${nA}</small></b><div class="m"><span style="--c:${PG_TIER.g.c}">${tc.g}</span><span style="--c:${PG_TIER.s.c}">${tc.s}</span><span style="--c:${PG_TIER.b.c}">${tc.b}</span></div></div>
+    <div class="pgWN">${pgGoalsHtml(false)}</div></div>
+   <div class="pgSubs"><button data-s="ach" class="${PG.sub==='ach'?'on':''}"><kbd>1</kbd>Medals<em>${got}/${nA}</em></button><button data-s="bnt" class="${PG.sub==='bnt'?'on':''}"><kbd>2</kbd>Bounties${ready?`<em>${ready} ready</em>`:`<em>${PG.B.list.length} active</em>`}</button><button data-s="stat" class="${PG.sub==='stat'?'on':''}"><kbd>3</kbd>Statistics</button></div>
+   <div class="pgBody">${PG.sub==='bnt'?pgBountyHtml():PG.sub==='stat'?pgStatsHtml():pgAchHtml()}</div>`;
+  const sc=p.querySelector('.pgGrid,.pgBn,.pgSt');const top=sc?sc.scrollTop:0;const was=sc?sc.className:'';
+  p.innerHTML=h;const sc2=p.querySelector('.pgGrid,.pgBn,.pgSt');if(sc2&&sc2.className===was)sc2.scrollTop=top}
+function pgAchHtml(){const A=PG.A;const counts={};for(const a of PG_ACH){counts[a.c]=counts[a.c]||[0,0];counts[a.c][1]++;if(A.ach[a.id])counts[a.c][0]++}
+  let cats=`<button data-c="all" class="${PG.cat==='all'?'on':''}">All medals<em>${Object.keys(A.ach).filter(k=>PG_BY[k]).length}/${PG_ACH.length}</em></button><button data-c="recent" class="${PG.cat==='recent'?'on':''}">Recently earned</button><button data-c="near" class="${PG.cat==='near'?'on':''}">Almost there</button>`;
+  for(const [id,n] of PG_CATS)if(counts[id])cats+=`<button data-c="${id}" class="${PG.cat===id?'on':''}">${pgEsc(n)}<em>${counts[id][0]}/${counts[id][1]}</em></button>`;
+  let L=PG_ACH.slice();if(PG.cat==='recent')L=L.filter(a=>A.ach[a.id]).sort((a,b)=>(A.ach[b.id]||0)-(A.ach[a.id]||0));
+  else if(PG.cat==='near')L=L.filter(a=>!A.ach[a.id]&&!a.h).map(a=>{const p=pgAchProg(a);return[a,p?p[0]/p[1]:0]}).filter(x=>x[1]>0).sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
+  else if(PG.cat!=='all')L=L.filter(a=>a.c===PG.cat);
+  const card=a=>{const on=!!A.ach[a.id],T=PG_TIER[a.t]||PG_TIER.b,hid=a.h&&!on;let pr='';
+    if(!on&&!hid){const p=pgAchProg(a);if(p&&p[1]>1){const fr=Math.min(1,p[0]/p[1]);pr=`<div class="pr"><i><b style="width:${(fr*100).toFixed(0)}%"></b></i>${a.fmt?pgFmt(p[0],a.fmt)+' / '+pgFmt(p[1],a.fmt):Math.floor(p[0])+' / '+p[1]}</div>`}}
+    const dt=on&&A.ach[a.id]>1e12?`<div class="dt">EARNED ${new Date(A.ach[a.id]).toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'}).toUpperCase()}</div>`:'';
+    return `<div class="pgCard t-${a.t} ${on?'on':'lk'}" style="--tc:${T.c}">${pgMedal(a.ic,a.t,!on,a.h,54)}<div class="cx"><b>${hid?'Secret medal':pgEsc(a.n)}</b><small>${hid?'Keep playing to find out.':pgEsc(a.d)}</small>${pr}${dt}</div><span class="tr">${T.n.toUpperCase()}</span></div>`};
+  return `<div class="pgCats">${cats}</div><div class="pgGrid">${L.length?L.map(card).join(''):'<div class="pgEmpty">Nothing here yet.</div>'}</div>`}
+function pgUntil(t){const L=(S&&S.dayLen)||600;const d=Math.max(0,t-S.time);const days=d/L;return days>=1?days.toFixed(1)+' days':Math.max(1,Math.round(days*24))+' h'}
+function pgBountyHtml(){const at=pgAtBoard();const W=PG.W;let h=`<div class="pgBn"><div class="pgBnH">${pgIcon('board')}<div><b>${at?'BOUNTY BOARD · '+pgEsc(at.name).toUpperCase():'BOUNTIES'}</b><span>${at?'Finished bounties can be collected here.':'Progress counts anywhere. Collect rewards at a bounty board: '+pgEsc(PG.boards.filter(b=>b.on).map(b=>b.name).join(', ')||'Haven Camp')+'.'}</span></div></div>`;
+  if(W.ready.length){h+=`<div class="pgSec">READY TO COLLECT</div>`;W.ready.forEach((r,i)=>{const t=pgTpl(r.t)||{};h+=`<div class="pgB rd"><div class="ic">${pgIcon('gift')}</div><div class="cx"><div class="t">${pgEsc(t.n||'Bounty')}<em>${(PG_KN[r.k]||'').toUpperCase()}${r.team?' · TEAM':''}</em></div><div class="rw">${pgIcon('scrap')}${pgEsc(pgRewardText(r.rw))}</div></div><button class="btn" data-col="${i}" ${at?'':'disabled'}>${at?'Collect':'At a board'}</button></div>`})}
+  const sec=(k,title)=>{const L=PG.B.list.filter(c=>c.k===k);if(!L.length)return'';let s=`<div class="pgSec">${title}</div>`;
+    for(const c of L){const t=pgTpl(c.t)||{};const p=pgChalProg(c),fin=c.team?!!c.done:!!W.got[c.id];const fr=Math.min(1,p/c.n);const unit=t.u==='m';
+      s+=`<div class="pgB k-${k}"><div class="ic">${pgIcon(t.ic||'board')}</div><div class="cx"><div class="t">${pgEsc(t.n||c.t)}${c.team?'<em>TEAM · SHARED PROGRESS</em>':''}</div><div class="d">${pgEsc(pgChalDesc(c))}</div>
+       <div class="pr"><i><b style="width:${(fr*100).toFixed(0)}%"></b></i>${unit?pgDistS(Math.floor(p))+' / '+pgDistS(c.n):Math.floor(p)+' / '+c.n}</div><div class="rw">${pgIcon('scrap')}${pgEsc(pgRewardText(c.rw))}</div></div>
+       <div class="ex">${fin?'<span class="ok">DONE</span>':'<b>'+pgUntil(c.exp)+'</b>left'}</div></div>`}return s};
+  h+=sec('d','TODAY')+sec('m','TWO-DAY JOB')+sec('w',NET.role?'THIS WEEK · TEAM':'THIS WEEK');
+  if(!PG.B.list.length)h+=`<div class="pgEmpty">${NET.role==='client'?'Waiting for the host\'s board…':'New bounties are posted at dawn.'}</div>`;
+  const L=(S&&S.dayLen)||600;h+=`<div class="pgNote">Daily bounties are posted at dawn (next dawn in ${pgUntil((Math.floor(S.time/L)+1)*L)}). ${NET.role?'Team bounties count everyone\'s progress; everyone collects the reward.':'In co-op, the weekly bounty becomes a team bounty with shared progress.'}</div></div>`;return h}
+function pgStatsHtml(){const A=PG.A.st,W=PG.W.st;let h='<div class="pgSt">';
+  const row=(k,n,f)=>`<tr><td>${pgEsc(n)}</td><td>${pgFmt(pgStatVal(W,k),f)}</td><td>${pgFmt(pgStatVal(A,k),f)}</td></tr>`;
+  for(const [title,rows] of PG_STATS){h+=`<section><h4>${pgEsc(title.toUpperCase())}</h4><table><tr><th></th><th>THIS WORLD</th><th>ALL WORLDS</th></tr>`;
+    for(const [k,n,f] of rows){if(k==='districts'){h+=`<tr><td>${pgEsc(n)}</td><td>${pgStatVal(W,k)} / ${pgDistricts().length}</td><td>${pgVisN()} / ${pgDistricts().length}</td></tr>`;continue}h+=row(k,n,f)}
+    if(title==='General'){h+=`<tr><td>Current life (in-game)</td><td>${pgFmt(pgLifeNow(),'gtime')}</td><td></td></tr>`}h+='</table></section>'}
+  const causes=new Set();for(const k in A)if(k.indexOf('d_')===0&&!/^d_(walk|sprint|drive|fly|boat|ride|swim|roof|grap|zip|gallop|foot)$/.test(k))causes.add(k);for(const k in W)if(k.indexOf('d_')===0&&!/^d_(walk|sprint|drive|fly|boat|ride|swim|roof|grap|zip|gallop|foot)$/.test(k))causes.add(k);
+  h+=`<section><h4>DEATHS BY CAUSE</h4><table><tr><th></th><th>THIS WORLD</th><th>ALL WORLDS</th></tr>${causes.size?[...causes].sort((a,b)=>(A[b]||0)-(A[a]||0)).map(k=>{const c=k.slice(2);return row(k,PG_DEATH[c]||c.charAt(0).toUpperCase()+c.slice(1))}).join(''):'<tr><td>No deaths yet. Keep it that way.</td><td></td><td></td></tr>'}</table></section>`;
+  return h+'</div>'}
+onHook('hud',()=>{try{pgToastTick();if(pgVisible()&&performance.now()-PG.uiT>1000)pgRender(false)}catch(e){pgErr('hud',e)}});
+addEventListener('keydown',e=>{if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;if(e.ctrlKey||e.metaKey||e.altKey)return;if(!S||typeof inGame!=='function'||!inGame())return;
+  const k=String(e.key||'');
+  if(pgVisible()&&(k==='1'||k==='2'||k==='3')){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat){PG.sub=k==='1'?'ach':k==='2'?'bnt':'stat';pgSfx('tick');pgRender(true)}return}
+  if(k.toLowerCase()!==pgKey().toLowerCase())return;if(e.defaultPrevented)return;e.preventDefault();e.stopImmediatePropagation();if(e.repeat)return;
+  if(pgVisible()){closeAll();return}if(typeof UIM!=='undefined'&&UIM&&UIM.open){uiShow('prog');return}if(typeof anyOpen==='function'&&anyOpen())return;if(P&&P.alive)pgOpen()},true);
+
+/* ---------------- journal card + pause screen ---------------- */
+if(typeof uiRenderQuests==='function'){const _rq=uiRenderQuests;uiRenderQuests=function(){const r=_rq.apply(this,arguments);try{const el=$('#uiQL');if(el&&PG.A&&S&&P){pgCss();el.insertAdjacentHTML('beforeend',`<div class="uiCard pgWNc"><div class="uiH">What next?</div>${pgGoalsHtml(false)}</div>`)}}catch(e){pgErr('journal',e)}return r}}
+function pgPauseBuild(){const L=document.querySelector('#pause .uiPL');const R2=document.querySelector('#pause .uiPR');if(!L||!R2)return false;
+  if(!document.getElementById('pgPBtn')){const b=document.createElement('button');b.id='pgPBtn';b.className='uiPB';b.textContent='Progress';b.addEventListener('click',e=>{e.stopPropagation();pgOpen()});
+    const res=document.getElementById('uiResume');if(res&&res.parentNode===L)L.insertBefore(b,res.nextSibling);else L.appendChild(b)}
+  if(!document.getElementById('pgPWN')){pgCss();const w=document.createElement('div');w.innerHTML='<div class="uiH">WHAT NEXT?</div><div class="pgPWN" id="pgPWN"></div>';w.addEventListener('click',e=>e.stopPropagation());R2.insertBefore(w,R2.firstChild)}return true}
+function pgPauseRender(){try{if(!pgPauseBuild())return;const el=document.getElementById('pgPWN');if(el&&PG.A&&S&&P)el.innerHTML=pgGoalsHtml(false)}catch(e){pgErr('pause',e)}}
+{const _pz=pause;pause=function(){const r=_pz.apply(this,arguments);try{if(S&&P&&inGame()){PG.goalsC=null;pgPauseRender()}}catch(e){}return r}}
+{let n=0;const t=()=>{let ok=false;try{ok=pgPauseBuild()}catch(e){}if(!ok&&++n<40)setTimeout(t,150)};setTimeout(t,200)}
+
+/* ---------------- Field Guide + public API ---------------- */
+try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='progress'))GUIDE.push({id:'progress',t:'Progress and bounties',h:
+ '<p>Three progression tracks run side by side.</p><ul><li><b>Bounties</b> (fast): bounty boards in Haven Camp and every secured safe zone post three daily jobs at dawn, a two-day job and a weekly bounty. Progress counts anywhere; finished bounties are collected at any board for scrap, XP, blueprints and rare gear. In co-op the weekly is a <b>team bounty</b>: everyone\'s progress adds up.</li>'+
+ '<li><b>Medals</b> (slow): '+PG_ACH.length+' bronze, silver and gold medals for surviving, fighting, building, exploring and some secrets. They belong to your account and carry across every world.</li>'+
+ '<li><b>Survivor Rank</b> (slowest): medal points plus bounties raise your rank.</li></ul><p>Open the <b>Progress</b> tab (F4, or Q/E inside the menu) for medals, bounties and statistics. The <b>What next?</b> card in the journal and on the pause screen suggests a goal for now, for today and for this week.</p>'})}catch(e){}
+const PROG={
+  event(type,data){if(typeof type!=='string')return;type=type.trim().toLowerCase().slice(0,24);if(!type)return;PG.seen[type]=1;pgEv(type,data&&typeof data==='object'?data:{})},
+  stats(){const W=PG.W?Object.assign({},PG.W.st):{},A=PG.A?Object.assign({},PG.A.st):{};return{world:W,account:A,medals:{got:PG.A?Object.keys(PG.A.ach).filter(k=>PG_BY[k]).length:0,total:PG_ACH.length},rank:pgRank()}},
+  goals(){return pgGoals()},
+  open(sub){pgOpen(sub==='bounties'?'bnt':sub==='stats'?'stat':sub==='ach'||sub==='medals'?'ach':sub)},
+  close(){if(pgVisible())closeAll()},
+  board(){return PG.B?pgBoardOut():null},
+  rank(){return pgRank()},
+  provide(type){if(typeof type==='string')PG.prov[type.toLowerCase()]=1},
+  addChallenge(def){if(!def||typeof def.id!=='string'||!PG_KN[def.k]||typeof def.ev!=='string'||pgTpl(def.id))return false;
+    PG_TPL.push({id:def.id,k:def.k,team:def.team?1:0,n:String(def.name||def.n||def.id),d:String(def.desc||def.d||def.name||''),ic:PG_IC[def.icon]?def.icon:'board',ev:def.ev,f:typeof def.filter==='function'?def.filter:null,
+      a:typeof def.amount==='function'?def.amount:null,r:Array.isArray(def.range)?[+def.range[0]||1,+def.range[1]||1]:[1,1],step:+def.step||1,tr:def.tree||'survivor',req:typeof def.req==='function'?def.req:null});return true},
+  _state:PG};
+const ACH={
+  unlock(id){try{return !pgQuiet()&&pgUnlock(String(id))}catch(e){return false}},
+  has(id){return pgHasAch(String(id))},
+  list(){return PG_ACH.map(a=>({id:a.id,name:a.n,desc:a.d,tier:a.t,cat:a.c,hidden:!!a.h,unlocked:pgHasAch(a.id),at:PG.A&&PG.A.ach[a.id]||0}))},
+  define(def){if(!def||typeof def.id!=='string'||PG_BY[def.id])return false;const a={id:def.id.slice(0,24),c:PG_CATS.some(c=>c[0]===def.cat)?def.cat:'explore',t:PG_TIER[def.tier]?def.tier:'b',ic:PG_IC[def.icon]?def.icon:'xp',n:String(def.name||def.id),d:String(def.desc||''),h:def.hidden?1:0};
+    if(typeof def.stat==='string'&&def.goal>0){a.k=def.stat;a.g=+def.goal}PG_ACH.push(a);pgIndex();return true}};
+try{window.PROG=PROG;window.ACH=ACH}catch(e){}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
