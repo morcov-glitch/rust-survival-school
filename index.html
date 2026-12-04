@@ -1818,9 +1818,10 @@ const _buildTerrain=buildTerrain;buildTerrain=function(){_buildTerrain();setupWa
 let nearGrass=null,ngC={x:-999,z:-999};
 function setupNearGrass(){const bl=buildGeo([0,1,2,3,4].map(i=>({g:new THREE.ConeGeometry(.04,.5,3),c:'#ffffff',p:[Math.cos(i*1.26)*.1,.24,Math.sin(i*1.26)*.1],r:[R(-.35,.35),0,R(-.35,.35)],j:.25})));
   nearGrass=new THREE.InstancedMesh(bl,windify(new THREE.MeshLambertMaterial({vertexColors:true}),.12,0),9000);nearGrass.frustumCulled=false;scene.add(nearGrass)}
+const NG_E=new THREE.Euler(),NG_P=new V3(),NG_S=new V3();let NG_C=null;// perf: reused by updateNearGrass (no 4 allocations + colour parse per blade)
 function updateNearGrass(){if(!nearGrass||dist2(P.x,P.z,ngC.x,ngC.z)<22)return;ngC={x:P.x,z:P.z};const m4=new THREE.Matrix4(),q=new THREE.Quaternion(),c=new THREE.Color();let k=0;
   for(let t=0;t<16000&&k<9000;t++){const a=Math.random()*6.283,r=Math.sqrt(Math.random())*48;const x=P.x+Math.cos(a)*r,z=P.z+Math.sin(a)*r;const h=groundH(x,z);if(h<2.7||Math.abs(x-ROAD_X)<6||dist2(x,z,MON.x,MON.z)<MON.pad||forest(x,z)>.62)continue;
-    const s=R(.6,1.3);q.setFromEuler(new THREE.Euler(0,R(0,6.28),0));m4.compose(new V3(x,h-.04,z),q,new V3(s,s*R(.7,1.3),s));nearGrass.setMatrixAt(k,m4);c.copy(col(pick(['#5a7a32','#6e8a3a','#4e6a2c','#7d8a40','#66803a'])));nearGrass.setColorAt(k,c);k++}
+    const s=R(.6,1.3);q.setFromEuler(NG_E.set(0,R(0,6.28),0));m4.compose(NG_P.set(x,h-.04,z),q,NG_S.set(s,s*R(.7,1.3),s));nearGrass.setMatrixAt(k,m4);c.copy(pick(NG_C||(NG_C=['#5a7a32','#6e8a3a','#4e6a2c','#7d8a40','#66803a'].map(col))));nearGrass.setColorAt(k,c);k++}
   nearGrass.count=k;nearGrass.instanceMatrix.needsUpdate=true;if(nearGrass.instanceColor)nearGrass.instanceColor.needsUpdate=true}
 // ---- graphics: pollen / dust motes ----
 const MOTE_N=160,moteGeo=new THREE.BufferGeometry(),motePos=new Float32Array(MOTE_N*3);moteGeo.setAttribute('position',new THREE.BufferAttribute(motePos,3));
@@ -3330,7 +3331,7 @@ function zmClientUV(dt){ZMS.uvRepT-=dt;if(ZMS.uvRepT>0||!ZMS.uv.length)return;ZM
   if(ids)hostSend({k:'z_uv',ids})}
 
 /* ---- chase heat (Night Stalkers) ---- */
-function zmHeatStep(p,h,dt){if(!ZMS.night||(p===P?!P.alive:p.dead))return Math.max(0,h-dt*1.5);let n=0,seen=false;
+function zmHeatStep(p,h,dt){if(!ZMS.night||(p===P?!P.alive:p.dead))return clamp(h-Math.max(0,dt)*1.5,0,4.99);let n=0,seen=false;
   for(const zb of zombies){if(zb.dead||zb.kind!=='stalker'||zb.foe!==p)continue;if(ZM_ENG[zb.state]||zb.state==='stun'||zb.state==='flee'){n++;if(S.time-zb.lastSeenT<8)seen=true}}
   const lit=zmInOmniUV(p.x,(p.y||0)+1,p.z);if(n&&seen&&!lit)h=Math.max(h,1)+dt*(.04+.03*n);else h-=dt*(lit?.8:.35);return clamp(h,0,4.99)}
 function zmChaseHost(dt){const was=ZMS.chaseL;ZMS.heat=zmHeatStep(P,ZMS.heat,dt);ZMS.chaseL=P.alive?Math.floor(ZMS.heat):0;
@@ -3519,7 +3520,7 @@ const ZSND={
  const tb=document.querySelector('#pause table');if(tb&&tb.insertAdjacentHTML)tb.insertAdjacentHTML('beforeend','<tr><td>E ×4</td><td>Break free when the infected grab you</td></tr>')})();
 function zmHud(){const el=ZMS.el;if(!el||!S||!P)return;const now=performance.now(),dt=Math.min(.1,Math.max(0,(now-(ZMS.hudLast||now))/1000));ZMS.hudLast=now;
   const L=P.alive?chaseLevel():0;
-  if(L!==ZMS.shownL){ZMS.shownL=L;el.chase.classList.toggle('on',L>0);el.segs.forEach((s,i)=>s.classList.toggle('f',i<L));el.zl.textContent=L?'HUNTED · '+['','I','II','III','IV'][L]:'HUNTED';
+  if(L!==ZMS.shownL){ZMS.shownL=L;el.chase.classList.toggle('on',L>0);el.segs.forEach((s,i)=>s.classList.toggle('f',i<L));el.zl.textContent=L?'HUNTED · '+['','I','II','III','IV'][Math.max(0,Math.min(4,L|0))]:'HUNTED';
     el.zh.textContent=L>=3?'They are swarming — find UV light or a locked base':L>=1?'Break line of sight to lose them':''}
   el.chase.classList.toggle('beat',ZMS.beat>.6);
   ZMS.edgeA=lerp(ZMS.edgeA,L>0?.22+L*.17:0,Math.min(1,dt*3));const a=Math.min(1,ZMS.edgeA*(.55+.45*ZMS.beat)+(P.grabbed?.3+.12*Math.sin(now*.02):0));
@@ -18326,7 +18327,7 @@ function drawRadio(dt){if(!C.rg||!C.radio.classList.contains('on'))return;const 
 
 /* ---------- end: restore everything ---------- */
 // best graphics during the intro (render scale, shadows, MSAA, post); the player's own settings come back afterwards and are never saved over
-function gfxBoost(){try{if(typeof G3!=='undefined'&&G3&&G3.st&&G3.st.s&&G3.PRESETS&&typeof G3.apply==='function'){C.g3=Object.assign({},G3.st.s);const hi=G3.PRESETS.ultra||G3.PRESETS.high;
+function gfxBoost(){try{if(typeof fxWeakGpu==='function'&&fxWeakGpu())return;if(typeof G3!=='undefined'&&G3&&G3.st&&G3.st.s&&G3.PRESETS&&typeof G3.apply==='function'){C.g3=Object.assign({},G3.st.s);const hi=G3.PRESETS.ultra||G3.PRESETS.high;
     Object.assign(G3.st.s,hi,{dyn:false,scale:Math.max(+C.g3.scale||100,(window.devicePixelRatio||1)<1.3?130:100)});G3.apply()}
   else if(typeof POSTFX!=='undefined'&&POSTFX){C.pq={enabled:POSTFX.enabled,quality:POSTFX.quality};if(!POSTFX.failed)POSTFX.enabled=true;POSTFX.quality='high'}}catch(e){console.warn('[cinema] gfx boost',e)}}
 function gfxRestore(){try{if(C.g3&&typeof G3!=='undefined'&&G3&&G3.st){G3.st.s=C.g3;G3.apply()}else if(C.pq&&typeof POSTFX!=='undefined'&&POSTFX){POSTFX.enabled=C.pq.enabled;POSTFX.quality=C.pq.quality}}catch(e){}C.g3=null;C.pq=null}
@@ -32296,6 +32297,734 @@ const SOCIAL={cfg:SO_CFG,state:SO,types:SO_PT,emotes:SO_EML.slice(),
   color:soColor,giveUp:()=>soBleedOut('gaveup'),setVoice(on){SO_CFG.voice=!!on;soSaveCfg()},setPlates(on){SO_CFG.plates=!!on;soSaveCfg()},
   _dbg:{goDown:soGoDown,standUp:soStandUp,bleedOut:soBleedOut,wheelOpen:soWheelOpen,wheelMove:soWheelMove,wheelClose:soWheelClose,fpk:SO_FPK,hp:SO_HP,avPose:soAvPose,quickPing:soQuickPing,peerSt:soPeerSt,sys:soSys}};
 try{window.SOCIAL=SOCIAL}catch(e){}
+
+/* ================= PERF: AUTO QUALITY, DYNAMIC RESOLUTION, PERF OVERLAY, SOAK TEST AND STABILITY ================= */
+// perf module (wave 6, integrated last). Wraps and hooks; one small core patch (mod_perf.patches.json, near-grass ring).
+// · Auto quality (first launch): once a game is on screen it waits ~2 s (shader compiles, uploads), then measures ~150 frames:
+//   GPU time (EXT_disjoint_timer_query[_webgl2] around the frame's draw call gfxRender; 30th percentile, because elapsed GPU
+//   time also counts other GPU work of the machine), CPU time of frame(), the frame interval, plus device hints (GPU vendor /
+//   renderer via WEBGL_debug_renderer_info, devicePixelRatio, hardwareConcurrency, deviceMemory, max texture size). Picks
+//   Ultra / High / Medium / Low / Lowest (= Low without sun shadows and grass) through the Graphics panel (GFXS.preset; the
+//   gfx4 / gfx5 Detail toggles follow their tier by themselves) and the dynamic-resolution target, then shows a one-time note.
+//   GPU time close to the CPU time means the GPU was waiting on draw submission, so it only counts as an upper bound. It
+//   never runs if the player already changed graphics settings, and gives up as soon as they open or change them during the
+//   measurement. PERF.bench() (or the panel's "Detect" button) runs it again on request.
+// · Dynamic resolution: replaces gfx3's step controller (gfx3's 'Dynamic resolution' toggle still switches it on / off) with
+//   one that holds a target frame rate: 60 / 45 / 30 ('Target frame rate' row in the Graphics panel, or OPT.get('targetFps')
+//   when the options module defines it; OPT.get('dynRes')===false switches it off). It moves gfx3's render-scale multiplier
+//   between 0.6 and 1.0 (the post-processing scene target; the canvas pixel ratio when post-processing is off). Driven by the
+//   GPU time when available (only drops while the GPU is the limit, never for CPU-bound frames), else by the frame interval
+//   with probe-and-revert. Hysteresis: separate down / up thresholds, dwell times, cooldowns, an up-step backoff after
+//   oscillation, and 0.05 / 0.1 steps.
+// · Perf overlay (backslash key, or Graphics > Performance overlay): FPS, frame-time graph (interval / CPU / GPU), draw calls,
+//   triangles, points, lines (summed over every render pass of the frame), programs, geometries, textures, JS heap, entity
+//   counts, render scale; 'Full' adds the heaviest per-frame hook handlers and core functions, attributed to their module.
+// · Stability: the main loop survives exceptions (each message logged once), update / render / world ticks are guarded;
+//   frame-time spikes (with new shader programs, GL uploads and the heaviest handlers of that frame) and long tasks are
+//   tracked. PERF.soak() tours the whole game hunting errors, spikes and leaks (see the SOAK section).
+// · Fixes: small-object culling (sub-pixel props leave the draw list through a camera layer, never through .visible),
+//   hemp / corn / mushroom plants merged per material (24 -> 2 meshes per hemp plant), the zipline structures' single
+//   map-wide mesh cut into 200 m cells (it was drawn in full every frame and into the shadow map), gfx5's rig queue limited
+//   to 2 rigs per frame, name-tag textures cached (tags that change no longer leak a 512x512 texture each), old-world
+//   geometries and textures disposed after newGame (a save load or a new world no longer keeps the old one on the GPU),
+//   near-grass ring rebuild without per-blade allocations (patch), the first frame rendered behind the loading screen.
+// · Loading: page -> menu and Play -> in-game timings (PERF.load()); the world build behind the loading screen is split into
+//   steps so its label shows progress.
+// Public: PERF {stats(), overlay(mode), bench(), autoInfo(), dynres(), soak(opts), load(), prof(on), top(k), errors(),
+//   simLoad(gpuIters,cpuMs), gl(on), calib(opts), cull(on)}
+const PERF=(()=>{
+const KEY='rss_perf';
+const num=(v,d)=>{v=+v;return isFinite(v)?v:d};
+const pnow=()=>performance.now();
+const cl=(v,a,b)=>v<a?a:v>b?b:v;
+const SCRIPT_EL=(()=>{try{return document.currentScript||null}catch(e){return null}})();
+const T_LOAD=pnow();
+
+/* ---------------- settings ---------------- */
+const DEF={v:1,target:60,overlay:0,cull:true,auto:null};
+const st={s:Object.assign({},DEF),fresh:true,warn:new Set()};
+function load(){try{const v=localStorage.getItem(KEY);if(v){st.fresh=false;const o=JSON.parse(v);if(o&&typeof o==='object'){
+  if([0,30,45,60].indexOf(o.target)>=0)st.s.target=o.target;if([0,1,2].indexOf(o.overlay)>=0)st.s.overlay=o.overlay;
+  if(typeof o.cull==='boolean')st.s.cull=o.cull;if(o.auto&&typeof o.auto==='object')st.s.auto=o.auto}}}catch(e){}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(st.s))}catch(e){}}
+load();
+function optGet(k){try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.get==='function'){const v=OPT.get(k);if(v!==undefined&&v!==null)return v}}catch(e){}return undefined}
+function g3s(){try{return typeof G3!=='undefined'&&G3&&G3.st&&G3.st.s?G3.st.s:null}catch(e){return null}}
+function ppActive(){try{return typeof GFX!=='undefined'&&GFX&&!!GFX.active}catch(e){return false}}
+function warnOnce(k,...a){if(st.warn.has(k))return;st.warn.add(k);try{console.warn('[perf]',...a)}catch(e){}}
+
+/* ---------------- errors: guarded exceptions are logged once per message ---------------- */
+const ERR={n:0,map:new Map()};
+function perfErr(where,e){ERR.n++;const msg=String(e&&e.message||e);const k=where+': '+msg;let r=ERR.map.get(k);
+  if(!r){r={where,msg,n:0,t:Math.round(pnow()),stack:String(e&&e.stack||'').split('\n').slice(0,5).join(' | ')};if(ERR.map.size<300)ERR.map.set(k,r);
+    try{console.error('[perf] guarded exception in '+where+' (game keeps running):',e)}catch(_){}}r.n++;if(SK.on)SK.errs.push({step:SK.step,where,msg})}
+
+/* ---------------- per-frame measurement ---------------- */
+const N=240;
+const MS={ivl:new Float32Array(N),cpu:new Float32Array(N),gpu:new Float32Array(N),i:0,cnt:0,last:0,ivlE:16.7,cpuE:8,gpuE:0,gpuN:0,gpuLast:0,
+  frames:0,backT:0,fpsT:0,fpsN:0,fps:0,calls:0,tris:0,pts:0,lines:0,passes:0,progN:0,newProg:0,spikes:[],spikeN:0,lt:0,ltMs:0,lastFrameT:0};
+const F={calls:0,tris:0,pts:0,lines:0,passes:0};
+// renderer.render is called several times per frame (scene + post passes); three.js resets renderer.info before each call,
+// so every call's counts are added up here (renderer.info.autoReset is left alone)
+try{if(renderer&&typeof renderer.render==='function'){const _rr=renderer.render;renderer.render=function(){const r=_rr.apply(this,arguments);
+  try{const i=renderer.info.render;F.calls+=i.calls;F.tris+=i.triangles;F.pts+=i.points;F.lines+=i.lines;F.passes++}catch(e){}return r}}}catch(e){}
+
+/* ---------------- GPU timer (EXT_disjoint_timer_query / _webgl2) ---------------- */
+// fresh samples go into a ring; decisions use its 30th percentile: elapsed GPU time also counts other GPU work of the machine
+// (compositor, other windows), which shows up as occasional much longer samples
+const GT={tried:false,ok:false,gl2:false,gl:null,ext:null,free:[],pend:[],active:null,disjoint:0,n:0,ring:new Float32Array(64),ri:0,rn:0,p30:0,p50:0,pT:0};
+function gpuStats(){const n=GT.rn;if(!n)return;const a=Array.prototype.slice.call(GT.ring,0,n).sort((x,y)=>x-y);GT.p30=a[Math.floor((n-1)*.3)];GT.p50=a[Math.floor((n-1)*.5)]}
+function gtInit(){if(GT.tried)return GT.ok;GT.tried=true;
+  try{const gl=renderer.getContext();GT.gl=gl;GT.gl2=!!(renderer.capabilities&&renderer.capabilities.isWebGL2);
+    if(GT.gl2){const e=gl.getExtension('EXT_disjoint_timer_query_webgl2');if(e&&typeof e.TIME_ELAPSED_EXT==='number'&&typeof gl.createQuery==='function'){GT.ext=e;GT.ok=true}}
+    else{const e=gl.getExtension('EXT_disjoint_timer_query');if(e&&typeof e.TIME_ELAPSED_EXT==='number'&&typeof e.createQueryEXT==='function'){GT.ext=e;GT.ok=true}}}catch(e){GT.ok=false}
+  return GT.ok}
+function gtBegin(){if(!GT.ok||GT.active)return;
+  try{const cur=GT.gl2?GT.gl.getQuery(GT.ext.TIME_ELAPSED_EXT,GT.gl.CURRENT_QUERY):GT.ext.getQueryEXT(GT.ext.TIME_ELAPSED_EXT,GT.ext.CURRENT_QUERY_EXT);if(cur)return}catch(e){}// someone else is timing
+  let q=GT.free.pop();
+  try{if(!q){if(GT.pend.length>=10)return;q=GT.gl2?GT.gl.createQuery():GT.ext.createQueryEXT()}if(!q)return;
+    if(GT.gl2)GT.gl.beginQuery(GT.ext.TIME_ELAPSED_EXT,q);else GT.ext.beginQueryEXT(GT.ext.TIME_ELAPSED_EXT,q);GT.active=q}catch(e){GT.ok=false;GT.active=null}}
+function gtEnd(){const q=GT.active;if(!q)return;GT.active=null;
+  try{if(GT.gl2)GT.gl.endQuery(GT.ext.TIME_ELAPSED_EXT);else GT.ext.endQueryEXT(GT.ext.TIME_ELAPSED_EXT);GT.pend.push(q)}catch(e){GT.ok=false}}
+function gtPoll(){if(!GT.ok||!GT.pend.length)return;const gl=GT.gl,e=GT.ext;let dis=false;try{dis=!!gl.getParameter(e.GPU_DISJOINT_EXT)}catch(_){}
+  while(GT.pend.length){const q=GT.pend[0];let av=false;
+    try{av=GT.gl2?gl.getQueryParameter(q,gl.QUERY_RESULT_AVAILABLE):e.getQueryObjectEXT(q,e.QUERY_RESULT_AVAILABLE_EXT)}catch(_){av=false}
+    if(!av)break;GT.pend.shift();
+    if(!dis){let ns=0;try{ns=GT.gl2?gl.getQueryParameter(q,gl.QUERY_RESULT):e.getQueryObjectEXT(q,e.QUERY_RESULT_EXT)}catch(_){ns=0}
+      const ms=num(ns,0)/1e6;if(ms>0&&ms<1000){MS.gpuLast=ms;MS.gpuE+=(ms-MS.gpuE)*(MS.gpuN<8?.5:.1);MS.gpuN++;GT.n++;GT.ring[GT.ri]=ms;GT.ri=(GT.ri+1)&63;if(GT.rn<64)GT.rn++;if(SK.on)SK.gpuAcc+=ms,SK.gpuCnt++}}
+    GT.free.push(q)}
+  if(dis)GT.disjoint++;if(++GT.pT>=8){GT.pT=0;gpuStats()}}
+// (the simulated GPU load used to test dynamic resolution renders inside the timed region)
+const SIM={gpu:0,cpu:0,rt:null,mat:null,q:null};
+if(typeof gfxRender==='function'){const _gr=gfxRender;gfxRender=function(dt){const on=gtInit();if(on)gtBegin();
+  try{const r=_gr.apply(this,arguments);if(SIM.gpu>0)simGpuPass();return r}finally{if(on)gtEnd()}}}
+function simGpuPass(){try{const w=Math.max(16,ppActive()?GFX.w:renderer.domElement.width),h=Math.max(16,ppActive()?GFX.h:renderer.domElement.height);
+  if(!SIM.mat){SIM.mat=new THREE.ShaderMaterial({uniforms:{uN:{value:1}},vertexShader:'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}',
+      fragmentShader:'uniform float uN;varying vec2 vUv;void main(){vec2 p=vUv;float a=0.;for(int i=0;i<4096;i++){if(float(i)>=uN)break;p=fract(p*1.37+vec2(.13,.71));a+=sin(p.x*41.+p.y*17.)*.001;}gl_FragColor=vec4(vec3(a),1.);}',depthTest:false,depthWrite:false});
+    SIM.q={scene:new THREE.Scene(),cam:new THREE.OrthographicCamera(-1,1,1,-1,0,1)};const m=new THREE.Mesh(new THREE.PlaneGeometry(2,2),SIM.mat);m.frustumCulled=false;SIM.q.scene.add(m)}
+  if(!SIM.rt||SIM.rt.width!==w||SIM.rt.height!==h){if(SIM.rt)SIM.rt.setSize(w,h);else SIM.rt=new THREE.WebGLRenderTarget(w,h,{depthBuffer:false,stencilBuffer:false})}
+  const prev=renderer.getRenderTarget();renderer.setRenderTarget(SIM.rt);for(let left=Math.min(SIM.gpu,262144);left>0;left-=4096){SIM.mat.uniforms.uN.value=Math.min(4096,left);SIM.mat.uniformsNeedUpdate=true;renderer.render(SIM.q.scene,SIM.q.cam)}renderer.setRenderTarget(prev)}catch(e){SIM.gpu=0;warnOnce('sim','simulated GPU load failed',e)}}
+
+/* ---------------- GL upload / compile instrumentation (soak and PERF.gl(true) only) ---------------- */
+const GLI={on:false,gl:null,orig:{},f:{buf:0,bufN:0,tex:0,texN:0,comp:0,compMs:0,link:0,linkMs:0},tot:{buf:0,tex:0,comp:0,link:0,compMs:0,linkMs:0}};
+function gliOn(){if(GLI.on)return;let gl;try{gl=renderer.getContext()}catch(e){return}if(!gl||typeof gl.bufferData!=='function')return;GLI.on=true;GLI.gl=gl;const F2=GLI.f,TT=GLI.tot;
+  const w=(n,fn)=>{const o=gl[n];if(typeof o!=='function')return;GLI.orig[n]=o;gl[n]=fn(o)};
+  w('bufferData',o=>function(t,d){const b=d&&typeof d==='object'&&d.byteLength|0;F2.buf+=b;F2.bufN++;TT.buf+=b;return o.apply(this,arguments)});
+  w('bufferSubData',o=>function(t,off,d){const b=d&&d.byteLength|0;F2.buf+=b;F2.bufN++;TT.buf+=b;return o.apply(this,arguments)});
+  w('texImage2D',o=>function(){let b=0;try{const a=arguments,l=a.length,src=a[l-1];if(l>=9){b=(a[3]|0)*(a[4]|0)*4}else if(src){b=((src.width||src.videoWidth||0)*(src.height||src.videoHeight||0)*4)|0}}catch(e){}F2.tex+=b;F2.texN++;TT.tex+=b;return o.apply(this,arguments)});
+  w('texSubImage2D',o=>function(){F2.texN++;return o.apply(this,arguments)});
+  w('compileShader',o=>function(){const t=pnow();try{return o.apply(this,arguments)}finally{F2.comp++;TT.comp++;const d=pnow()-t;F2.compMs+=d;TT.compMs+=d}});
+  w('linkProgram',o=>function(){const t=pnow();try{return o.apply(this,arguments)}finally{F2.link++;TT.link++;const d=pnow()-t;F2.linkMs+=d;TT.linkMs+=d}})}
+function gliOff(){if(!GLI.on)return;GLI.on=false;for(const n in GLI.orig)try{GLI.gl[n]=GLI.orig[n]}catch(e){}GLI.orig={}}
+function gliFrame(){const f=GLI.f,o={bufKB:Math.round(f.buf/1024),bufN:f.bufN,texKB:Math.round(f.tex/1024),texN:f.texN,comp:f.comp,link:f.link,compMs:+f.compMs.toFixed(1),linkMs:+f.linkMs.toFixed(1)};
+  f.buf=f.bufN=f.tex=f.texN=f.comp=f.link=0;f.compMs=f.linkMs=0;return o}
+
+/* ---------------- stability guards ---------------- */
+// An exception thrown out of frame() used to end the requestAnimationFrame chain (the game froze for good). The loop now
+// always schedules the next frame, and update / render / the world ticks are guarded so one bad entity can't stop drawing.
+function guardFn(name,get,set){let f;try{f=get()}catch(e){return}if(typeof f!=='function'||f.__perfG)return;
+  const w=function(){try{return f.apply(this,arguments)}catch(e){perfErr(name,e)}};w.__perfG=1;w.__orig=f;try{set(w)}catch(e){}}
+guardFn('update',()=>update,v=>{update=v});
+guardFn('render',()=>render,v=>{render=v});
+guardFn('worldTick',()=>worldTick,v=>{worldTick=v});
+guardFn('clientWorldTick',()=>clientWorldTick,v=>{clientWorldTick=v});
+guardFn('netTick',()=>netTick,v=>{netTick=v});
+// gfx5 rounds character rigs from a queue, up to 8 per frame; a body shape it has not seen costs ~5 ms (~12 ms on a laptop),
+// so a world load or a spawn wave made 40-170 ms frames. At most 2 queued rigs are offered per frame now (FIFO kept).
+const G5Q={hold:null,n:2};
+function g5Pre(){try{if(typeof G5==='undefined'||!G5||!G5.RG)return;const q=G5.RG.pend;if(q&&q.length>G5Q.n)G5Q.hold=q.splice(G5Q.n)}catch(e){}}
+function g5Post(){const h=G5Q.hold;if(!h)return;G5Q.hold=null;try{const q=G5.RG.pend;q.unshift.apply(q,h)}catch(e){}}
+// outermost frame wrapper: CPU time, interval, render totals, then the module's per-frame work
+// frame() takes dt=(now-last)/1000 capped at 50 ms but not at 0: a timestamp older than the previous one (the hidden-tab interval
+// calls frame(performance.now()), the next rAF stamp can be earlier; tools that drive frames) ran the world with negative dt;
+// a jump back of a minute pushed the infected chase heat to 120+ ('HUNTED · undefined'). Such a frame now gets dt 0.
+if(typeof frame==='function'){const _fr=frame;frame=function(now,hidden){const t0=pnow();F.calls=F.tris=F.pts=F.lines=F.passes=0;g5Pre();
+  try{if(typeof now==='number'&&typeof last==='number'&&now<last){last=now;MS.backT++}}catch(e){}
+  try{return _fr.apply(this,arguments)}finally{g5Post();try{postFrame(t0,pnow(),now,hidden)}catch(e){warnOnce('post','per-frame bookkeeping failed',e)}}}}
+if(typeof loop==='function'){loop=function(now){if(SK.on&&!SK.realLoop){requestAnimationFrame(loop);return}
+  try{lastRafT=performance.now();frame(now,false)}catch(e){perfErr('frame',e)}requestAnimationFrame(loop)}}
+// long tasks (any main-thread task over 50 ms, also outside frames: saves, spawns, timers)
+try{if(typeof PerformanceObserver==='function'&&PerformanceObserver.supportedEntryTypes&&PerformanceObserver.supportedEntryTypes.indexOf('longtask')>=0){
+  new PerformanceObserver(l=>{for(const e of l.getEntries()){MS.lt++;MS.ltMs+=e.duration;if(SK.on)SK.lt.push({step:SK.step,ms:Math.round(e.duration)})}}).observe({entryTypes:['longtask']})}}catch(e){}
+
+function inGameSafe(){try{return typeof inGame==='function'&&!!inGame()}catch(e){return false}}
+function cineOn(){try{return typeof CINE!=='undefined'&&CINE&&CINE.C&&!!CINE.C.on}catch(e){return false}}
+function photoOn(){try{return typeof PHM!=='undefined'&&PHM&&!!PHM.on}catch(e){return false}}
+function panelOpen(){try{const e=document.getElementById('g3ov');return !!e&&!e.classList.contains('hidden')}catch(e){return false}}
+
+function postFrame(t0,t1,now,hidden){const cpu=t1-t0;MS.frames++;MS.lastFrameT=t1;
+  MS.calls=F.calls;MS.tris=F.tris;MS.pts=F.pts;MS.lines=F.lines;MS.passes=F.passes;
+  let ivl=0;now=num(now,t1);if(!hidden){if(MS.last>0)ivl=now-MS.last;MS.last=now}const good=ivl>0&&ivl<250;
+  const i=MS.i;MS.cpu[i]=cpu;MS.ivl[i]=good?ivl:0;MS.gpu[i]=MS.gpuLast;MS.i=(i+1)%N;if(MS.cnt<N)MS.cnt++;
+  MS.cpuE+=(cpu-MS.cpuE)*.08;if(good)MS.ivlE+=(ivl-MS.ivlE)*.08;
+  MS.fpsN++;if(t1-MS.fpsT>=500){MS.fps=MS.fpsN*1000/Math.max(1,t1-MS.fpsT);MS.fpsN=0;MS.fpsT=t1}
+  gtPoll();
+  let pn=0;try{pn=renderer.info.programs?renderer.info.programs.length|0:0}catch(e){}MS.newProg=MS.progN?Math.max(0,pn-MS.progN):0;MS.progN=pn;
+  const gi=GLI.on?gliFrame():null;if(cpu>50){MS.spikeN++;const sp={t:Math.round(t1),cpu:+cpu.toFixed(1),gpu:+MS.gpuLast.toFixed(1),prog:MS.newProg,step:SK.on?SK.step:'',top:HP.on?hpFrameTop(4):null,gl:gi};
+    MS.spikes.push(sp);if(MS.spikes.length>60)MS.spikes.shift();if(SK.on&&SK.spikes.length<600)SK.spikes.push(sp)}
+  if(HP.on)hpFrameEnd();
+  if(SIM.cpu>0){const e=pnow()+SIM.cpu;while(pnow()<e){}}
+  const ig=inGameSafe();
+  try{aqTick(cpu,good?ivl:0,ig,hidden)}catch(e){warnOnce('aq','auto quality',e)}
+  try{drTick(good?ivl:0,ig,hidden)}catch(e){warnOnce('dr','dynamic resolution',e)}
+  try{cuTick(ig)}catch(e){warnOnce('cu','culling',e)}
+  try{if(OV.mode)ovTick(t1)}catch(e){warnOnce('ov','overlay',e)}
+  if((MS.frames%20)===0){try{uiEnsure()}catch(e){}try{ltTick(ig)}catch(e){}}
+  try{lkTick()}catch(e){}}
+
+/* ---------------- hook / function profiler (overlay "Full" mode, soak) ---------------- */
+const HP={on:false,recs:[],wrapped:[],core:[],secs:null,nl:null,label:new WeakMap()};
+const HP_HOOKS=['render','hud','playerTick','anyTick','worldTick','clientTick','status','minimap'];
+function hpSrc(){try{const t=SCRIPT_EL&&SCRIPT_EL.text;return typeof t==='string'?t:''}catch(e){return''}}
+function hpSecs(){if(HP.secs)return HP.secs;const t=hpSrc(),a=[],re=/\/\* ={5,} ([^=\n]+?) ={5,} \*\//g;let m;while((m=re.exec(t)))a.push([m.index,m[1].trim()]);
+  const nl=[];for(let i=t.indexOf('\n');i>=0;i=t.indexOf('\n',i+1))nl.push(i);HP.nl=nl;HP.secs=a;return a}
+function hpWhere(f){const c=HP.label.get(f);if(c)return c;let lab=(f&&f.name)||'anon';
+  try{const s=Function.prototype.toString.call(f),t=hpSrc();const i=s.length>12?t.indexOf(s):-1;
+    if(i>=0){const a=hpSecs();let lo=0,hi=a.length-1,k=-1;while(lo<=hi){const m=(lo+hi)>>1;if(a[m][0]<=i){k=m;lo=m+1}else hi=m-1}
+      const mod=k>=0?a[k][1].split(':')[0].trim():'core';const nl=HP.nl,lineOf=p=>{let l=0,h=nl.length-1,ln=0;while(l<=h){const m=(l+h)>>1;if(nl[m]<p){ln=m+1;l=m+1}else h=m-1}return ln};
+      lab=mod.slice(0,26)+' · '+((f&&f.name)||'anon')+' +'+(lineOf(i)-(k>=0?lineOf(a[k][0]):0))}}catch(e){}
+  HP.label.set(f,lab);return lab}
+function hpRec(kind,f){const r={kind,f,lab:null,t:0,n:0,max:0,ft:0};HP.recs.push(r);return r}
+// core functions called through their bindings every frame
+const HP_CORE=[['update',()=>update,v=>{update=v}],['render',()=>render,v=>{render=v}],['gfxRender',()=>gfxRender,v=>{gfxRender=v}],['updateHud',()=>updateHud,v=>{updateHud=v}],
+  ['updateNpcs',()=>updateNpcs,v=>{updateNpcs=v}],['updateAnimals',()=>updateAnimals,v=>{updateAnimals=v}],['updateProjs',()=>updateProjs,v=>{updateProjs=v}],
+  ['updateParticles',()=>updateParticles,v=>{updateParticles=v}],['updateEvents',()=>updateEvents,v=>{updateEvents=v}],['pkMove',()=>pkMove,v=>{pkMove=v}],
+  ['actionTick',()=>actionTick,v=>{actionTick=v}],['updateVM',()=>updateVM,v=>{updateVM=v}],['updateNearGrass',()=>updateNearGrass,v=>{updateNearGrass=v}],
+  ['drawMinimap',()=>drawMinimap,v=>{drawMinimap=v}],['renderStatus',()=>renderStatus,v=>{renderStatus=v}],['netTick',()=>netTick,v=>{netTick=v}],
+  ['updateRain',()=>updateRain,v=>{updateRain=v}],['worldTick',()=>worldTick,v=>{worldTick=v}],['interactTarget',()=>interactTarget,v=>{interactTarget=v}],['aim',()=>aim,v=>{aim=v}]];
+function hpWrapCall(r,f){const w=function(a,b,c,d){const t=pnow();try{return f.apply(this,arguments)}finally{const x=pnow()-t;r.t+=x;r.ft+=x;r.n++;if(x>r.max)r.max=x}};
+  w.__perfH=f;try{w.toString=()=>Function.prototype.toString.call(f)}catch(e){}return w}
+function hpOn(){if(HP.on)return;HP.on=true;HP.recs.length=0;
+  try{for(const n of HP_HOOKS){const L=HOOKS[n];if(!L)continue;for(let i=0;i<L.length;i++){const f=L[i];if(typeof f!=='function'||f.__perfH)continue;const r=hpRec('hook:'+n,f);const w=hpWrapCall(r,f);L[i]=w;HP.wrapped.push([L,f,w])}}}catch(e){}
+  for(const [n,g,s] of HP_CORE){try{const f=g();if(typeof f!=='function'||f.__perfH)continue;const r=hpRec('fn',f);r.lab='core · '+n+'()';const w=hpWrapCall(r,f);s(w);HP.core.push([g,s,f,w])}catch(e){}}}
+function hpOff(){if(!HP.on)return;HP.on=false;for(const [L,f,w] of HP.wrapped){const j=L.indexOf(w);if(j>=0)L[j]=f}HP.wrapped.length=0;
+  for(let i=HP.core.length-1;i>=0;i--){const [g,s,f,w]=HP.core[i];try{if(g()===w)s(f)}catch(e){}}HP.core.length=0}
+function hpLab(r){if(!r.lab)r.lab=(r.kind==='fn'?'':r.kind.slice(5)+' · ')+hpWhere(r.f);return r.lab}
+function hpFrameTop(k){const a=[];for(const r of HP.recs)if(r.ft>1)a.push(r);a.sort((x,y)=>y.ft-x.ft);return a.slice(0,k).map(r=>hpLab(r)+' '+r.ft.toFixed(1)+'ms')}
+function hpFrameEnd(){for(const r of HP.recs)r.ft=0}
+function hpTop(k,hooksOnly){const a=HP.recs.filter(r=>r.n>0&&(!hooksOnly||r.kind!=='fn')).sort((x,y)=>y.t/Math.max(1,MS.frames)-x.t/Math.max(1,MS.frames));
+  return a.slice(0,k).map(r=>({lab:hpLab(r),ms:r.t,n:r.n,max:+r.max.toFixed(2)}))}
+function hpReset(){for(const r of HP.recs){r.t=0;r.n=0;r.max=0;r.ft=0}HP.f0=MS.frames}
+
+/* ---------------- overlay ---------------- */
+const OV={mode:0,el:null,txt:null,cv:null,g:null,t:0,gt:0,f0:0,hpF0:0};
+const OV_CSS=`#perfOv{position:fixed;left:10px;top:50%;transform:translateY(-50%);z-index:19;pointer-events:none;display:none;font:12px/1.38 "Roboto Condensed",Arial Narrow,Arial,sans-serif;
+ color:#e4ead2;background:rgba(10,10,9,.74);padding:6px 9px 7px;border-left:3px solid #71863a;letter-spacing:.02em;min-width:250px;max-width:360px;box-shadow:0 4px 18px rgba(0,0,0,.35)}
+#perfOv .ph{font-weight:700;font-size:15px;color:#fff;letter-spacing:.06em}#perfOv .ph small{font-size:11px;color:#9b9488;font-weight:400;margin-left:6px}
+#perfOv canvas{display:block;margin:4px 0 4px;width:250px;height:58px;background:rgba(0,0,0,.25)}
+#perfOv pre{margin:0;font:inherit;white-space:pre}#perfOv .k{color:#9b9488}
+#perfNote{position:fixed;left:50%;top:84px;transform:translateX(-50%);z-index:21;pointer-events:none;background:rgba(28,27,24,.94);border-left:3px solid #d8b24a;color:#e3dccf;
+ font:14px/1.4 "Roboto Condensed",Arial,sans-serif;padding:9px 14px;max-width:min(560px,calc(100vw - 32px));box-shadow:0 8px 30px rgba(0,0,0,.45);opacity:0;transition:opacity .5s}
+#perfNote.on{opacity:1}#perfNote b{color:#d8b24a}
+#perfLoadTip{display:block;margin-top:12px;font-size:12px;letter-spacing:.12em;color:#7d776c;text-align:center}`;
+try{const s=document.createElement('style');s.textContent=OV_CSS;document.head.appendChild(s)}catch(e){}
+function ovBuild(){if(OV.el)return;const d=document.createElement('div');d.id='perfOv';const h=document.createElement('div');h.className='ph';d.appendChild(h);OV.h=h;
+  const c=document.createElement('canvas');c.width=250;c.height=58;d.appendChild(c);OV.cv=c;try{OV.g=c.getContext('2d')}catch(e){OV.g=null}
+  const p=document.createElement('pre');d.appendChild(p);OV.txt=p;document.body.appendChild(d);OV.el=d}
+function overlay(mode){if(mode===undefined)mode=(OV.mode+1)%3;mode=[0,1,2].indexOf(+mode)>=0?+mode:0;OV.mode=mode;st.s.overlay=mode;save();
+  try{ovBuild();OV.el.style.display=mode?'block':'none'}catch(e){}
+  if(mode===2&&!HP.on&&!SK.on){hpOn();hpReset();OV.hpOwn=true}else if(mode!==2&&OV.hpOwn&&!SK.on){hpOff();OV.hpOwn=false}
+  OV.t=0;uiSync();return mode}
+function fmtN(n){n=+n||0;return n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e4?(n/1e3).toFixed(1)+'k':String(Math.round(n))}
+function pct(a,p){const b=[];for(let i=0;i<a.length;i++)if(a[i]>0)b.push(a[i]);if(!b.length)return 0;b.sort((x,y)=>x-y);return b[Math.min(b.length-1,Math.floor(b.length*p))]}
+function entCounts(){const L=(n,f)=>{try{const a=f();return a&&typeof a.length==='number'?a.length:a&&typeof a.size==='number'?a.size:0}catch(e){return 0}};
+  return{npcs:L('npcs',()=>npcs),zombies:L('zombies',()=>zombies),animals:L('animals',()=>animals),vehicles:L('vehicles',()=>vehicles),ents:L('ents',()=>entsArr()),deps:L('deps',()=>deps),
+    boxes:L('boxes',()=>boxes),pieces:L('pieces',()=>pieces),projs:L('projs',()=>projs),avatars:(()=>{try{return Object.keys(avatars).length}catch(e){return 0}})()}}
+function entsArr(){return entsArr.f?entsArr.f():(entsArr.f=new Function('return typeof ents!=="undefined"?ents:[]'))()}
+function memInfo(){try{const m=renderer.info.memory;return{geo:m.geometries|0,tex:m.textures|0,prog:renderer.info.programs?renderer.info.programs.length:0}}catch(e){return{geo:0,tex:0,prog:0}}}
+function heapMB(){try{const m=performance.memory;return m?m.usedJSHeapSize/1048576:0}catch(e){return 0}}
+function ovTick(t){if(!OV.el)ovBuild();if(t-OV.gt>=100){OV.gt=t;ovGraph()}if(t-OV.t<250)return;OV.t=t;
+  const fps=MS.fps,iv=pct(MS.ivl,.5),p95=pct(MS.ivl,.95),cpu=MS.cpuE,gpu=GT.ok&&MS.gpuN?GT.p50:0;
+  OV.h.innerHTML=Math.round(fps)+' FPS<small>'+(iv?iv.toFixed(1):'–')+' ms · p95 '+(p95?p95.toFixed(1):'–')+(GT.ok?'':' · no GPU timer')+'</small>';
+  const g3=g3s(),sc=(()=>{try{return G3.effScale()}catch(e){return 1}})();let res='';try{if(ppActive())res=GFX.w+'×'+GFX.h;else{renderer.getDrawingBufferSize(GFX.v2);res=GFX.v2.x+'×'+GFX.v2.y}}catch(e){}
+  let s='CPU '+cpu.toFixed(1)+' ms'+(gpu?'   GPU '+gpu.toFixed(1)+' ms':'')+'\n';
+  s+='res '+res+'  scale '+Math.round(sc*100)+'%'+(DR.on?'  dyn '+Math.round(DR.s*100)+'% → '+drTarget()+' fps'+(DR.cpuBound?' (CPU-bound)':''):'')+'\n';
+  s+='preset '+(g3?g3.preset:'?')+'   culled '+CU.culled+(st.s.cull?'':' (off)')+'\n';
+  if(OV.mode>=2){const m=memInfo(),E=entCounts();
+    s+='draws '+MS.calls+'  tris '+fmtN(MS.tris)+'  pts '+fmtN(MS.pts)+'  lines '+fmtN(MS.lines)+'  passes '+MS.passes+'\n';
+    s+='programs '+m.prog+'  geometries '+m.geo+'  textures '+m.tex+'\n';
+    const hp=heapMB();s+=(hp?'JS heap '+hp.toFixed(0)+' MB   ':'')+'spikes>50ms '+MS.spikeN+'  long tasks '+MS.lt+'\n';
+    s+='npcs '+E.npcs+' zombies '+E.zombies+' animals '+E.animals+' vehicles '+E.vehicles+'\n';
+    s+='ents '+E.ents+' deps '+E.deps+' boxes '+E.boxes+' pieces '+E.pieces+' projs '+E.projs+'\n';
+    if(ERR.n)s+='guarded errors '+ERR.n+'\n';
+    if(HP.on){const fr=Math.max(1,MS.frames-(HP.f0||0));const top=hpTop(7);if(top.length){s+='heaviest per frame:\n';for(const r of top)s+='  '+(r.ms/fr).toFixed(2)+' ms  '+r.lab.slice(0,46)+'\n'}
+      if(fr>600)hpReset()}}
+  OV.txt.textContent=s}
+function ovGraph(){const g=OV.g;if(!g)return;const W=250,H=58,sc=H/50;g.clearRect(0,0,W,H);
+  g.fillStyle='rgba(255,255,255,.10)';g.fillRect(0,H-16.7*sc,W,1);g.fillRect(0,H-33.3*sc,W,1);
+  const n=MS.cnt,start=(MS.i-n+N)%N,x0=W-n;
+  g.fillStyle='rgba(160,170,150,.55)';for(let k=0;k<n;k++){const v=MS.ivl[(start+k)%N];if(v>0)g.fillRect(x0+k,H-Math.min(H,v*sc),1,Math.min(H,v*sc))}
+  const line=(arr,col)=>{g.strokeStyle=col;g.lineWidth=1.2;g.beginPath();let pen=false;for(let k=0;k<n;k++){const v=arr[(start+k)%N];if(!(v>0)){pen=false;continue}const y=H-Math.min(H,v*sc);if(pen)g.lineTo(x0+k+.5,y);else{g.moveTo(x0+k+.5,y);pen=true}}g.stroke()};
+  line(MS.cpu,'#a4c35a');if(GT.ok)line(MS.gpu,'#f0a050')}
+addEventListener('keydown',e=>{try{if(e.repeat)return;const t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))return;
+  let want='\\';try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.key==='function'){const k=OPT.key('perfOverlay','\\');if(typeof k==='string'&&k)want=k}}catch(_){}
+  if(e.key===want||(want==='\\'&&e.code==='Backslash'&&e.key!=='#')){e.preventDefault();overlay()}}catch(err){}});
+
+/* ---------------- one-time note ---------------- */
+function note(html,ms){try{let n=document.getElementById('perfNote');if(!n){n=document.createElement('div');n.id='perfNote';document.body.appendChild(n)}n.innerHTML=html;
+  requestAnimationFrame(()=>n.classList.add('on'));clearTimeout(note.t);note.t=setTimeout(()=>n.classList.remove('on'),ms||9000)}catch(e){}
+  if(!document.getElementById('perfNote'))try{const txt=String(html).replace(/<[^>]+>/g,'');if(typeof hudToast==='function')hudToast(txt,'info');else if(typeof feedMsg==='function'&&S)feedMsg(txt)}catch(e){}}
+
+/* ---------------- device hints ---------------- */
+function hints(){const h={dpr:num(window.devicePixelRatio,1),cores:num(navigator.hardwareConcurrency,0),mem:num(navigator.deviceMemory,0),w:innerWidth|0,h:innerHeight|0,
+    gl2:false,maxTex:0,vendor:'',gpu:'',tier:'unknown',px:0};
+  try{h.gl2=!!renderer.capabilities.isWebGL2;h.maxTex=num(renderer.capabilities.maxTextureSize,0)}catch(e){}
+  try{const gl=renderer.getContext();const x=gl.getExtension('WEBGL_debug_renderer_info');
+    if(x&&typeof x.UNMASKED_RENDERER_WEBGL==='number'){h.vendor=String(gl.getParameter(x.UNMASKED_VENDOR_WEBGL)||'');h.gpu=String(gl.getParameter(x.UNMASKED_RENDERER_WEBGL)||'')}
+    else if(typeof gl.RENDERER==='number')h.gpu=String(gl.getParameter(gl.RENDERER)||'')}catch(e){}
+  const r=h.gpu+' '+h.vendor;
+  if(/swiftshader|llvmpipe|softpipe|software|basic render/i.test(r))h.tier='software';
+  else if(/nvidia|geforce|quadro|rtx\s?\d|gtx\s?\d|radeon\s*(rx|pro|r9|vii)|\brx\s?\d{3,4}|arc\s*a\d|firepro/i.test(r))h.tier='discrete';
+  else if(/apple\s*m\d/i.test(r))h.tier='apple';
+  else if(/intel|iris|uhd|hd graphics|radeon\(tm\)\s*graphics|vega\s*\d+\s*graphics|mali|adreno|powervr|apple\s*(a\d|gpu)/i.test(r))h.tier='integrated';
+  try{renderer.getDrawingBufferSize(GFX.v2);h.px=Math.round(GFX.v2.x*GFX.v2.y)}catch(e){h.px=Math.round(h.w*h.h*h.dpr*h.dpr)}
+  return h}
+
+/* ---------------- auto quality ---------------- */
+// relative GPU cost of each preset against High at the same view (PERF.calib() at 2x scale in Marrow Creek: ultra 1.0,
+// medium 0.80, low 0.24; weaker GPUs spend relatively more on shadows and MSAA, hence the slightly wider spread)
+const AQ_COST={ultra:1.05,high:1,medium:.78,low:.3,lowest:.22};
+const AQ_ORDER=['ultra','high','medium','low','lowest'];
+const AQ={ph:'idle',force:false,t0:0,warmN:0,ivl:[],cpu:[],gpu:[],snap:'',res:null,why:'',lastIn:0};
+function g3Snap(){try{const s=Object.assign({},G3.st.s);delete s.fov;delete s.fps;let x='';try{x=JSON.stringify(G4.get())+JSON.stringify(G5.get())}catch(e){}return JSON.stringify(s)+x}catch(e){return''}}
+function g3IsDefault(){try{const s=G3.st.s,P0=G3.PRESETS&&G3.PRESETS.high;if(!P0)return true;if(s.preset!=='high')return false;for(const k in P0)if(s[k]!==P0[k])return false;
+    if(s.dyn!==true||s.bright!==100||s.gamma!==100||s.sat!==100||s.sharpAmt!==55)return false;
+    try{const a=G4.get();for(const k in a)if(a[k]!==true)return false}catch(e){}try{const b=G5.get();for(const k in b)if(b[k]!==true)return false}catch(e){}
+    return true}catch(e){return true}}
+function aqInit(){if(st.s.auto)return;if(g3s()&&!g3IsDefault()){st.s.auto={done:true,skipped:'manual',at:Date.now()};save();return}
+  AQ.ph='wait'}
+function bench(){AQ.force=true;AQ.ph='wait';AQ.warmN=0;AQ.ivl=[];AQ.cpu=[];AQ.gpu=[];AQ.t0=0;
+  if(!inGameSafe())note('Graphics will be measured when the game starts.',4000);return'measuring at the next frames in game'}
+function aqTick(cpu,ivl,ig,hidden){if(AQ.ph==='idle'||AQ.ph==='done'||SK.on)return;const t=pnow();
+  const ok=ig&&!hidden&&!cineOn()&&!photoOn()&&!(typeof document!=='undefined'&&document.hidden)&&ivl>0&&!panelOpen();
+  if(AQ.ph==='wait'){if(!ok)return;AQ.ph='warm';AQ.t0=t;AQ.warmN=0;AQ.snap=g3Snap();drSet(1,true);return}
+  if(!AQ.force&&g3Snap()!==AQ.snap){AQ.ph='done';st.s.auto={done:true,skipped:'changed during detection',at:Date.now()};save();return}
+  if(panelOpen()&&!AQ.force){AQ.ph='done';st.s.auto={done:true,skipped:'settings opened during detection',at:Date.now()};save();return}
+  if(AQ.ph==='warm'){if(ok&&MS.newProg===0)AQ.warmN++;if(AQ.warmN>=90&&t-AQ.t0>2200){AQ.ph='meas';AQ.ivl=[];AQ.cpu=[];AQ.gpu=[];AQ.gpuN0=MS.gpuN;AQ.t1=t}return}
+  if(AQ.ph==='meas'){if(ok&&MS.newProg===0){AQ.ivl.push(ivl);AQ.cpu.push(cpu);if(GT.ok&&MS.gpuN>AQ.gpuN0)AQ.gpu.push(MS.gpuLast)}
+    const enough=AQ.ivl.length>=150&&(!GT.ok||AQ.gpu.length>=90);
+    if(enough||(t-AQ.t1>20000&&AQ.ivl.length>=40)){const res=aqDecide();aqApply(res)}}}
+const med=a=>{if(!a.length)return 0;const b=a.slice().sort((x,y)=>x-y);return b[b.length>>1]};
+const pctl=(a,p)=>{if(!a.length)return 0;const b=a.slice().sort((x,y)=>x-y);return b[Math.floor((b.length-1)*p)]};
+function aqDecide(){return aqDecideWith({ivl:med(AQ.ivl),cpu:med(AQ.cpu),gpu:AQ.gpu.length>=20?pctl(AQ.gpu,.3):0,n:AQ.ivl.length},hints())}
+// pure decision (testable): m = medians measured at the current preset {ivl,cpu,gpu}, h = device hints
+function aqDecideWith(m,h,basePreset){const ivl=num(m.ivl,16.7),cpu=num(m.cpu,0),gpu=num(m.gpu,0);let s=null;try{s=Object.assign({},G3.st.s)}catch(e){}
+  const bp=basePreset||(s&&s.preset);const base=bp&&AQ_COST[bp]?bp:'high';const why=[];
+  const budget=1000/60;let pick='high';
+  if(h.tier==='software'){pick='lowest';why.push('software renderer')}
+  else if(gpu>0){// predict each preset's GPU time from the measured one. When the GPU time is close to the CPU time the GPU was
+    // waiting for draw calls, so the measurement is only an upper bound: it can't argue for a lower preset by itself.
+    const g1=gpu/AQ_COST[base],gpuB=gpu>cpu*1.25;pick='lowest';for(const p of AQ_ORDER){if(g1*AQ_COST[p]<=budget*.8){pick=p;break}}
+    if(!gpuB&&AQ_ORDER.indexOf(pick)>AQ_ORDER.indexOf(base)&&gpu<=budget*1.2)pick=base;
+    why.push('GPU '+gpu.toFixed(1)+' ms at '+base+(gpuB?'':' (GPU waits on the CPU)'));if(pick==='ultra'&&!(h.tier==='discrete'&&g1*AQ_COST.ultra<=budget*.5&&gpuB))pick=base==='ultra'?'ultra':'high'}
+  else{// no GPU timer: frame interval (vsync-capped) only
+    if(ivl<=18.5)pick='high';else if(ivl<=24)pick='medium';else if(ivl<=38)pick='low';else pick='lowest';why.push('frame '+ivl.toFixed(1)+' ms (no GPU timer)')}
+  // device hints
+  if(h.tier==='integrated'&&AQ_ORDER.indexOf(pick)<AQ_ORDER.indexOf('medium')&&!(gpu>0&&gpu/AQ_COST[base]*AQ_COST.high<budget*.45)){pick='medium';why.push('integrated GPU')}
+  if(h.maxTex&&h.maxTex<8192&&AQ_ORDER.indexOf(pick)<AQ_ORDER.indexOf('medium')){pick='medium';why.push('old GPU')}
+  if(h.mem&&h.mem<=4&&AQ_ORDER.indexOf(pick)<AQ_ORDER.indexOf('medium')){pick='medium';why.push(h.mem+' GB memory')}
+  // CPU-bound: lower details that cost draw calls and pick a reachable target
+  let target=60;const cpuB=cpu>budget*.85;
+  if(cpuB){why.push('CPU '+cpu.toFixed(1)+' ms');if(AQ_ORDER.indexOf(pick)<AQ_ORDER.indexOf('medium'))pick='medium';target=cpu>budget*1.6?30:cpu>budget*1.05?45:60}
+  if(gpu>0&&target===60){const pg=gpu/AQ_COST[base]*AQ_COST[pick];if(pg>1000/45*.9)target=30;else if(pg>budget*.95)target=45}
+  else if(!gpu&&pick==='lowest'&&ivl>40)target=30;
+  if(h.cores&&h.cores<=4&&target===60&&cpu>budget*.6){target=45;why.push(h.cores+' cores')}
+  return{pick,target,gpu:+gpu.toFixed(2),cpu:+cpu.toFixed(2),ivl:+ivl.toFixed(2),base,n:m.n|0,why:why.join(', '),hints:h}}
+const PNAME={ultra:'Ultra',high:'High',medium:'Medium',low:'Low',lowest:'Lowest'};
+// 'Lowest' = Low without sun shadows and grass. The HDR pipeline stays on: without it the scene is drawn straight into the
+// canvas, whose 4x MSAA (the context is created antialiased) made it slower on the GPU than Low's FXAA (measured 0.62 vs 0.24).
+function presetLowest(){GFXS.preset('low');GFXS.set('shadow','off');GFXS.set('grass','off')}// shows as Custom in the panel; gfx4 / gfx5 stay on their Low tier (q low)
+function aqApply(r){AQ.ph='done';AQ.res=r;let ok=true;
+  try{if(typeof GFXS!=='undefined'&&GFXS&&typeof GFXS.preset==='function'){if(r.pick==='lowest')presetLowest();else GFXS.preset(r.pick)}else ok=false}catch(e){ok=false}
+  st.s.target=r.target;st.s.auto={done:true,pick:r.pick,target:r.target,gpu:r.gpu,cpu:r.cpu,ivl:r.ivl,why:r.why,gpuName:r.hints.gpu,tier:r.hints.tier,at:Date.now(),forced:AQ.force};save();
+  AQ.force=false;AQ.snap='';drSet(1,true);
+  if(ok)note('Graphics set to <b>'+PNAME[r.pick]+'</b> for smooth play'+(r.target<60?' (target '+r.target+' fps)':'')+' — change it any time in Settings › Graphics.',9500);
+  try{console.log('[perf] auto quality:',PNAME[r.pick],'target',r.target,'fps ·',r.why,'· cpu',r.cpu,'ms · ivl',r.ivl,'ms · gpu',r.gpu,'ms ·',r.hints.gpu)}catch(e){}uiSync()}
+
+/* ---------------- dynamic resolution ---------------- */
+const DR={on:false,s:1,min:.6,cool:0,slow:0,fast:0,probe:null,lock:0,lockN:0,back:8,lastUp:0,lastUpT:-1e9,lastDown:-1e9,upAt:0,osc:0,cpuBound:false,changes:0,log:[]};
+function drTarget(){const o=+optGet('targetFps');if(o===30||o===45||o===60)return o;return st.s.target||60}
+function prApply(){try{const nat=cl(num(window.devicePixelRatio,1)||1,.5,3),W=Math.max(1,innerWidth||1),H=Math.max(1,innerHeight||1),maxD=num(G3.st.maxD,4096);
+  let pr=ppActive()||(POSTFX.enabled&&!POSTFX.failed&&!GFX.tried)?nat:nat*G3.effScale();pr=Math.min(pr,maxD/W,maxD/H);pr=cl(pr,.25,4);
+  if(Math.abs(pr-renderer.getPixelRatio())>.01){renderer.setPixelRatio(pr);renderer.setSize(innerWidth,innerHeight,false)}}catch(e){}}
+function drSet(s,quiet){s=Math.round(cl(s,DR.min,1)*20)/20;try{if(!G3||!G3.st)return}catch(e){return}
+  if(Math.abs(num(G3.st.dyn,1)-s)<.001){DR.s=s;return}DR.s=s;G3.st.dyn=s;if(!quiet){DR.changes++;DR.log.push([Math.round(pnow()),s]);if(DR.log.length>60)DR.log.shift()}
+  if(!ppActive())prApply()}
+function drTick(ivl,ig,hidden){const g3=g3s();if(!g3)return;
+  // gfx3's own step controller stays parked whenever its toggle is on; this controller replaces it
+  if(g3.dyn){try{G3.st.dy.hold=1e15}catch(e){}}
+  const want=!!g3.dyn&&optGet('dynRes')!==false&&drTarget()>0;
+  if(!want){if(DR.on){DR.on=false;if(g3.dyn)drSet(1,true)}return}
+  if(!DR.on){DR.on=true;DR.s=num(G3.st.dyn,1);DR.cool=0;DR.slow=DR.fast=0;DR.probe=null}
+  if(Math.abs(num(G3.st.dyn,1)-DR.s)>.001)DR.s=num(G3.st.dyn,1);// gfx3 resets it to 1 when settings change
+  if(AQ.ph==='warm'||AQ.ph==='meas'){if(DR.s!==1)drSet(1,true);return}
+  const t=pnow(),dt=Math.min(.1,Math.max(0,(t-(DR.lt||t))/1000));DR.lt=t;
+  if(!ig||hidden||cineOn()||photoOn()||dt<=0)return;
+  const T=drTarget(),budget=1000/T;if(t<DR.cool)return;
+  const g=GT.ok&&MS.gpuN>20?GT.p30:0,iv=MS.ivlE;
+  if(g>0){// GPU time known. The timer measures GPU elapsed time, which includes idle gaps while the CPU is still submitting
+    // draw calls: GPU time close to the CPU time means the GPU is waiting on the CPU (lower resolution would not help).
+    const cpu=MS.cpuE,gpuB=g>cpu*1.2;DR.cpuBound=!gpuB&&(cpu>budget*.85||iv>budget*1.12);
+    if(g>budget*.9&&gpuB){DR.slow+=dt;DR.fast=0;if(DR.slow>.6&&DR.s>DR.min){const k=Math.sqrt(budget*.8/g);drSet(cl(DR.s*k,DR.s-.2,DR.s-.05));DR.cool=t+700;DR.slow=0;
+        if(t-DR.lastUpT<15000)DR.osc=Math.min(4,(DR.osc||0)+1);else if(t-DR.lastDown>30000)DR.osc=0;DR.lastDown=t;DR.upAt=t+4000*Math.pow(2,DR.osc)}}
+    else{DR.slow=Math.max(0,DR.slow-dt);const up=Math.min(1,DR.s+.05),pred=g*(up*up)/(DR.s*DR.s),room=gpuB?pred<budget*.72:g<budget*.8;
+      if(DR.s<1&&room&&t>(DR.upAt||0)){DR.fast+=dt;if(DR.fast>1.5){drSet(g<budget*.45&&MS.cpuE<budget*.7?Math.min(1,DR.s+.1):up);DR.lastUpT=t;DR.cool=t+1000;DR.fast=0}}else DR.fast=Math.max(0,DR.fast-dt*2)}
+    return}
+  // no GPU timer: frame interval with probe-and-revert (a step that doesn't help is undone and locked out, doubling each time)
+  if(DR.probe){const p=DR.probe;if(t<p.until){if(p.up&&iv>budget*1.08){drSet(p.from);DR.back=Math.min(64,DR.back*2);DR.probe=null;DR.cool=t+1500}return}
+    DR.probe=null;if(!p.up&&iv>p.pre*.96){drSet(p.from);DR.lockN=(DR.lockN||0)+1;DR.lock=t+Math.min(240000,30000*Math.pow(2,DR.lockN-1));DR.cpuBound=true}else if(p.up)DR.back=8;DR.cool=t+800;return}
+  if(iv>budget*1.12){DR.slow+=dt;DR.fast=0;if(DR.slow>1&&DR.s>DR.min&&t>DR.lock){const from=DR.s;drSet(DR.s-.1);DR.probe={up:false,from,pre:iv,until:t+2000};DR.slow=0;DR.cpuBound=false}}
+  else{DR.slow=Math.max(0,DR.slow-dt);if(DR.s<1){if(iv<budget*.85){DR.fast+=dt;if(DR.fast>3){drSet(DR.s+.05);DR.fast=0;DR.cool=t+1500}}
+    else if(t-DR.lastUp>DR.back*1000){DR.lastUp=t;const from=DR.s;drSet(DR.s+.05);DR.probe={up:true,from,pre:iv,until:t+2000}}}}}
+
+/* ---------------- small-object culling ---------------- */
+// Props that cover less than ~2 pixels still cost a draw call each (most of a frame's CPU time goes into three.js draw
+// submission). They are moved to camera layer 31 (the camera only renders layer 0) and back when they grow on screen.
+// .visible is never touched, so module code that hides / shows things keeps working. Lights, emissive and additive
+// materials, instanced, skinned and camera-attached meshes are never culled.
+const CU={list:[],set:new Set(),i:0,rebT:0,culled:0,mask:1<<31,lastCam:null,T:1,sph:null,on:false};
+function cuOK(o){if(!o.isMesh||o.isInstancedMesh||o.isSkinnedMesh||o.frustumCulled===false||!o.geometry||!o.geometry.attributes||!o.geometry.attributes.position)return false;
+  if(o.userData&&o.userData.noCull)return false;const m=o.material;if(!m||Array.isArray(m))return false;
+  if(!(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial))return false;if(m.blending===THREE.AdditiveBlending||m.emissiveMap)return false;
+  if(m.emissive&&(m.emissive.r+m.emissive.g+m.emissive.b)*num(m.emissiveIntensity,1)>.02)return false;if(m.color&&(m.color.r>1.2||m.color.g>1.2||m.color.b>1.2))return false;return true}
+function cuRebuild(){const L=CU.list,keep=new Set(),M=CU.mask;L.length=0;
+  const walk=o=>{if(o===camera)return;const lm=o.layers?o.layers.mask:1;if(lm===M&&!CU.set.has(o)){o.layers.mask=1}// a clone of a culled mesh
+    if(o.visible===false)return;if(o.isMesh&&(o.layers.mask===1||CU.set.has(o))&&cuOK(o)){if(!o.geometry.boundingSphere){try{o.geometry.computeBoundingSphere()}catch(e){}}if(o.geometry.boundingSphere){L.push(o);keep.add(o)}}
+    const ch=o.children;for(let i=0;i<ch.length;i++)walk(ch[i])};
+  walk(scene);for(const o of CU.set)if(!keep.has(o)){o.layers.mask=1;CU.set.delete(o)}CU.culled=CU.set.size}
+function cuThreshold(){const g=g3s();const p=g?g.preset:'high';const q=g&&g.q==='low';return p==='low'||q?2:p==='medium'?1.4:p==='ultra'?.75:1}
+function cuRestore(){for(const o of CU.set)o.layers.mask=1;CU.set.clear();CU.culled=0;CU.list.length=0;CU.rebT=0}
+function cuTick(ig){const want=st.s.cull&&optGet('perfCull')!==false;if(!want||!ig||!S){if(CU.set.size&&!want)cuRestore();CU.on=false;return}CU.on=true;
+  if(!CU.sph){CU.sph=new THREE.Sphere();CU.lastCam=new THREE.Vector3(1e9,0,0)}
+  const t=pnow();if(t>CU.rebT){CU.rebT=t+2000;cuRebuild()}const L=CU.list,n=L.length;if(!n)return;
+  const cp=camera.position,jump=cp.distanceToSquared(CU.lastCam)>225;CU.lastCam.copy(cp);
+  let H=720;try{if(ppActive())H=GFX.h;else H=renderer.domElement.height}catch(e){}const K=(H*.5)/Math.tan((camera.fov||75)*Math.PI/360),T=cuThreshold(),T2=T*1.3,sph=CU.sph;
+  const cnt=jump?n:Math.max(64,Math.ceil(n/8));
+  for(let k=0;k<cnt;k++){if(CU.i>=n)CU.i=0;const o=L[CU.i++];const bs=o.geometry&&o.geometry.boundingSphere;if(!bs)continue;sph.copy(bs).applyMatrix4(o.matrixWorld);
+    const d=Math.max(.05,sph.center.distanceTo(cp)-sph.radius*.5),px=sph.radius/d*K;const c=CU.set.has(o);
+    if(c){if(px>T2){o.layers.mask=1;CU.set.delete(o)}}else if(px<T&&o.layers.mask===1){o.layers.mask=CU.mask;CU.set.add(o)}}
+  CU.culled=CU.set.size}
+onHook('newGame',()=>{CU.set.clear();CU.list.length=0;CU.rebT=0;CU.culled=0});
+
+/* ---------------- plants: merge each plant's parts per material ---------------- */
+// hempMesh builds 24 meshes (6 stalks, 18 leaves) with their own geometry and two fresh materials per plant: 79 plants made
+// ~1900 objects / geometries and up to 24 draw calls each. The originals still run (same random numbers, so seeded worlds and
+// saves are unchanged); their parts are then merged into one mesh per material with shared materials.
+const PM={mats:new Map(),geo:0,saved:0};
+function pmMat(m){const k=[m.type,m.color?m.color.getHexString():'',num(m.roughness,1),num(m.metalness,0),!!m.flatShading].join('|');let r=PM.mats.get(k);
+  if(!r){r=m.clone();PM.mats.set(k,r)}return r}
+function pmMerge(g){if(!g||!g.isGroup||g.children.length<3)return g;const by=new Map();
+  for(const c of g.children){if(!c.isMesh||c.children.length||!c.geometry||!c.material||Array.isArray(c.material)||c.material.map)return g;const k=c.material;if(!by.has(k))by.set(k,[]);by.get(k).push(c)}
+  g.updateMatrixWorld(true);const kids=g.children.slice(),out=[];
+  for(const [mat,list] of by){let n=0;const parts=[];for(const c of list){const geo=c.geometry.index?c.geometry.toNonIndexed():c.geometry.clone();c.updateMatrix();geo.applyMatrix4(c.matrix);parts.push(geo);n+=geo.attributes.position.count}
+    const pos=new Float32Array(n*3),nor=new Float32Array(n*3);let o=0;for(const geo of parts){const p=geo.attributes.position.array,q=geo.attributes.normal?geo.attributes.normal.array:null;pos.set(p,o);if(q)nor.set(q,o);o+=p.length;geo.dispose()}
+    const bg=new THREE.BufferGeometry();bg.setAttribute('position',new THREE.BufferAttribute(pos,3));bg.setAttribute('normal',new THREE.BufferAttribute(nor,3));bg.computeBoundingSphere();
+    const m=new THREE.Mesh(bg,pmMat(mat));m.castShadow=list[0].castShadow;m.receiveShadow=list[0].receiveShadow;out.push(m)}
+  for(const c of kids){g.remove(c);try{c.geometry.dispose()}catch(e){}}const mats=new Set(kids.map(c=>c.material));for(const m of mats)try{m.dispose()}catch(e){}
+  for(const m of out)g.add(m);PM.geo++;PM.saved+=kids.length-out.length;return g}
+for(const nm of['hempMesh','cornMesh','mushMesh']){try{const get=new Function('return typeof '+nm+'==="function"?'+nm+':null');const f=get();if(!f)continue;
+  const w=function(){const g=f.apply(this,arguments);try{pmMerge(g)}catch(e){warnOnce('pm'+nm,'plant merge',e)}return g};
+  (new Function('w',nm+'=w'))(w)}catch(e){}}
+
+/* ---------------- zipline structures: one world-spanning mesh -> spatial cells ---------------- */
+// The traversal module merges every zipline post, tower, ladder and anchor of the map into ONE mesh (~610k vertices,
+// ~200k triangles here). Its bounds cover the whole map, so it is never frustum-culled: every frame it is drawn in full and
+// again into the shadow map, wherever the player is. After each tvGenerate the mesh is cut into 200 m cells by triangle
+// centre (same material, same shadows, nothing moves); the cells go into tvGen.objs / geos so the module's own
+// regeneration still removes and disposes them.
+const TVS={cell:200,n:0,cells:0,verts:0,ms:0};
+function tvSplit(){let m=null,gi=-1;try{for(let i=0;i<tvGen.objs.length;i++){const o=tvGen.objs[i];const p=o&&o.isMesh&&!o.isInstancedMesh&&o.geometry&&o.geometry.attributes.position;if(p&&!o.geometry.index&&p.count>60000&&o.material===TVM.vc){m=o;gi=tvGen.geos.indexOf(o.geometry);break}}}catch(e){return}
+  if(!m||!m.parent)return;const t0=pnow(),g=m.geometry,A=g.attributes,P3=A.position.array,N3=A.normal?A.normal.array:null,C3=A.color?A.color.array:null,nt=(A.position.count/3)|0,CS=TVS.cell;
+  const key=new Int32Array(nt),cnt=new Map();
+  for(let t=0;t<nt;t++){const o=t*9,cx=(P3[o]+P3[o+3]+P3[o+6])/3,cz=(P3[o+2]+P3[o+5]+P3[o+8])/3,k=Math.floor(cx/CS)*4096+Math.floor(cz/CS);key[t]=k;cnt.set(k,(cnt.get(k)||0)+1)}
+  if(cnt.size<2)return;const parts=new Map();for(const [k,n] of cnt)parts.set(k,{n:0,p:new Float32Array(n*9),nr:N3?new Float32Array(n*9):null,c:C3?new Float32Array(n*9):null});
+  for(let t=0;t<nt;t++){const q=parts.get(key[t]),o=t*9,d=q.n*9;q.p.set(P3.subarray(o,o+9),d);if(N3)q.nr.set(N3.subarray(o,o+9),d);if(C3)q.c.set(C3.subarray(o,o+9),d);q.n++}
+  const par=m.parent;for(const q of parts.values()){const bg=new THREE.BufferGeometry();bg.setAttribute('position',new THREE.BufferAttribute(q.p,3));if(q.nr)bg.setAttribute('normal',new THREE.BufferAttribute(q.nr,3));if(q.c)bg.setAttribute('color',new THREE.BufferAttribute(q.c,3));
+    bg.computeBoundingSphere();const c=new THREE.Mesh(bg,m.material);c.castShadow=m.castShadow;c.receiveShadow=m.receiveShadow;c.renderOrder=m.renderOrder;par.add(c);tvGen.objs.push(c);tvGen.geos.push(bg)}
+  par.remove(m);const oi=tvGen.objs.indexOf(m);if(oi>=0)tvGen.objs.splice(oi,1);if(gi>=0)tvGen.geos.splice(gi,1);try{g.dispose()}catch(e){}
+  TVS.n++;TVS.cells=parts.size;TVS.verts=nt*3;TVS.ms=Math.round(pnow()-t0)}
+try{if(typeof tvGenerate==='function'&&typeof tvGen!=='undefined'&&typeof TVM!=='undefined'){const _tg=tvGenerate;tvGenerate=function(){const r=_tg.apply(this,arguments);try{tvSplit()}catch(e){warnOnce('tv','zipline split',e)}return r}}}catch(e){}
+
+/* ---------------- name tags: one texture per distinct label ---------------- */
+// labelSprite draws a fresh 512² canvas texture every call; avatars, driver tags, dog tags and cache labels replace their tag
+// without disposing it, so every renamed / re-driven tag leaked ~1.4 MB of GPU memory. Same text + colour now shares it.
+const LB={m:new Map(),hits:0};
+if(typeof labelSprite==='function'){const _ls=labelSprite;labelSprite=function(txt,c){const k=String(txt)+'|'+String(c);let mat=LB.m.get(k);
+  if(mat){LB.hits++;const s=new THREE.Sprite(mat);s.center.set(.5,.5);return s}const s=_ls.apply(this,arguments);try{if(s&&s.material&&LB.m.size<96)LB.m.set(k,s.material)}catch(e){}return s}}
+
+/* ---------------- old world: dispose geometries / textures after newGame ---------------- */
+// newGame empties `world` but never disposed anything: rocks, plants, props, containers and every per-object geometry and
+// texture of the previous world stayed on the GPU (each save load / new world / co-op join added the whole world again).
+// After the new world is up (and modules had time to re-add persistent objects) anything of the old world that is no longer
+// in the scene, in a viewmodel or in a shared template table is disposed. three.js re-uploads a disposed geometry if it is
+// ever drawn again, so a missed reference costs an upload, never a crash.
+const LK={old:null,at:0,disposed:{geo:0,tex:0,runs:0}};
+function resOf(root,G,Tx){if(!root||typeof root.traverse!=='function')return;root.traverse(o=>{const g=o.geometry;if(g&&g.isBufferGeometry)G.add(g);const m=o.material;if(!m)return;
+  const ms=Array.isArray(m)?m:[m];for(const x of ms){if(!x)continue;for(const k in x){const v=x[k];if(v&&v.isTexture)Tx.add(v)}if(x.uniforms)for(const k in x.uniforms){const v=x.uniforms[k]&&x.uniforms[k].value;if(v&&v.isTexture)Tx.add(v)}}})}
+function sharedGeos(G){const add=o=>{if(!o||typeof o!=='object')return;for(const k in o){const v=o[k];if(v&&v.isBufferGeometry)G.add(v);else if(v&&v.isMesh&&v.geometry)G.add(v.geometry)}};
+  for(const n of['GEO','ZMG','ZMDG','WGEO','IX_TPL','vmCache','ghostG','LODGEO']){try{const v=(new Function('return typeof '+n+'!=="undefined"?'+n+':null'))();if(v){add(v);for(const k in v)if(v[k]&&typeof v[k]==='object'&&!v[k].isBufferGeometry)add(v[k])}}catch(e){}}
+  try{if(typeof vmCache!=='undefined')for(const k in vmCache){const r=vmCache[k];if(r&&r.traverse)r.traverse(o=>{if(o.geometry)G.add(o.geometry)})}}catch(e){}}
+if(typeof newGame==='function'){const _ng=newGame;newGame=function(){let old=null;try{if(typeof world!=='undefined'&&world&&world.children.length){old={g:new Set(),t:new Set()};resOf(world,old.g,old.t)}}catch(e){old=null}
+  const r=_ng.apply(this,arguments);if(old&&(old.g.size||old.t.size)){if(LK.old){for(const x of LK.old.g)old.g.add(x);for(const x of LK.old.t)old.t.add(x)}LK.old=old;LK.at=pnow()+2500}return r}}
+function lkTick(){if(!LK.old||pnow()<LK.at)return;const old=LK.old;LK.old=null;let ng=0,nt=0;
+  try{const G=new Set(),Tx=new Set();resOf(scene,G,Tx);sharedGeos(G);try{if(typeof vmCache!=='undefined')for(const k in vmCache){const r=vmCache[k];if(r)resOf(r,G,Tx)}}catch(e){}
+    try{for(const k in TEX)if(TEX[k]&&TEX[k].isTexture)Tx.add(TEX[k])}catch(e){}try{for(const m of PM.mats.values())for(const k in m)if(m[k]&&m[k].isTexture)Tx.add(m[k])}catch(e){}try{for(const m of LB.m.values())if(m.map)Tx.add(m.map)}catch(e){}
+    for(const g of old.g)if(!G.has(g)){try{g.dispose();ng++}catch(e){}}
+    for(const x of old.t)if(!Tx.has(x)&&!x.isRenderTargetTexture&&!(x.userData&&(x.userData.g4keep||x.userData.keep))){try{x.dispose();nt++}catch(e){}}}catch(e){warnOnce('lk','old-world cleanup',e)}
+  LK.disposed.geo+=ng;LK.disposed.tex+=nt;LK.disposed.runs++}
+
+/* ---------------- loading time ---------------- */
+const LT={script:Math.round(T_LOAD),menu:0,play:[],cur:null,steps:{}};
+function ltTick(ig){if(!LT.menu){try{const m=document.getElementById('menu');if(m&&!m.classList.contains('hidden'))LT.menu=Math.round(pnow())}catch(e){}}}
+try{requestAnimationFrame(()=>requestAnimationFrame(()=>{try{const m=document.getElementById('menu');if(m&&!m.classList.contains('hidden')&&!LT.menu)LT.menu=Math.round(pnow())}catch(e){}}))}catch(e){}
+function ltStep(name,fn){return function(){const t=pnow();try{return fn.apply(this,arguments)}finally{const d=pnow()-t;LT.steps[name]=(LT.steps[name]||0)+d;if(LT.cur)LT.cur[name]=Math.round((LT.cur[name]||0)+d)}}}
+for(const nm of['buildTerrain','buildTemplates','buildClutter','newGame']){try{const f=(new Function('return typeof '+nm+'==="function"?'+nm+':null'))();if(f)(new Function('w',nm+'=w'))(ltStep(nm,f))}catch(e){}}
+// first frame behind the loading screen: the world's first render compiles ~60 shader programs and uploads every texture
+// (about a second); doing it while the loading screen is still up turns the freeze after it into loading time
+function warmRender(){try{const ld=document.getElementById('loading');if(!ld||ld.classList.contains('hidden')||!S||!P)return;const t=pnow();render(0);const d=pnow()-t;LT.steps.warm=(LT.steps.warm||0)+d;if(LT.cur)LT.cur.warm=Math.round(d)}catch(e){warnOnce('warm','warm-up render',e)}}
+if(typeof newGame==='function'){const _n2=newGame;newGame=function(){const r=_n2.apply(this,arguments);warmRender();return r}}
+function ltLabel(t){try{const el=document.getElementById('loading');if(!el)return;let s=el.querySelector('#perfLoadTip');if(!s){s=document.createElement('small');s.id='perfLoadTip';el.appendChild(s)}s.textContent=t}catch(e){}}
+// startGame: the world build runs in its own steps (one task each) before the original startGame, so the loading screen can
+// paint progress between them; the original then skips the build because `built` is already true.
+if(typeof startGame==='function'){const _sg=startGame;startGame=function(seed,cb){const args=arguments,self=this;
+  let isBuilt=true;try{isBuilt=!!built}catch(e){}
+  if(isBuilt){if(!LT.building){LT.cur={t0:pnow()};LT.play.push(LT.cur);if(LT.play.length>8)LT.play.shift()}return _sg.apply(self,args)}
+  if(LT.building)return;// a second click while the world is being built (the original ignored it the same way)
+  LT.building=true;LT.cur={t0:pnow()};LT.play.push(LT.cur);if(LT.play.length>8)LT.play.shift();
+  try{const el=document.getElementById('loading');if(el)el.classList.remove('hidden')}catch(e){}ltLabel('Shaping the land…');
+  const step=(fn,label,next)=>setTimeout(()=>{try{fn()}catch(e){perfErr('world build',e)}if(label)ltLabel(label);next()},30);
+  step(()=>{if(!built)buildTerrain()},'Growing forests and towns…',()=>step(()=>{if(!built){buildTemplates();buildClutter();built=true}},'Waking the island…',
+    ()=>{LT.building=false;try{_sg.apply(self,args)}finally{setTimeout(()=>ltLabel(''),600)}}))}}
+function ltFrame(ig){const c=LT.cur;if(c&&!c.inGame&&ig&&S&&P){c.inGame=Math.round(pnow()-c.t0)}}
+
+/* ---------------- calibration helper (relative preset costs) ---------------- */
+// relative GPU cost of the presets on the current view. The GPU timer includes idle time while the CPU submits draw calls, so
+// with o.ss (default 2) every preset's render scale is multiplied so that the GPU, not draw submission, sets the time.
+async function calib(o){o=o||{};const out={};if(!inGameSafe())return'start a game first';const keep=Object.assign({},G3.st.s),dyn=G3.st.dyn,ss=num(o.ss,2),frames=o.frames||60;
+  const drive=async n=>{for(let i=0;i<n;i++){frame(pnow(),false);await yieldTask()}};
+  try{for(const p of(o.presets||['ultra','high','medium','low','lowest'])){if(p==='lowest')presetLowest();else GFXS.preset(p);
+      const sc=G3.st.s.scale;if(ss!==1){G3.st.s.scale=Math.min(400,Math.round(sc*ss));G3.apply()}G3.st.dyn=1;
+      await drive(40);const g0=GT.n,c=[],gg=[],dr=[];for(let i=0;i<frames;i++){const t=pnow();frame(t,false);c.push(pnow()-t);dr.push(MS.calls);await yieldTask();if(GT.n>g0)gg.push(MS.gpuLast)}
+      out[p]={scale:G3.st.s.scale,cpu:+med(c).toFixed(2),gpu:+med(gg).toFixed(2),draws:Math.round(med(dr))}}}
+  finally{G3.st.s=Object.assign({},keep);G3.apply();G3.st.dyn=dyn;try{GFXS.set('fps',!keep.fps);GFXS.set('fps',!!keep.fps)}catch(e){}}// the fps toggle round trip saves without touching the preset
+  if(out.high&&out.high.gpu)for(const p in out)out[p].rel=+(out[p].gpu/out.high.gpu).toFixed(2);return out}
+function yieldTask(){return new Promise(r=>{try{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)}catch(e){setTimeout(r,0)}})}
+
+/* =====================================================================================================================
+   SOAK TEST: PERF.soak({laps:2, scale:1, dt:1/30, here:false}) drives simulated frames through a tour of the whole game
+   (in a throwaway world "PERF soak" made through the saves module, unless here:true) and reports errors,
+   exceptions, frame-time spikes over 50 ms, long tasks and growth of scene objects, GPU resources, DOM, listeners,
+   intervals, entities and every global array / map (leaks and runaway arrays).
+   ===================================================================================================================== */
+const SK={on:false,step:'',errs:[],spikes:[],lt:[],gpuAcc:0,gpuCnt:0,realLoop:false,res:null,log:[]};
+function snapRes(){const r={t:Math.round(pnow())};try{let n=0;scene.traverse(()=>n++);r.scene=n}catch(e){}try{r.world=world.children.length}catch(e){}
+  Object.assign(r,memInfo());r.heap=+heapMB().toFixed(1);try{r.dom=document.getElementsByTagName('*').length}catch(e){}
+  r.lst=LS.on?LS.net():null;r.iv=IV.on?IV.live.size:null;Object.assign(r,entCounts());try{r.culled=CU.culled}catch(e){}return r}
+// global arrays / maps / sets (and one level into plain objects) for runaway-growth detection
+let GN=null;
+function globalNames(){if(GN)return GN;const t=hpSrc(),s=new Set(),re=/(?:^|[;{}\n])\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g;let m;while((m=re.exec(t)))s.add(m[1]);
+  GN=[...s].filter(n=>n.length>1&&!/^(i|j|k|n|t|e|r|s|a|b|c|d|g|h|m|o|p|q|x|y|z)$/.test(n));return GN}
+function sizeOf(v){if(!v||typeof v!=='object')return -1;if(Array.isArray(v)||ArrayBuffer.isView(v))return v.length;if(v instanceof Map||v instanceof Set)return v.size;return -1}
+function scanGlobals(){const out={};for(const n of globalNames()){let v;try{v=(new Function('try{return typeof '+n+'!=="undefined"?'+n+':undefined}catch(e){return undefined}'))()}catch(e){continue}
+    if(!v||typeof v!=='object'||v.isObject3D||v.nodeType)continue;const z=sizeOf(v);if(z>=0){out[n]=z;continue}
+    let k=0;for(const p in v){if(++k>60)break;let w;try{w=v[p]}catch(e){continue}if(!w||typeof w!=='object'||w.isObject3D||w.nodeType)continue;const q=sizeOf(w);if(q>=0)out[n+'.'+p]=q}}
+  return out}
+// listener / interval bookkeeping (installed only while a soak runs)
+const LS={on:false,map:new Map(),_a:null,_r:null,net(){let w=0,d=0,o=0,a=0;for(const [k,v] of this.map){if(k.indexOf('window:')===0)w+=v;else if(k.indexOf('document:')===0)d+=v;else if(/Node:|Context:|AudioParam/.test(k)&&!/^[A-Z]+:/.test(k))a+=v;else o+=v}return{window:w,document:d,dom:o,audio:a}}};
+function lsKey(t,type){return(t===window?'window':t===document?'document':(t&&t.nodeType===1&&t.nodeName)||(t&&t.constructor&&t.constructor.name)||'?')+':'+type}
+function lsOn(){if(LS.on)return;LS.on=true;LS.map.clear();const P0=EventTarget.prototype;LS._a=P0.addEventListener;LS._r=P0.removeEventListener;
+  P0.addEventListener=function(type,f,o){try{const k=lsKey(this,type);LS.map.set(k,(LS.map.get(k)||0)+1)}catch(e){}return LS._a.call(this,type,f,o)};
+  P0.removeEventListener=function(type,f,o){try{const k=lsKey(this,type);LS.map.set(k,(LS.map.get(k)||0)-1)}catch(e){}return LS._r.call(this,type,f,o)}}
+function lsOff(){if(!LS.on)return;LS.on=false;const P0=EventTarget.prototype;P0.addEventListener=LS._a;P0.removeEventListener=LS._r}
+const IV={on:false,live:new Map(),_s:null,_c:null};
+function ivOn(){if(IV.on)return;IV.on=true;IV.live.clear();IV._s=window.setInterval;IV._c=window.clearInterval;
+  window.setInterval=function(f,ms){const id=IV._s.apply(window,arguments);try{IV.live.set(id,String(f).slice(0,90))}catch(e){}return id};
+  window.clearInterval=function(id){IV.live.delete(id);return IV._c.apply(window,arguments)}}
+function ivOff(){if(!IV.on)return;IV.on=false;window.setInterval=IV._s;window.clearInterval=IV._c}
+// console capture
+const CC={on:false,err:[],warn:[],_e:null,_w:null,onErr:null,onRej:null};
+function ccOn(){if(CC.on)return;CC.on=true;CC.err.length=0;CC.warn.length=0;CC._e=console.error;CC._w=console.warn;
+  console.error=function(...a){try{CC.err.push({step:SK.step,msg:a.map(x=>x&&x.stack?String(x.stack).split('\n').slice(0,3).join(' | '):String(x)).join(' ').slice(0,400)})}catch(e){}return CC._e.apply(console,a)};
+  console.warn=function(...a){try{CC.warn.push({step:SK.step,msg:a.map(x=>x&&x.message?x.message:String(x)).join(' ').slice(0,300)})}catch(e){}return CC._w.apply(console,a)};
+  CC.onErr=e=>{CC.err.push({step:SK.step,msg:'uncaught: '+String(e&&(e.error&&e.error.stack||e.message)||e).split('\n').slice(0,3).join(' | ')})};
+  CC.onRej=e=>{CC.err.push({step:SK.step,msg:'unhandled rejection: '+String(e&&e.reason&&(e.reason.stack||e.reason.message)||e&&e.reason).split('\n').slice(0,3).join(' | ')})};
+  addEventListener('error',CC.onErr);addEventListener('unhandledrejection',CC.onRej)}
+function ccOff(){if(!CC.on)return;CC.on=false;console.error=CC._e;console.warn=CC._w;removeEventListener('error',CC.onErr);removeEventListener('unhandledrejection',CC.onRej)}
+
+// ---- tour helpers ----
+function gH(x,z){try{return groundH(x,z)}catch(e){return 0}}
+function tp(x,z,yaw,roof){try{if(P.vehicle&&typeof vhExitLocal==='function')vhExitLocal('normal')}catch(e){}try{if(typeof hrsRiding==='function'&&hrsRiding()&&typeof hrsDismount==='function')hrsDismount('normal')}catch(e){}
+  const g=gH(x,z);let y=g;try{y=roof?supportH(x,z,g+120,.4):Math.max(g,supportH(x,z,g+1.6,.4))}catch(e){}
+  P.x=x;P.z=z;P.y=num(y,g);P.vx=P.vz=P.vy=0;P.onGround=true;P.airPeak=P.y;P.landT=0;if(yaw!==undefined)P.yaw=yaw;P.pitch=0;try{if(typeof ngC!=='undefined')ngC={x:-999,z:-999}}catch(e){}}
+function keysOff(){try{for(const k in keys)keys[k]=false}catch(e){}try{mouseL=false;mouseR=false}catch(e){}}
+function keyEv(k,code,type){try{const ev=new KeyboardEvent(type||'keydown',{key:k,code:code||'',bubbles:true,cancelable:true});(document.activeElement||document.body).dispatchEvent(ev)}catch(e){}}
+function tap(k,code){keyEv(k,code,'keydown');keyEv(k,code,'keyup')}
+function nearest(list,f){let b=null,bd=1e18;for(const v of list||[]){if(f&&!f(v))continue;const d=(v.x-P.x)*(v.x-P.x)+(v.z-P.z)*(v.z-P.z);if(d<bd){bd=d;b=v}}return b}
+function heal(){try{if(P&&P.alive){P.hp=Math.max(P.hp,70);P.cal=Math.max(P.cal,250);P.hyd=Math.max(P.hyd,180);P.bleed=0;P.poison=0;P.rad=Math.min(P.rad,15);P.temp=Math.max(P.temp,12)}}catch(e){}}
+function setTime(p){try{S.time=(Math.floor(S.time/S.dayLen)+1)*S.dayLen+p*S.dayLen}catch(e){}}
+function forestSpot(){for(let i=0;i<400;i++){const x=200+Math.random()*1000,z=200+Math.random()*1000;try{if(landOK(x,z)&&forest(x,z)>.55)return{x,z}}catch(e){}}return{x:600,z:600}}
+function call(name,...a){try{const f=(new Function('return typeof '+name+'==="function"?'+name+':null'))();if(f)return f(...a)}catch(e){SK.errs.push({step:SK.step,where:'soak:'+name,msg:String(e&&e.message||e)})}return undefined}
+function soakBase(){try{if(typeof BAS==='undefined'||typeof addPiece!=='function'||typeof cornerH!=='function')return'no bases module';
+  let sp=null;for(let i=0;i<300&&!sp;i++){const x=P.x+(Math.random()-.5)*120,z=P.z+(Math.random()-.5)*120,gx=Math.floor(x/3),gz=Math.floor(z/3);let mn=1e9,mx=-1e9;
+    for(let a=0;a<2;a++)for(let b=0;b<2;b++){const c=cornerH(gx+a,gz+b);mn=Math.min(mn,c.min);mx=Math.max(mx,c.max)}
+    let bad=false;try{bad=(typeof safeZone==='function'&&safeZone(x,z))||inMon(x,z,40)}catch(e){}if(mx-mn<1.2&&mn>1&&!bad)sp={gx,gz,y:mx+.35}}
+  if(!sp)return'no flat spot';const bid=BAS.nextId++;BAS.meta[bid]={name:'Soak base'};const y=sp.y;
+  for(let a=0;a<2;a++)for(let b=0;b<2;b++){const gx=sp.gx+a,gz=sp.gz+b,c=cornerH(gx,gz),p={kind:'foundation',gx,gz,tier:'twig',min:c.min,by:y,bid};cells.set(ck(gx,gz),p);addPiece(p)}
+  const ks=[];for(let a=0;a<2;a++)ks.push('z:'+(sp.gx+a)+':'+sp.gz,'z:'+(sp.gx+a)+':'+(sp.gz+2),'x:'+sp.gx+':'+(sp.gz+a),'x:'+(sp.gx+2)+':'+(sp.gz+a));
+  for(const k of ks){const p={kind:'wall',key:k,tier:'twig',by:y,bid};edges.set(k,p);addPiece(p)}
+  BAS.dirty=true;try{bsRecompute()}catch(e){}return'base at '+(sp.gx*3)+','+(sp.gz*3)}catch(e){return'error: '+(e&&e.message)}}
+function walk(){try{keys.w=true;keys.shift=(SK.f%240)<120;P.yaw+=.012}catch(e){}}
+
+// the tour: [name, simulated seconds, start(), perFrame(f)]
+function tourSteps(){const D=CITY.districts,dist=id=>{const d=D.find(q=>q.id===id);return d?{x:d.cx,z:d.cz}:null},twn=n=>{try{const t=CITY2.towns.find(q=>q.name===n);return t?{x:t.cx||(t.x0+t.x1)/2,z:t.cz||(t.z0+t.z1)/2}:null}catch(e){return null}};
+  const go=p=>()=>{if(p)tp(p.x,p.z,Math.random()*6.28)};const steps=[];
+  steps.push(['island beach (day)',10,()=>{setTime(.3);S.raining=false;S.rain=0;const sp=beachSpawn(380,420);tp(sp.x,sp.z,-Math.PI/2)},walk]);
+  steps.push(['forest',8,()=>{const p=forestSpot();tp(p.x,p.z)},walk]);
+  steps.push(['Marrow Creek',12,go({x:TOWN.cx,z:TOWN.cz}),walk]);
+  steps.push(['Kestrel Ridge Mast',6,()=>{const p=POIS.find(q=>q.id==='tower');if(p)tp(p.x+16,p.z+6)},walk]);
+  steps.push(['Haven Camp',6,()=>{try{tp(CAMP.x+6,CAMP.z+6)}catch(e){}},walk]);
+  steps.push(['Ironvale streets',12,go(dist('cy_dt')),walk]);
+  steps.push(['Ironvale rooftops',6,()=>{const d=dist('cy_dt');if(d)tp(d.x+12,d.z+12,0,true)},walk]);
+  steps.push(['Saltreach Yards',8,go(dist('cy_ind')),walk]);
+  steps.push(['Linden Park',5,go(dist('cy_sub')),walk]);
+  for(const n of['Vellmarch','Brinewick','Tinstack Hill'])steps.push([n,7,go(twn(n)),walk]);
+  steps.push(['Kestrel Field',6,()=>{try{const h=AIRSEA.sites.heli.find(q=>/kestrel/i.test(q.name))||AIRSEA.sites.heli[0];tp(h.x+8,h.z+8)}catch(e){}},walk]);
+  steps.push(['dusk in Marrow Creek',6,()=>{setTime(.6);tp(TOWN.cx+20,TOWN.cz)},walk]);
+  steps.push(['night + infected',16,()=>{setTime(.78);for(let i=0;i<14;i++){const a=i/14*6.28,r=18+i;call('spawnZombie',ZK_LIST[i%ZK_LIST.length],P.x+Math.cos(a)*r,P.z+Math.sin(a)*r,{})}try{P.hot[1]='torch';P.sel=1}catch(e){}},f=>{walk();if(f%45===0)heal()}]);
+  steps.push(['rain storm',10,()=>{call('evDebug','storm');S.raining=true;S.rain=1;S.rainT=200},f=>{walk();if(f===60)call('evDebug','bolt');if(f%45===0)heal()}]);
+  steps.push(['combat: npcs + infected',14,()=>{setTime(.35);const p=forestSpot();tp(p.x,p.z);try{gain('spear',1);P.hot[0]='spear';P.sel=0}catch(e){}
+      for(let i=0;i<4;i++)call('spawnNpc',P.x+25+i*4,P.z+(i-2)*6,'hunter');for(let i=0;i<8;i++)call('spawnZombie',ZK_LIST[i%ZK_LIST.length],P.x-15-i*2,P.z+(i-4)*3,{})},
+    f=>{const z=nearest((typeof zombies!=='undefined'?zombies:[]).concat(npcs),q=>!q.dead);if(z){P.yaw=Math.atan2(-(z.x-P.x),-(z.z-P.z));try{keys.w=Math.hypot(z.x-P.x,z.z-P.z)>2;mouseL=(f%20)<6}catch(e){}}if(f%30===0)heal()}]);
+  steps.push(['raid on a base',16,()=>{setTime(.4);const p=forestSpot();tp(p.x,p.z);SK.base=soakBase();SK.raid=call('rdDebug','raid',{any:true})},
+    f=>{if(f===60)call('rdDebug','now');if(f===150)SK.arrive=call('rdDebug','arrive');if(f%30===0)heal()},330]);
+  steps.push(['infected nest',8,()=>{SK.nest=call('rdDebug','nest',0)},f=>{try{mouseL=(f%24)<8;P.yaw+=.02}catch(e){}if(f%30===0)heal()}]);
+  steps.push(['drive a vehicle',12,()=>{mouseL=false;const v=nearest(vehicles,q=>!q.dead&&['pickup','van','sedan','atv','buggy','bike','sports'].indexOf(q.kind)>=0);SK.veh=v?v.kind:null;
+      if(v){tp(v.x+3,v.z+3);try{v.fuel=Math.max(v.fuel||0,50)}catch(e){}call('vhEnterLocal',v)}},f=>{try{keys.w=true;keys.d=(f%120)<40;keys.a=(f%120)>80;keys.shift=f%90<30}catch(e){}}]);
+  steps.push(['fly the minicopter',14,()=>{keysOff();const v=nearest(vehicles,q=>!q.dead&&q.kind==='gadfly');SK.heli=!!v;if(v){tp(v.x+3,v.z+3);try{v.fuel=Math.max(v.fuel||0,50)}catch(e){}call('vhEnterLocal',v)}},
+    f=>{try{keys[' ']=f<150;keys.w=f>90&&f<300;keys.c=f>300;keys.a=(f%100)<20}catch(e){}}]);
+  steps.push(['ride a horse',12,()=>{keysOff();try{if(P.vehicle)vhExitLocal('normal')}catch(e){}const h=nearest(HRS.list,q=>!q.dead&&q.hs);SK.horse=!!h;
+      if(h){tp(h.x+2,h.z+2);try{if(!h.hs.owner)hrsTame(h,typeof savMe==='function'?savMe():'me',0);hrsMountLocal(h)}catch(e){SK.errs.push({step:SK.step,where:'mount',msg:String(e&&e.message||e)})}}},
+    f=>{try{if(f===20||f===60||f===100)tap('w','KeyW');keys.w=f>20&&f<260;keys.shift=f>120&&f<220;keys.a=(f%90)<25;if(f===200)tap(' ','Space')}catch(e){}}]);
+  steps.push(['row a boat',8,()=>{keysOff();try{if(typeof hrsRiding==='function'&&hrsRiding())hrsDismount('normal')}catch(e){}const v=nearest(vehicles,q=>!q.dead&&(q.kind==='rowboat'||q.kind==='runner'));SK.boat=v?v.kind:null;
+      if(v){tp(v.x+2,v.z+2);try{v.fuel=Math.max(v.fuel||0,50)}catch(e){}call('vhEnterLocal',v)}},f=>{try{keys.w=true;keys.d=(f%80)<20}catch(e){}}]);
+  steps.push(['menus and panels',12,()=>{keysOff();try{if(P.vehicle)vhExitLocal('normal')}catch(e){}SK.menus=[]},f=>menuStep(f),MENU_ACTS.length*28+10]);
+  steps.push(['death and respawn',5,()=>{try{die('soak')}catch(e){}},f=>{if(f===60){try{respawn(-1)}catch(e){SK.errs.push({step:SK.step,where:'respawn',msg:String(e&&e.message||e)})}try{$('#death').classList.add('hidden')}catch(e){}S.active=true}}]);
+  steps.push(['save and reload',10,()=>{keysOff();SK.saveRes=call('savSaveNow','soak');SK.reload='pending';
+      setTimeout(()=>{try{if(typeof SAV!=='undefined'&&SAV.cur&&typeof savLoad==='function'&&typeof savStart==='function'){const w=savLoad(SAV.cur.id);if(w){savStart(w,'solo');SK.reload='reloaded '+w.id}else SK.reload='savLoad failed'}else SK.reload='no saves API'}catch(e){SK.reload='error: '+e.message;SK.errs.push({step:SK.step,where:'reload',msg:String(e&&e.message||e)})}},50)},
+    f=>{if(f>30)soakResume();if(f===nfOf(SK.step)-2&&LK.old){LK.at=0;lkTick()}},240]);
+  return steps}
+const MENU_ACTS=[['inventory',()=>toggleInv(),()=>closeAll()],['map',()=>openMap(),()=>closeAll()],['field guide',()=>openGuide(),()=>closeAll()],
+  ['unified: map',()=>uiShow('map'),()=>uiClose()],['unified: quests',()=>uiShow('quests'),()=>uiClose()],['unified: inventory',()=>uiShow('inv'),()=>uiClose()],
+  ['unified: skills',()=>uiShow('skills'),()=>uiClose()],['unified: blueprints',()=>uiShow('bp'),()=>uiClose()],['graphics',()=>GFXS.open(),()=>GFXS.close()],
+  ['voice',()=>VOICE.open(),()=>VOICE.close()],['audio',()=>AUDIO.open(),()=>AUDIO.close()],['controls',()=>H2.openControls(),()=>H2.closeControls()],
+  ['blueprints panel',()=>BPX.open(),()=>closeAll()],['pause',()=>pause&&SK.pause0&&SK.pause0(),()=>{try{$('#pause').classList.add('hidden')}catch(e){}}],
+  ['options',()=>OPT.open(),()=>OPT.close&&OPT.close()],['help F1',()=>tap('F1','F1'),()=>tap('Escape','Escape')],['progress',()=>PROG.open(),()=>PROG.close&&PROG.close()],
+  ['keys I/M/L/U/K/G/Tab',()=>{for(const k of['i','m','l','u','k','g','tab']){tap(k,'');tap('Escape','Escape')}},()=>{try{closeAll()}catch(e){}}]];
+function menuStep(f){const i=Math.floor(f/14);if(f%14!==0||i>=MENU_ACTS.length*2)return;const a=MENU_ACTS[i>>1];const open=(i&1)===0;
+  try{if(open)a[1]();else a[2]();if(open)SK.menus.push(a[0])}catch(e){if(open)SK.menus.push(a[0]+' (n/a: '+String(e&&e.message||e).slice(0,40)+')')}
+  if(!open){try{S.active=true;$('#pause').classList.add('hidden')}catch(e){}}}
+function nfOf(){return SK.nf||0}
+function soakResume(){try{if(S&&P){S.active=true;const p=document.getElementById('pause');if(p)p.classList.add('hidden');const d=document.getElementById('death');if(d)d.classList.add('hidden')}}catch(e){}}
+async function waitFor(fn,ms){const t=pnow();while(pnow()-t<ms){try{if(fn())return true}catch(e){}await new Promise(r=>setTimeout(r,50))}return false}
+async function soak(opts){if(SK.on)return'a soak is already running';opts=opts||{};const laps=Math.max(1,num(opts.laps,2)|0),dt=num(opts.dt,1/30),tscale=num(opts.scale,1);
+  SK.on=true;SK.realLoop=false;SK.errs=[];SK.spikes=[];SK.lt=[];SK.log=[];SK.gpuAcc=0;SK.gpuCnt=0;const rep={started:new Date().toISOString(),opts:{laps,dt,scale:tscale,here:!!opts.here},steps:[],snaps:[],laps:[]};SK.res=rep;
+  ccOn();lsOn();ivOn();const gliWas=GLI.on;gliOn();const hpWas=HP.on;hpOn();hpReset();const err0=ERR.n,e0=Object.assign({},ERR);
+  try{try{localStorage.setItem('ob_intro_seen','1')}catch(e){}if(cineOn())try{CINE.stopIntro()}catch(e){}
+    const ready=()=>S&&P&&built&&inGameSafe()&&document.getElementById('loading').classList.contains('hidden');
+    if(!opts.here&&typeof savQuickNew==='function'){const w=savQuickNew({},'PERF soak');rep.world=w&&w.id;await waitFor(()=>ready()&&(typeof SAV==='undefined'||SAV.ready),90000)}
+    else if(!inGameSafe()||!S||!P){startGame();await waitFor(ready,90000)}
+    if(cineOn())try{CINE.stopIntro()}catch(e){}try{document.querySelectorAll('#cineIntro').forEach(e=>e.remove())}catch(e){}
+    SK.pause0=pause;pause=function(){};soakResume();
+    const g0=scanGlobals();let T=pnow();const steps=tourSteps();const total=steps.reduce((s,x)=>s+x[1],0);rep.simSeconds=Math.round(total*tscale*laps);
+    rep.snaps.push(Object.assign({at:'start'},snapRes()));
+    for(let lap=1;lap<=laps;lap++){for(const [name,secs,start,per,minF] of steps){SK.step='L'+lap+' '+name;const nf=Math.max(minF||30,Math.round(secs*tscale/dt));const s0={name:SK.step,frames:nf,cpu:[],gpu0:SK.gpuAcc,gc0:SK.gpuCnt,sp0:SK.spikes.length,er0:CC.err.length+SK.errs.length,lt0:SK.lt.length};
+        SK.nf=nf;try{start()}catch(e){SK.errs.push({step:SK.step,where:'start',msg:String(e&&e.message||e)})}
+        for(let f=0;f<nf;f++){SK.f=f;try{per&&per(f)}catch(e){if(SK.errs.length<500)SK.errs.push({step:SK.step,where:'action',msg:String(e&&e.message||e)})}
+          if(!P||!S){await new Promise(r=>setTimeout(r,100));continue}
+          if(P&&!P.alive&&SK.step.indexOf('death')<0&&f%30===29){try{respawn(-1)}catch(e){}soakResume()}
+          T+=dt*1000;const t0=pnow();try{frame(T,false)}catch(e){SK.errs.push({step:SK.step,where:'frame',msg:String(e&&e.message||e)})}s0.cpu.push(pnow()-t0);
+          await yieldTask()}
+        keysOff();const c=s0.cpu.slice().sort((a,b)=>a-b);
+        rep.steps.push({step:s0.name,frames:nf,cpuMean:+(c.reduce((a,b)=>a+b,0)/Math.max(1,c.length)).toFixed(2),cpuP95:+(c[Math.floor(c.length*.95)]||0).toFixed(1),cpuMax:+(c[c.length-1]||0).toFixed(1),
+          gpuMean:SK.gpuCnt>s0.gc0?+((SK.gpuAcc-s0.gpu0)/(SK.gpuCnt-s0.gc0)).toFixed(2):null,spikes:SK.spikes.length-s0.sp0,errors:CC.err.length+SK.errs.length-s0.er0,longTasks:SK.lt.length-s0.lt0,draws:MS.calls});
+        if(/beach|Ironvale streets|save/.test(name))rep.snaps.push(Object.assign({at:SK.step},snapRes()))}
+      const gl=scanGlobals();rep.laps.push({lap,snap:snapRes(),globals:gl})}
+    // leak analysis between the first and the last lap (same tour points)
+    const A=rep.laps[0],B=rep.laps[rep.laps.length-1],grow=[];
+    if(laps>1){for(const k of['scene','world','geo','tex','prog','heap','dom','iv','npcs','zombies','animals','vehicles','ents','deps','boxes','projs']){const a=A.snap[k],b=B.snap[k];if(typeof a==='number'&&typeof b==='number'&&b>a)grow.push([k,a,b])}
+      const ga=A.globals,gb=B.globals,g00=g0;const arr=[];for(const k in gb){const a=ga[k],b=gb[k],z=g00[k];if(typeof a==='number'&&b>a&&b-a>=20&&b>a*1.15)arr.push([k,z===undefined?'?':z,a,b])}arr.sort((x,y)=>(y[3]-y[2])-(x[3]-x[2]));rep.arrays=arr.slice(0,25)}
+    rep.growth=grow;rep.listeners=LS.net();rep.listenerTop=[...LS.map.entries()].filter(e=>e[1]>2).sort((a,b)=>b[1]-a[1]).slice(0,15);
+    rep.intervals=[...IV.live.values()].slice(0,20);rep.intervalCount=IV.live.size}
+  catch(e){rep.fatal=String(e&&e.stack||e)}
+  finally{SK.on=false;keysOff();try{if(SK.pause0)pause=SK.pause0}catch(e){}SK.step='';ccOff();lsOff();ivOff();if(!gliWas)gliOff();rep.gl=Object.assign({},GLI.tot,{bufMB:+(GLI.tot.buf/1048576).toFixed(1),texMB:+(GLI.tot.tex/1048576).toFixed(1)});
+    rep.hooks=hpTop(20);if(!hpWas)hpOff();rep.errors=CC.err.slice(0,80);rep.errorCount=CC.err.length;rep.warnings=CC.warn.slice(0,40);rep.warnCount=CC.warn.length;
+    rep.actionErrors=SK.errs.slice(0,60);rep.guarded=[...ERR.map.values()].slice(0,40);
+    const sp=SK.spikes.slice().sort((a,b)=>b.cpu-a.cpu);rep.spikeCount=SK.spikes.length;rep.spikesTop=sp.slice(0,25);rep.longTasks=SK.lt.length;rep.longTasksTop=SK.lt.slice().sort((a,b)=>b.ms-a.ms).slice(0,15);
+    rep.disposed=Object.assign({},LK.disposed);rep.plantsMerged=PM.geo;rep.labelHits=LB.hits;rep.vehicle=SK.veh;rep.heli=SK.heli;rep.horse=SK.horse;rep.boat=SK.boat;rep.base=SK.base;rep.raid=SK.raid;rep.arrive=SK.arrive;rep.nest=SK.nest;rep.menus=SK.menus;rep.reload=SK.reload;
+    rep.finished=new Date().toISOString();try{console.log('[perf] soak finished:',rep.steps.length,'steps ·',rep.errorCount,'console errors ·',rep.spikeCount,'spikes >50 ms ·',rep.longTasks,'long tasks ·',(rep.growth||[]).map(g=>g[0]+' '+g[1]+'→'+g[2]).join(', '))}catch(e){}}
+  return rep}
+
+/* ---------------- Graphics panel rows ---------------- */
+const UI={dyn:null,sec:null,ctl:{}};
+function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
+function uiRow(label,help){const row=el('div','g3r');const nm=el('div','nm',label);if(help)nm.appendChild(el('small','',help));const ct=el('div','ct');row.appendChild(nm);row.appendChild(ct);return{row,ct}}
+function uiSeg(ct,opts,cur,on){const sg=el('div','seg');const bs=[];for(const [v,l] of opts){const b=el('button','',l);b.dataset.v=String(v);b.onclick=e=>{e.stopPropagation();on(v)};sg.appendChild(b);bs.push(b)}ct.appendChild(sg);return bs}
+function uiEnsure(){const ov=document.getElementById('g3ov');if(!ov)return;
+  if(!UI.dyn||!ov.contains(UI.dyn)){let after=null;try{const b=G3.st.ctl&&G3.st.ctl.dyn&&G3.st.ctl.dyn.b;after=b&&b.closest('.g3r')}catch(e){}
+    if(after&&after.parentNode){const r=uiRow('Target frame rate','Dynamic resolution holds this rate');UI.ctl.target=uiSeg(r.ct,[[60,'60'],[45,'45'],[30,'30']],st.s.target,v=>{st.s.target=v;save();DR.cool=0;uiSync()});
+      after.parentNode.insertBefore(r.row,after.nextSibling);UI.dyn=r.row}}
+  if(!UI.sec||!ov.contains(UI.sec)){const cols=ov.querySelectorAll('.g3bd .g3col');const col=cols[cols.length-1];if(!col)return;const root=el('div');root.appendChild(el('div','g3sec','Performance'));
+    const a=uiRow('Performance overlay','Also with the \\ key');UI.ctl.ov=uiSeg(a.ct,[[0,'Off'],[1,'FPS'],[2,'Full']],OV.mode,v=>{overlay(v)});root.appendChild(a.row);
+    const b=uiRow('Small-object culling','Skips props smaller than ~2 pixels on screen');const tg=el('button','tog');tg.onclick=e=>{e.stopPropagation();st.s.cull=!st.s.cull;save();uiSync()};b.ct.appendChild(tg);UI.ctl.cull=tg;root.appendChild(b.row);
+    const c=uiRow('Auto-detect','');UI.ctl.autoTxt=c.row.querySelector('small')||el('small','');c.row.querySelector('.nm').appendChild(UI.ctl.autoTxt);const bt=el('button','tog');bt.className='';bt.textContent='Detect';
+    bt.style.cssText='background:#575247;border:0;color:#fff;font-weight:700;padding:5px 10px;cursor:pointer;text-transform:uppercase;letter-spacing:.05em;font-size:12px;font-family:inherit';
+    bt.onclick=e=>{e.stopPropagation();bench();uiSync();try{note('Measuring graphics for a few seconds… keep playing.',3500)}catch(_){}};c.ct.appendChild(bt);root.appendChild(c.row);
+    col.appendChild(root);UI.sec=root}
+  uiSync()}
+function uiSync(){try{const g=g3s();if(UI.ctl.target){for(const b of UI.ctl.target)b.classList.toggle('on',+b.dataset.v===st.s.target);if(UI.dyn)UI.dyn.style.opacity=g&&g.dyn?1:.45}
+  if(UI.ctl.ov)for(const b of UI.ctl.ov)b.classList.toggle('on',+b.dataset.v===OV.mode);if(UI.ctl.cull)UI.ctl.cull.classList.toggle('on',!!st.s.cull);
+  if(UI.ctl.autoTxt){const a=st.s.auto;UI.ctl.autoTxt.textContent=AQ.ph==='warm'||AQ.ph==='meas'||AQ.ph==='wait'?'Measuring…':a&&a.pick?'Picked '+(PNAME[a.pick]||a.pick)+(a.gpu?' · GPU '+a.gpu+' ms':'')+(a.target&&a.target<60?' · '+a.target+' fps':''):a&&a.skipped?'Not run: '+a.skipped:'Runs at the first game'}}catch(e){}}
+try{if(typeof GFXS!=='undefined'&&GFXS&&typeof GFXS.open==='function'){const _o=GFXS.open;GFXS.open=function(){const r=_o.apply(this,arguments);try{uiEnsure()}catch(e){}return r}}}catch(e){}
+
+/* ---------------- init ---------------- */
+aqInit();
+if(st.s.overlay)setTimeout(()=>{try{overlay(st.s.overlay)}catch(e){}},0);
+onHook('hud',()=>{try{ltFrame(true)}catch(e){}});
+
+function stats(){const m=memInfo();return{fps:+MS.fps.toFixed(1),ivlMed:+pct(MS.ivl,.5).toFixed(2),ivlP95:+pct(MS.ivl,.95).toFixed(2),cpuMs:+MS.cpuE.toFixed(2),cpuMed:+pct(MS.cpu,.5).toFixed(2),
+  gpuMs:GT.ok?+GT.p50.toFixed(2):null,gpuP30:GT.ok?+GT.p30.toFixed(2):null,gpuTimer:GT.ok,draws:MS.calls,tris:MS.tris,points:MS.pts,lines:MS.lines,passes:MS.passes,programs:m.prog,geometries:m.geo,textures:m.tex,heapMB:+heapMB().toFixed(1),
+  spikes:MS.spikeN,longTasks:MS.lt,backwardsFrames:MS.backT,culled:CU.culled,cullCandidates:CU.list.length,dyn:{on:DR.on,scale:DR.s,target:drTarget(),changes:DR.changes,cpuBound:DR.cpuBound},errors:ERR.n,ents:entCounts(),
+  plantsMerged:PM.geo,partsSaved:PM.saved,labelHits:LB.hits,disposed:Object.assign({},LK.disposed),ziplineSplit:Object.assign({},TVS)}}
+function autoInfo(){return{phase:AQ.ph,saved:st.s.auto,result:AQ.res,hints:hints()}}
+function loadInfo(){const n=(()=>{try{const e=performance.getEntriesByType('navigation')[0];return e?{responseEnd:Math.round(e.responseEnd),domInteractive:Math.round(e.domInteractive),dcl:Math.round(e.domContentLoadedEventEnd),load:Math.round(e.loadEventEnd)}:null}catch(e){return null}})();
+  return{nav:n,scriptEnd:LT.script,menuShown:LT.menu,play:LT.play.map(p=>Object.assign({},p,{t0:undefined})),buildSteps:Object.fromEntries(Object.entries(LT.steps).map(([k,v])=>[k,Math.round(v)]))}}
+const API={stats,overlay,bench,autoInfo,dynres:()=>({on:DR.on,scale:DR.s,min:DR.min,target:drTarget(),cpuBound:DR.cpuBound,changes:DR.changes,log:DR.log.slice()}),
+  soak,load:loadInfo,prof:on=>{if(on===false){hpOff();return false}hpOn();hpReset();return true},top:k=>hpTop(k||15),errors:()=>[...ERR.map.values()],
+  gl:on=>{if(on===false)gliOff();else gliOn();return GLI.on},simLoad:(gpuIters,cpuMs)=>{SIM.gpu=Math.max(0,num(gpuIters,0)|0);SIM.cpu=Math.max(0,num(cpuMs,0));return{gpu:SIM.gpu,cpu:SIM.cpu}},calib,cull:on=>{if(on!==undefined){st.s.cull=!!on;save();uiSync()}return st.s.cull},
+  _:{MS,GT,DR,CU,AQ,HP,LK,PM,LB,LT,SK,TVS,G5Q,st,aqDecide,aqDecideWith,hints,scanGlobals,snapRes}};
+try{window.PERF=API}catch(e){}
+return API})();
+
+/* ================= FIXES: CLEANUP PASS ================= */
+// Small fixes for problems the perf module's soak test reported in other modules (the rest are handled inside mod_perf).
+// · zmHeatStep / chase HUD: patched in mod_fixes.patches.json (clamped heat, safe label index).
+// · Cinema intro: gfxBoost() forced Ultra on every machine before any quality detection. fxWeakGpu() tells it to skip
+//   the boost when the perf module's auto-quality picked Medium or lower, or (first launch, no pick yet) on GPUs and
+//   devices that are clearly low-end.
+function fxWeakGpu(){
+  try{
+    if(typeof PERF!=='undefined'&&PERF&&typeof PERF.autoInfo==='function'){
+      const a=PERF.autoInfo();const pick=a&&a.saved&&a.saved.pick;
+      if(pick)return !/^(ultra|high)$/i.test(String(pick));
+    }
+    let r='';
+    try{const gl=renderer.getContext();const ext=gl&&gl.getExtension('WEBGL_debug_renderer_info');if(ext)r=String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)||'')}catch(e){}
+    if(/swiftshader|llvmpipe|software|microsoft basic/i.test(r))return true;
+    if(/intel|uhd|iris|mali|adreno|powervr/i.test(r)&&!/\barc\b/i.test(r))return true;
+    const cores=navigator.hardwareConcurrency||8,mem=navigator.deviceMemory||8;
+    return cores<=4||mem<=4;
+  }catch(e){return false}
+}
 
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
