@@ -31627,6 +31627,1005 @@ var EXP={discovered:id=>!!EX.me.disc[id],markers:()=>EX.me.mk.map(m=>({id:m.id,x
  open:v=>exOpenCodex(v||'col'),travel:id=>exTravel(id),addMarker:(x,z,o)=>exMkAdd(+x,+z,o||{}),stats:()=>exStats(),debug:()=>({ents:EX.ents.length,pois:EX.pois.map(p=>[p.id,Math.round(p.x),Math.round(p.z),+p.y.toFixed(1),p.ok]),cols:EX.cols.length,vps:EX.vps.map(v=>[v.id,Math.round(v.x),Math.round(v.z),+v.y.toFixed(1)]),locs:EX.locs.length,cdx:EX.cdx.length})};
 try{window.EXP=EXP}catch(e){}
 
+/* ================= ENCOUNTERS: RANDOM ENCOUNTERS, NAMED ELITES AND ROOFTOP TIME TRIALS ================= */
+// Wave-6 module "encounters". Wraps and hooks only (no patches). Emergent world activity between story missions.
+// · Director (host/solo, 'worldTick'): every few minutes it may start ONE encounter near a player (65-115 m away, never on top
+//   of them), weighted by time of day, area (city / town / wild), story2 standing and what happened recently. Never during a
+//   Red Moon (or a variant flag on EV), a raid (RD.raid), a story fight (rdStoryBusy / fight steps / story2 sieges), inside a
+//   safe zone or a base. Cooldown after each one. Types (original writing; each has a vague "heard something" marker, an exact
+//   HUD marker + tracker goal once discovered, a reward and a resolution banner):
+//     distress  survivor (survivors module) cornered on a stalled van roof by infected; clear them before the roof gives
+//     caravan   two traders + a guard + a pack horse (horses module) walking between named places; trade with E; may be hit
+//     horde     a migrating horde of shamblers; keep clear, lure it with noise (firecrackers) or thin it
+//     ambush    a "survivor in distress" who is really bait for a bandit crew (survivors bandits)
+//     wreck     a wrecked car with a locked trunk (lockpick module) and infected trapped inside
+//     cache     a Drift supply cache on a time-lock: hold the spot for 60 s while waves come in
+//     stampede  a panicked herd chased by runners: bring down three animals before it scatters
+//     chase     night only: a Night Stalker pack hunts you; reach the UV light marked on your compass for bonus XP
+// · Named elites (7): infected (or one human captain) with unique looks (scale, glowing eyes, armour, colour), extra HP and
+//   abilities built on the infected/NPC behaviours. Each roams one district, shows a boss bar with its name when engaged,
+//   drops a Legendary named weapon (craft module's crWeapon) and respawns a few in-game days after it dies.
+// · Rooftop time trials (8 courses in Ironvale, Vellmarch, Tinstack Hill and Brinewick): start beacon (E), 3-2-1 countdown,
+//   glowing checkpoint rings, timer HUD, ghost of your best run, bronze / silver / gold medals and rewards. Every course was
+//   generated from the roof / plank geometry and verified with a bot that drives the REAL movement code (ENC.bot(i)).
+// · Co-op: the host runs the director, encounter AI and elites; NPCs / infected / animals ride the existing snapshots; extra
+//   state goes out in 'enc_s'. Trials are per player; results are shared ('enc_tr') and the best time per course is kept
+//   per world. Late joiners ask with 'enc_req'.
+// · Other modules (all guarded): PROG.event('encounter_done'|'elite_kill'|'trial_done'), story2 reputation (s2Apply), SURVIVORS
+//   (suSpawn/suTrust/suReveal), HRS (hrsSpawn), lockpick (lpMakeLocked/lpIsLocked), crWeapon, uvSources, the HUD API, OPT.key /
+//   OPT.get('encounters'|'reduceFlashes'), item rarity 'legendary' (JUICE.setRarity / RARITY when present).
+// · Keys: E (trial beacon, caravan trader, wreck trunk) · ] restart the current/last time trial (OPT.key('trialRestart')).
+// · Also fixes a survivors-module behaviour the ambush relies on: revealed bandits of one crew no longer target each other.
+// Public: ENC (state + test helpers force/end/elite/trial/bot/state). Net: enc_s enc_ban enc_rw enc_fx (host→) · enc_req enc_act
+// (→host) · enc_tr (relayed). Saves: world.ext.encounters (host) · ch.ext.encounters (per player) · localStorage ob_enc_ghost.
+const ENC_CFG={on:true,first:420,gap:[210,330],cool:[80,140],near:[65,115],disc:45,maxAll:3,linger:40,
+  ring:2.15,trialAbort:70,ghostDt:.2};
+const ENC={list:[],seq:1,next:0,dirT:0,stT:0,dirty:false,hist:[],n:{},recent:[],spawning:false,hidden:null,props:{},cst:null,reqT:0,
+  el:{},elT:0,elSt:null,me:{n:{},tr:{},el:{},f:{}},lb:{},tr:{cur:null,cd:0,list:[],built:false,ok:false},trade:{},ui:{},foeL:[],uvB:[],
+  fx:{flash:0,pull:null},hudT:0,mkT:0,trk:'',boss:'',ban:[],banT:0,err:0,ghost:null,lastLook:null,dying:null,o:{x:0,z:0,blocked:0},
+  bombs:[],blasts:[],homes:null,mk:[],cEl:{},allowDown:false,lbS:'',uvT:-1,uvOut:null};
+const encHost=()=>NET.role!=='client';
+const encMe=()=>NET.myId||'me';
+const encEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function encErr(w,e){if(ENC.err++<6)console.warn('encounters: '+w,e)}
+function encPlayers(){const o=[];if(P&&P.alive)o.push({id:encMe(),e:P,me:true});if(NET.role==='host')for(const r of remoteList())if(r&&!r.dead&&isFinite(r.x))o.push({id:r.id,e:r,me:false});return o}
+function encPE(pid){if(!pid||pid===encMe())return P&&P.alive?P:null;const r=remotes[pid];return r&&!r.dead?r:null}
+function encNearPD(x,z){let d=1e9;for(const q of encPlayers()){const v=dist2(q.e.x,q.e.z,x,z);if(v<d)d=v}return d}
+function encSafe(x,z){try{return typeof safeZone==='function'&&!!safeZone(x,z)}catch(e){return false}}
+function encToast(t,k){try{if(typeof hudToast==='function'){hudToast(t,k||'info');return}}catch(e){}try{feedMsg(t)}catch(e){}}
+function encXP(tree,n,why){try{if(typeof skAddXP==='function')skAddXP(tree,n,why);else if(typeof gainXP==='function')gainXP(tree,n,why||'')}catch(e){}}
+function encProg(type,data){try{if(typeof PROG!=='undefined'&&PROG&&typeof PROG.event==='function')PROG.event(type,data||{})}catch(e){}}
+function encDens(){try{const d=typeof SAV!=='undefined'&&SAV&&SAV.cfg?SAV.cfg.dens:'normal';return d==='low'?1.45:d==='high'?.75:1}catch(e){return 1}}
+function encOn(){if(ENC_CFG.on===false)return false;try{if(typeof SAV!=='undefined'&&SAV&&SAV.cfg&&SAV.cfg.encounters===false)return false}catch(e){}
+  try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.get==='function'&&OPT.get('encounters')===false)return false}catch(e){}return true}
+function encKey(act,def){try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.key==='function'){const k=OPT.key(act,def);if(k)return String(k).toLowerCase()}}catch(e){}return def}
+function encDirName(dx,dz){try{if(typeof evDir==='function'&&typeof EV_DIRL!=='undefined')return EV_DIRL[evDir(dx,dz)]||'nearby'}catch(e){}return 'nearby'}
+function encStd(f){try{if(typeof STORY2!=='undefined'&&STORY2&&typeof STORY2.standing==='function'){const s=STORY2.standing(f);return s==='Trusted'?1:s==='Hostile'?-1:0}}catch(e){}return 0}
+// story2 reputation (host; only through its own functions when they exist)
+function encRep(fx,why,kind){if(!encHost())return;try{if(typeof s2Apply==='function'&&typeof S2!=='undefined'&&S2&&S2.st){s2Apply(fx);if(why&&typeof s2Event==='function')s2Event(why,kind||'good');if(typeof s2Derive==='function')s2Derive()}}catch(e){encErr('rep',e)}}
+function encStoryBusy(){try{if(typeof rdStoryBusy==='function'&&rdStoryBusy())return true}catch(e){}
+  try{if(typeof syStep==='function'&&typeof SY!=='undefined'){const s=syStep();if(s&&['kill','defend','boss','escort','run'].indexOf(s.t)>=0){const L=SY.L&&s.at?SY.L[s.at]:null;if(!L)return true;for(const q of encPlayers())if(dist2(q.e.x,q.e.z,L.x,L.z)<320)return true}}}catch(e){}
+  try{if(typeof S2!=='undefined'&&S2&&S2.st&&S2.st.sg)return true}catch(e){}return false}
+function encRedMoon(){try{if(typeof redMoon==='function'&&redMoon())return true}catch(e){}
+  try{if(typeof EV!=='undefined'&&EV)for(const k of ['red','redVar','rv','blood','bloodMoon'])if(EV[k])return true}catch(e){}return false}
+function encBlocked(){if(encRedMoon())return 'red moon';try{if(typeof RD!=='undefined'&&RD&&RD.raid)return 'raid'}catch(e){}if(encStoryBusy())return 'story';return ''}
+function encInside(q){try{if(q.me)return !!(cells.size&&typeof playerInside==='function'&&playerInside())}catch(e){}return false}
+function encDriving(q){try{if(q.me)return typeof isDriving==='function'&&!!isDriving()}catch(e){}return false}
+function encArea(x,z){try{if(typeof CITY!=='undefined'&&CITY.districtAt){const d=CITY.districtAt(x,z,20);if(d)return d.dense?'city':'town'}}catch(e){}
+  try{if(typeof CITY2!=='undefined'&&CITY2.townAt){const t=CITY2.townAt(x,z,20);if(t)return 'town'}}catch(e){}
+  try{if(typeof inTown==='function'&&inTown(x,z,30))return 'town'}catch(e){}return 'wild'}
+function encPlaceName(x,z){let best='the hills',bd=1e9;const add=(n,px,pz)=>{if(!n||!isFinite(px))return;const d=dist2(x,z,px,pz);if(d<bd){bd=d;best=n}};
+  try{if(typeof CAMP!=='undefined'&&CAMP&&CAMP.ready)add(CAMP.name,CAMP.x,CAMP.z)}catch(e){}try{if(typeof TOWN!=='undefined'&&TOWN)add(TOWN.name,TOWN.cx,TOWN.cz)}catch(e){}
+  try{for(const d of CITY.districts)add(d.name,d.cx,d.cz)}catch(e){}try{for(const t of CITY2.towns)add(t.name,(t.x0+t.x1)/2,(t.z0+t.z1)/2)}catch(e){}
+  try{for(const Z of SY_ZONES)if(SY.st&&SY.st.zn&&SY.st.zn[Z.id])add(Z.name||Z.id,Z.x,Z.z)}catch(e){}return best}
+function encGround(x,z){const g=groundH(x,z);return supportH(x,z,g+1.2,.3)}
+// a standing spot: land, not water, not too steep, not in a safe zone / monument / base, no boxes in the way
+function encSpotOK(x,z,o){o=o||{};if(!(x>30&&z>30&&x<WS-30&&z<WS-30))return false;const h=groundH(x,z);if(!(h>(o.minH||.9)))return false;
+  try{if(typeof inLake==='function'&&inLake(x,z,6))return false}catch(e){}try{if(typeof slopeAt==='function'&&slopeAt(x,z)>(o.slope||.7))return false}catch(e){}
+  if(encSafe(x,z))return false;try{if(typeof inMon==='function'&&inMon(x,z,15))return false}catch(e){}
+  try{if(typeof zmBaseAt==='function'&&zmBaseAt(x,z,8))return false}catch(e){}
+  const r=o.r||.7;for(const b of nearBoxes(x,z,r+.2))if(b.miny<h+1.8&&b.maxy>h+.3&&x>b.minx-r&&x<b.maxx+r&&z>b.minz-r&&z<b.maxz+r)return false;
+  for(const en of nearEnts(x,z,r+2.5))if(en.solid&&dist2(en.x,en.z,x,z)<r+(en.r||.4)+.25)return false;
+  if(o.open){try{if(typeof forest==='function'&&forest(x,z)>.42)return false}catch(e){}}
+  if(o.flat){for(const [dx,dz] of [[o.flat,0],[-o.flat,0],[0,o.flat],[0,-o.flat]]){const hh=groundH(x+dx,z+dz);if(Math.abs(hh-h)>.9||hh<.6)return false}}
+  return true}
+function encSpot(pl,rmin,rmax,o){o=o||{};const pe=pl.e||pl;const fx=pe===P?-Math.sin(P.yaw):Math.sin(pe.yaw||0),fz=pe===P?-Math.cos(P.yaw):Math.cos(pe.yaw||0);
+  for(let i=0;i<(o.tries||40);i++){let a;if(o.ang!==undefined)a=o.ang+R(-(o.spread||.6),o.spread||.6);else{const back=Math.atan2(-fx,-fz);a=i<20?back+R(-1.9,1.9):R(0,6.283)}
+    const r=R(rmin,rmax),x=pe.x+Math.sin(a)*r,z=pe.z+Math.cos(a)*r;if(!encSpotOK(x,z,o))continue;if(o.far!==false&&encNearPD(x,z)<rmin*.8)continue;
+    if(o.hidden&&i<25){try{if(los(pe.x,(pe.y||0)+1.6,pe.z,x,groundH(x,z)+1.4,z)&&r<90)continue}catch(e){}}
+    return{x,z,y:groundH(x,z)}}return null}
+function encSayN(n,txt,mood,pid){try{if(n&&n.sv&&typeof suLine==='function')suLine(n,txt,mood||'scared',pid||null);else if(n&&typeof rdBubble==='function')rdBubble(n,txt)}catch(e){}}
+function encName(seed){const F=['Oswin','Bettany','Corliss','Fen','Marta','Ike','Lucan','Prue','Wendell','Agathe','Rufus','Hester','Dorian','Mabel','Ansgar','Lettie'];const L=['Pellow','Graves','Hatchett','Moorcock','Tull','Ashdown','Crake','Fairweather','Penhallow','Strick'];
+  return F[Math.abs(seed*7)%F.length]+' '+L[Math.abs(seed*13+3)%L.length]}
+
+/* ---- shared visuals: built once (lazily), shared materials, no lights ---- */
+const ENCM={};const ENCG={};
+function encMat(k){if(ENCM[k])return ENCM[k];let m;
+  switch(k){
+   case 'metal':m=M('#55585b',{metalness:.75,roughness:.42});break;
+   case 'iron':m=M('#3c3a38',{metalness:.65,roughness:.55});break;
+   case 'rust':m=M('#7a4628',{metalness:.35,roughness:.82});break;
+   case 'bone':m=M('#ddd4bc',{roughness:.62});break;
+   case 'robe':m=M('#231d2a',{roughness:.95});break;
+   case 'shell':m=M('#3f6a62',{roughness:.7,metalness:.1});break;
+   case 'chain':m=M('#6a6c6e',{metalness:.85,roughness:.35});break;
+   case 'shield':m=M('#2e3236',{metalness:.55,roughness:.5});break;
+   case 'stripe':m=M('#d4641c',{roughness:.6});break;
+   case 'ring':m=new THREE.MeshBasicMaterial({color:col('#ffcf4a'),transparent:true,opacity:.92,depthWrite:false,blending:THREE.AdditiveBlending,fog:false});break;
+   case 'ringDim':m=new THREE.MeshBasicMaterial({color:col('#7fd8ff'),transparent:true,opacity:.32,depthWrite:false,blending:THREE.AdditiveBlending,fog:false});break;
+   case 'ringFin':m=new THREE.MeshBasicMaterial({color:col('#9bff7a'),transparent:true,opacity:.95,depthWrite:false,blending:THREE.AdditiveBlending,fog:false});break;
+   case 'beam':m=new THREE.MeshBasicMaterial({color:col('#ffc84a'),transparent:true,opacity:.22,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,fog:false});break;
+   case 'ghost':m=new THREE.MeshBasicMaterial({color:col('#8fe0ff'),transparent:true,opacity:.34,depthWrite:false,fog:false});break;
+   case 'uv':m=new THREE.MeshBasicMaterial({color:col('#c890ff'),fog:false});break;
+   case 'lampOn':m=new THREE.MeshBasicMaterial({color:col('#ff5a3a'),fog:false});break;
+   case 'lampOff':m=new THREE.MeshBasicMaterial({color:col('#4a1a12')});break;
+   case 'tell':m=new THREE.MeshBasicMaterial({color:col('#ff4a2a'),transparent:true,opacity:.55,depthWrite:false,blending:THREE.AdditiveBlending,fog:false});break;
+   default:if(k.slice(0,5)==='glow:')m=new THREE.MeshBasicMaterial({color:col(k.slice(5)),fog:false,toneMapped:false});else m=M('#888888')}
+  return ENCM[k]=m}
+const encGlowTex=canvasTex(64,(g,s)=>{g.clearRect(0,0,s,s);const gr=g.createRadialGradient(s/2,s/2,0,s/2,s/2,s/2);gr.addColorStop(0,'rgba(255,255,255,1)');gr.addColorStop(.25,'rgba(255,255,255,.55)');gr.addColorStop(1,'rgba(255,255,255,0)');g.fillStyle=gr;g.fillRect(0,0,s,s)});
+const ENCSP={};function encSprMat(c,o){const k=c+'|'+(o||1);return ENCSP[k]||(ENCSP[k]=new THREE.SpriteMaterial({map:encGlowTex,color:col(c),transparent:true,opacity:o||1,depthWrite:false,blending:THREE.AdditiveBlending,fog:false}))}
+function encGeo(k){if(ENCG[k])return ENCG[k];const B=new THREE.BoxGeometry(1,1,1),C=new THREE.CylinderGeometry(1,1,1,12),C6=new THREE.CylinderGeometry(1,1,1,6);let parts=null;
+  if(k==='van'){parts=[{g:B,c:'#cfc8b8',p:[0,1.36,-.25],s:[2,1.68,4.4],j:.08},{g:B,c:'#c8c0ae',p:[0,1.0,2.15],s:[1.96,.95,.9],j:.06},{g:B,c:'#2a3038',p:[0,1.78,2.1],s:[1.84,.62,.05],r:[-.38,0,0]},
+      {g:B,c:'#bdb5a2',p:[0,1.98,1.95],s:[1.98,.1,.5]},{g:B,c:'#8a4a2a',p:[0,1.02,-.3],s:[2.02,.22,3.4]},{g:B,c:'#2a3038',p:[1.005,1.75,1.25],s:[.04,.48,.95]},{g:B,c:'#2a3038',p:[-1.005,1.75,1.25],s:[.04,.48,.95]},
+      {g:B,c:'#9a9284',p:[1.012,1.3,-.4],s:[.02,1.3,.04]},{g:B,c:'#9a9284',p:[1.012,1.3,.75],s:[.02,1.3,.04]},{g:B,c:'#4a4a48',p:[0,2.24,-.5],s:[1.6,.08,3.2]},
+      {g:B,c:'#6a3a22',p:[.6,2.05,-1.4],s:[.7,.35,1.1],j:.2},{g:B,c:'#2e2e2e',p:[0,.5,2.62],s:[1.9,.2,.14]},{g:B,c:'#2e2e2e',p:[0,.5,-2.5],s:[1.9,.2,.14]},
+      {g:B,c:'#e8e2d0',p:[.66,.95,2.61],s:[.3,.16,.04]},{g:B,c:'#e8e2d0',p:[-.66,.95,2.61],s:[.3,.16,.04]},{g:B,c:'#b8322a',p:[.82,1.2,-2.46],s:[.14,.32,.04]},{g:B,c:'#b8322a',p:[-.82,1.2,-2.46],s:[.14,.32,.04]},
+      {g:B,c:'#7a4a2a',p:[-1.01,.9,-1.6],s:[.03,.5,.9],j:.25},{g:B,c:'#8a5a3a',p:[.7,1.55,-2.47],s:[.4,.6,.03],j:.3}];
+    for(const [x,z] of [[.95,1.6],[-.95,1.6],[.95,-1.6],[-.95,-1.6]])parts.push({g:C,c:'#1a1a1a',p:[x,.38,z],r:[0,0,Math.PI/2],s:[.38,.26,.38]},{g:C,c:'#6a6a66',p:[x*1.02,.38,z],r:[0,0,Math.PI/2],s:[.18,.27,.18]})}
+  else if(k==='wreck'){parts=[{g:B,c:'#6a3a26',p:[0,.56,0],s:[1.8,.56,4.3],j:.18},{g:B,c:'#6e3c28',p:[0,.9,1.45],s:[1.74,.16,1.3],r:[.05,0,0],j:.16},{g:B,c:'#5a3020',p:[0,1.12,-.25],s:[1.6,.52,1.8],j:.15},
+      {g:B,c:'#1c2024',p:[0,1.1,.8],s:[1.5,.5,.05],r:[-.55,0,0]},{g:B,c:'#1c2024',p:[0,1.1,-1.3],s:[1.5,.45,.05],r:[.5,0,0]},{g:B,c:'#1c2024',p:[.81,1.13,-.25],s:[.03,.36,1.5]},{g:B,c:'#1c2024',p:[-.81,1.13,-.25],s:[.03,.36,1.5]},
+      {g:B,c:'#7a4a2e',p:[0,.92,-1.78],s:[1.62,.1,.8],r:[.22,0,0]},{g:B,c:'#2a2a2a',p:[0,.4,2.18],s:[1.84,.2,.1]},{g:B,c:'#2a2a2a',p:[0,.4,-2.18],s:[1.84,.2,.1]},
+      {g:B,c:'#d8d0b8',p:[.62,.66,2.16],s:[.3,.12,.04]},{g:B,c:'#3a3a38',p:[-.62,.66,2.16],s:[.3,.12,.04]},{g:B,c:'#a83a2a',p:[.68,.66,-2.16],s:[.26,.1,.03]},{g:B,c:'#a83a2a',p:[-.68,.66,-2.16],s:[.26,.1,.03]},
+      {g:B,c:'#4a2618',p:[.905,.6,.3],s:[.02,.4,.04]},{g:B,c:'#4a2618',p:[-.905,.6,.3],s:[.02,.4,.04]},{g:B,c:'#8a5a32',p:[.91,.55,-1.1],s:[.02,.3,.6],j:.3},{g:B,c:'#8a5a32',p:[-.4,.89,1.6],s:[.5,.02,.4],j:.3},
+      {g:B,c:'#a07a50',p:[.95,.8,1.0],s:[.12,.06,.1]}];
+    for(const [x,z,s] of [[.88,1.35,.33],[-.88,1.35,.3],[.88,-1.4,.33],[-.88,-1.4,.24]])parts.push({g:C,c:'#141414',p:[x,s,z],r:[0,0,Math.PI/2],s:[s,.22,s]},{g:C,c:'#5a5a56',p:[x*1.02,s,z],r:[0,0,Math.PI/2],s:[s*.5,.23,s*.5]})}
+  else if(k==='cache'){parts=[{g:B,c:'#4a5a3a',p:[0,.45,0],s:[1.3,.9,.9],j:.08},{g:B,c:'#d8c84a',p:[0,.62,0],s:[1.32,.12,.92]},{g:B,c:'#2e3a26',p:[0,.92,0],s:[1.34,.05,.94]},
+      {g:B,c:'#e8e0c8',p:[.3,.42,.456],s:[.4,.2,.01]},{g:C,c:'#3a3a3a',p:[.5,1.4,.3],s:[.015,1,.015]},{g:B,c:'#2a2a2a',p:[-.35,1.02,0],s:[.3,.18,.25]}]}
+  else if(k==='beacon'){parts=[{g:B,c:'#2a2c2e',p:[0,1.4,0],s:[.12,2.8,.12]},{g:B,c:'#3a3c3e',p:[0,.06,0],s:[.6,.12,.6]},{g:B,c:'#1a1a1c',p:[0,2.8,0],s:[.42,.08,.42]},{g:C6,c:'#3a2a4a',p:[0,.5,.12],s:[.1,.5,.06]}]}
+  else if(k==='eyes'){parts=[{g:B,c:'#ffffff',p:[-.043,0,0],s:[.04,.022,.012]},{g:B,c:'#ffffff',p:[.043,0,0],s:[.04,.022,.012]}]}
+  else if(k==='crate2'){parts=[{g:B,c:'#6a5638',p:[0,.35,0],s:[.9,.7,.7],j:.12},{g:B,c:'#4a3a26',p:[0,.71,0],s:[.92,.04,.72]}]}
+  ENCG[k]=parts?buildGeo(parts):B;return ENCG[k]}
+const ENCU={box:new THREE.BoxGeometry(1,1,1),cone:new THREE.ConeGeometry(1,1,6),cyl:new THREE.CylinderGeometry(1,1,1,8),torus:new THREE.TorusGeometry(1,.12,6,18),
+  ring:new THREE.TorusGeometry(1.55,.085,8,40),beam:new THREE.CylinderGeometry(.32,.32,14,12,1,true),pad:new THREE.TorusGeometry(.9,.06,6,28),sph:new THREE.SphereGeometry(1,10,8),
+  tell:new THREE.RingGeometry(.82,1,32)};
+// a prop = group + optional collision box (mon:1 so rebuildBoxes keeps it; removed by us)
+function encMkProp(kind,x,z,yaw){const g=new THREE.Group();const y=encGround(x,z);g.position.set(x,y,z);g.rotation.y=yaw||0;const m=new THREE.Mesh(encGeo(kind),MAT.vc);m.castShadow=m.receiveShadow=true;g.add(m);
+  const P_={kind,g,x,z,y,yaw:yaw||0,bx:null,parts:{}};const sw=Math.abs(Math.sin(yaw||0))>.5;
+  const ext={van:[1,2.5,2.2],wreck:[.9,2.15,1.35],cache:[.65,.45,.92],beacon:[.1,.1,2.8]}[kind];
+  if(ext){const ex=sw?ext[1]:ext[0],ez=sw?ext[0]:ext[1];P_.bx={minx:x-ex,maxx:x+ex,minz:z-ez,maxz:z+ez,miny:y-.5,maxy:y+ext[2],mon:1,enc:1};boxes.push(P_.bx)}
+  if(kind==='cache'){const l=new THREE.Mesh(ENCU.sph,encMat('lampOn'));l.scale.setScalar(.07);l.position.set(.5,1.92,.3);g.add(l);P_.parts.lamp=l}
+  if(kind==='beacon'){const l=new THREE.Mesh(ENCU.box,encMat('uv'));l.scale.set(.34,.34,.34);l.position.set(0,2.62,0);g.add(l);const s=new THREE.Sprite(encSprMat('#b070ff',.85));s.scale.set(4.5,4.5,1);s.position.set(0,2.62,0);g.add(s);P_.parts.glow=s}
+  world.add(g);return P_}
+function encRmProp(p){if(!p)return;try{if(p.g&&p.g.parent)p.g.parent.remove(p.g)}catch(e){}if(p.bx){const i=boxes.indexOf(p.bx);if(i>=0)boxes.splice(i,1)}p.bx=null}
+
+/* ---- UI: banner, encounter tracker, boss bar, trial HUD, flash ---- */
+function encUI(){if(ENC.ui.built)return ENC.ui;const U=ENC.ui;U.built=true;
+  try{const st=document.createElement('style');st.id='encCss';st.textContent=`
+#encBan{position:absolute;left:50%;top:19%;transform:translate(-50%,-10px);text-align:center;opacity:0;transition:opacity .55s,transform .55s;pointer-events:none;z-index:7;text-shadow:0 2px 10px rgba(0,0,0,.9),0 0 3px rgba(0,0,0,.9);white-space:nowrap;font-family:"Roboto Condensed",Arial,sans-serif}
+#encBan.on{opacity:1;transform:translate(-50%,0)}#encBan .k{font-size:13px;font-weight:700;letter-spacing:.34em;color:var(--c,#f2b84b)}
+#encBan .t{font-size:34px;font-weight:700;letter-spacing:.12em;color:#f4efe4;margin-top:2px}#encBan .s{font-size:16px;color:#e4dccb;margin-top:3px}#encBan .r{font-size:14px;font-weight:600;color:#b8e070;margin-top:7px}
+#encTrk{position:absolute;right:26px;top:36%;width:290px;pointer-events:none;z-index:4;color:#f4efe4;font-family:"Roboto Condensed",Arial,sans-serif;text-shadow:0 1px 2px rgba(0,0,0,.95),0 0 6px rgba(0,0,0,.6);text-align:right}
+#encTrk.hidden{display:none}#encTrk .k{font-size:11px;font-weight:700;letter-spacing:.26em;color:var(--c,#f2b84b)}#encTrk .t{font-size:17px;font-weight:700;letter-spacing:.04em}
+#encTrk .g{font-size:13.5px;color:#e4dccb;margin-top:2px;line-height:1.3}#encTrk .b{height:4px;background:rgba(255,255,255,.16);margin-top:6px;margin-left:auto;width:200px}#encTrk .b i{display:block;height:100%;background:var(--c,#f2b84b)}
+#encTrk .m{font-size:12.5px;color:#cfc6b2;margin-top:3px}
+#encBoss{position:absolute;left:50%;bottom:104px;transform:translateX(-50%);width:min(560px,58vw);pointer-events:none;z-index:4;text-align:center;font-family:"Roboto Condensed",Arial,sans-serif;text-shadow:0 1px 3px rgba(0,0,0,.95)}
+#encBoss.hidden{display:none}#encBoss .n{font-size:20px;font-weight:700;letter-spacing:.14em;color:#f4efe4;text-transform:uppercase}#encBoss .e{font-size:12px;letter-spacing:.24em;color:var(--c,#ff7a5a);text-transform:uppercase;margin-bottom:4px}
+#encBoss .h{position:relative;height:9px;background:rgba(10,8,6,.62);border:1px solid rgba(255,255,255,.22)}#encBoss .h i{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#8a1a12,#e0402a)}#encBoss .h u{position:absolute;left:0;top:0;bottom:0;background:rgba(255,230,200,.45)}
+#encBoss .s{height:4px;margin-top:3px;background:rgba(10,8,6,.5)}#encBoss .s i{display:block;height:100%;background:#9fc6e8}#encBoss .s.hidden{display:none}
+#encTri{position:absolute;left:50%;top:74px;transform:translateX(-50%);pointer-events:none;z-index:5;text-align:center;font-family:"Roboto Condensed",Arial,sans-serif;color:#f4efe4;text-shadow:0 1px 3px rgba(0,0,0,.95),0 0 8px rgba(0,0,0,.5)}
+#encTri.hidden{display:none}#encTri .c{font-size:12px;letter-spacing:.3em;color:#ffcf4a;text-transform:uppercase}#encTri .t{font-size:40px;font-weight:700;letter-spacing:.04em;font-variant-numeric:tabular-nums}
+#encTri .r{font-size:14px;color:#e4dccb}#encTri .md{font-size:13px;margin-top:3px}#encTri .md b{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 10px;vertical-align:middle}#encTri .d{font-size:16px;font-weight:700;height:20px}
+#encCd{position:absolute;left:50%;top:36%;transform:translate(-50%,-50%);font:700 110px "Roboto Condensed",Arial,sans-serif;color:#ffcf4a;text-shadow:0 4px 18px rgba(0,0,0,.9);pointer-events:none;z-index:7;opacity:0;transition:opacity .2s}
+#encCd.on{opacity:1}
+#encFlash{position:absolute;inset:0;background:#f8f4ff;opacity:0;pointer-events:none;z-index:6}
+body.encTrial #tip{display:none!important}`;document.head.appendChild(st)}catch(e){}
+  const hud=$('#hud')||document.body;const mk=(id,cls)=>{const d=document.createElement('div');d.id=id;if(cls)d.className=cls;hud.appendChild(d);return d};
+  U.ban=mk('encBan');U.ban.innerHTML='<div class="k"></div><div class="t"></div><div class="s"></div><div class="r"></div>';U.banK=U.ban.children[0];U.banT=U.ban.children[1];U.banS=U.ban.children[2];U.banR=U.ban.children[3];
+  U.trk=mk('encTrk','hidden');U.trk.innerHTML='<div class="k"></div><div class="t"></div><div class="g"></div><div class="b"><i></i></div><div class="m"></div>';U.trkK=U.trk.children[0];U.trkT=U.trk.children[1];U.trkG=U.trk.children[2];U.trkB=U.trk.children[3];U.trkBi=U.trkB.children[0];U.trkM=U.trk.children[4];
+  U.boss=mk('encBoss','hidden');U.boss.innerHTML='<div class="n"></div><div class="e"></div><div class="h"><u></u><i></i></div><div class="s hidden"><i></i></div>';U.bossN=U.boss.children[0];U.bossE=U.boss.children[1];U.bossH=U.boss.children[2].children[1];U.bossG=U.boss.children[2].children[0];U.bossS=U.boss.children[3];U.bossSi=U.bossS.children[0];
+  U.tri=mk('encTri','hidden');U.tri.innerHTML='<div class="c"></div><div class="t">0:00.0</div><div class="r"></div><div class="d"></div><div class="md"></div>';U.triC=U.tri.children[0];U.triT=U.tri.children[1];U.triR=U.tri.children[2];U.triD=U.tri.children[3];U.triM=U.tri.children[4];
+  U.cd=mk('encCd');U.flash=mk('encFlash');return U}
+// banners queue: {k,t,s,r,c}
+function encBanner(o){if(!o)return;ENC.ban.push(o);if(ENC.ban.length>4)ENC.ban.shift();if(!ENC.banOn)encBanNext()}
+function encBanNext(){const U=encUI();const o=ENC.ban.shift();if(!o){ENC.banOn=false;return}ENC.banOn=true;
+  try{U.ban.style.setProperty('--c',o.c||'#f2b84b');U.banK.textContent=o.k||'';U.banT.textContent=o.t||'';U.banS.textContent=o.s||'';U.banR.textContent=o.r||'';U.ban.classList.add('on')}catch(e){}
+  clearTimeout(ENC.banTo);ENC.banTo=setTimeout(()=>{try{U.ban.classList.remove('on')}catch(e){}ENC.banTo=setTimeout(encBanNext,650)},o.dur||4300)}
+const ENC_COL={ok:'#9bd35a',fail:'#ff5a40',info:'#f2b84b',elite:'#ff7a5a',trial:'#ffcf4a',night:'#b070ff',gone:'#bdb3a2'};
+function encFmt(t){if(!(t>=0))return '-:--.-';const m=Math.floor(t/60),s=t-m*60;return m+':'+(s<10?'0':'')+s.toFixed(1)}
+function encItemsTxt(it){const L=[];for(const k in it){if(!ITEMS[k]||!(it[k]>0))continue;L.push((it[k]>1?it[k]+' ':'')+ITEMS[k].n)}return L.join(' · ')}
+
+/* ---- encounter NPCs: kits / looks, spawn gate, own AI (hidden from the core hostile AI), attack mapping ---- */
+const ENC_KIT={
+  enc_trader:{look:{skin:'#c99d7b',shirt:'#7a5a3a',pants:'#4a4236',boots:'#2e2620',hat:'#c8a050',hair:'#3a2a1c',backpack:'#6a4a2a'},atk:null,w:'staff',k:{cloth:'#7a5a3a',pants:'#4a4236',hat:'#c8a050',range:2,name:'Walking Staff'}},
+  enc_trader2:{look:{skin:'#8a5a3c',shirt:'#3f5b6b',pants:'#33343a',boots:'#2e2620',hat:'#6e5a3a',hair:'#1a1614',backpack:'#5a3a2a'},atk:null,w:'staff',k:{cloth:'#3f5b6b',pants:'#33343a',hat:'#6e5a3a',range:2,name:'Walking Staff'}},
+  enc_guard:{look:{skin:'#e2b896',shirt:'#4a5a2e',pants:'#3b3731',boots:'#221d19',hat:'#5a5e62',hair:'#6a5040',backpack:'#4a5a2e',armor:'#5a5e62'},atk:'revolver',w:'rd_rifle',k:{cloth:'#4a5a2e',pants:'#3b3731',hat:'#5a5e62',range:20,name:'Lever Carbine',armor:1}},
+  enc_captain:{look:{skin:'#a87a5a',shirt:'#3a3330',pants:'#2b2824',boots:'#1a1612',hat:'#c26a1e',hair:'#1b1612',backpack:'#4a3a2a',armor:'#7a6e60',armorStripe:'#d4641c',build:{h:1.06,w:1.18}},atk:'revolver',w:'rd_breach',shield:1,k:{cloth:'#3a3330',pants:'#2b2824',hat:'#c26a1e',range:16,name:'Slug Gun',armor:1}},
+  enc_dogR:{look:{skin:'#c99d7b',shirt:'#4a3b30',pants:'#2f2c28',boots:'#221d19',hat:'#a3401c',hair:'#1b1612',backpack:'#3b3328'},atk:'revolver',w:'rd_smg',k:{cloth:'#4a3b30',pants:'#2f2c28',hat:'#a3401c',range:18,name:'Scrap Revolver'}},
+  enc_dogB:{look:{skin:'#e0b896',shirt:'#3d3a36',pants:'#34302a',boots:'#221d19',hat:'#b4561e',hair:'#2a2420',backpack:'#4a3a2a'},atk:'bow',w:'bow',k:{cloth:'#3d3a36',pants:'#34302a',hat:'#b4561e',range:24,name:'Hunting Bow'}}};
+const ENC_DROP={enc_guard:'revolver',enc_captain:null,enc_dogR:'revolver',enc_dogB:'bow',enc_trader:null,enc_trader2:null};
+for(const k in ENC_KIT)KITS[k]=ENC_KIT[k].k;
+{const _mh=makeHuman;makeHuman=function(kit){const L=ENC_KIT[kit];if(!L||typeof makeRig!=='function')return _mh.apply(this,arguments);
+  try{const r=makeRig(L.look);if(!r||!r.g||!r.handR)return _mh.call(this,L.atk==='bow'?'bow':'spear');let w=null;
+    if(L.w==='staff'){w=new THREE.Mesh(ENCU.cyl,encMat('rust'));w.scale.set(.025,1.5,.025);w.rotation.x=Math.PI/2;w.position.set(0,0,-.2);r.handR.add(w)}
+    else if(L.w==='bow'){w=new THREE.Mesh(new THREE.TorusGeometry(.42,.02,4,12,Math.PI*.85),M('#6b4a2a'));w.rotation.set(0,Math.PI/2,Math.PI/2+.25);r.handR.add(w)}
+    else if(typeof rdGunGeo==='function'){w=new THREE.Mesh(rdGunGeo(L.w),MAT.vc);r.handR.add(w)}
+    else{w=new THREE.Mesh(ENCU.box,encMat('metal'));w.scale.set(.06,.08,.5);w.position.z=-.2;r.handR.add(w)}
+    if(L.w&&L.w.slice(0,3)==='rd_'&&typeof rdHeadGeo==='function'&&r.head&&kit!=='enc_guard'){const hd=new THREE.Mesh(rdHeadGeo(),MAT.vc);r.head.add(hd)}
+    let sh=null;if(L.shield&&(r.foreL||r.armL)){sh=new THREE.Group();const p=new THREE.Mesh(ENCU.box,encMat('shield'));p.scale.set(.62,1.02,.05);sh.add(p);const s=new THREE.Mesh(ENCU.box,encMat('stripe'));s.scale.set(.64,.09,.06);s.position.y=.28;sh.add(s);
+      const v=new THREE.Mesh(ENCU.box,encMat('iron'));v.scale.set(.3,.08,.07);v.position.y=.36;sh.add(v);sh.position.set(.04,-.18,-.2);(r.foreL||r.armL).add(sh)}
+    shadowAll(r.g);return{g:r.g,rig:r,weapon:w,shield:sh,lL:r.thighL,lR:r.thighR,aL:r.armL,aR:r.armR,torso:r.spine,head:r.head}}catch(e){encErr('look',e);return _mh.call(this,'spear')}}}
+// enc:* NPCs only come from this module (host) or the snapshot (client); the core's 90 s "respawn the role" is ignored
+{const _sn=spawnNpc;spawnNpc=function(x,z,role,kit){if(typeof role!=='string'||role.slice(0,4)!=='enc:')return _sn.apply(this,arguments);
+  if(NET.role!=='client'&&!ENC.spawning)return null;if(!KITS[kit])kit=role==='enc:trader'?'enc_trader':role==='enc:captain'?'enc_captain':'enc_guard';
+  const n=_sn.call(this,x,z,role,kit);if(!n)return n;n.encRole=role.slice(4);n.team=n.encRole==='captain'||n.encRole==='dog'?'encdog':'enccar';
+  if(n.encRole==='trader'||n.encRole==='guard'){n.encAI=1;n.friendly=true;n.name=n.encRole==='guard'?'Caravan Guard':'Caravan Trader'}else n.name=n.encRole==='captain'?'Captain Rusk Varga':'Cinder Dog';
+  n.healed=2;return n}}
+{const _un=updateNpcs;updateNpcs=function(dt){let hid=null;for(const n of npcs)if(n.encAI)(hid||(hid=[])).push(n);if(!hid)return _un.apply(this,arguments);
+  npcs=npcs.filter(n=>!n.encAI);ENC.hidden=hid;try{return _un.apply(this,arguments)}finally{ENC.hidden=null;for(const n of hid)if(!n.dead&&!npcs.includes(n))npcs.push(n)}}}
+{const _in=idleNpcs;idleNpcs=function(dt){let hid=null;for(const n of npcs)if(n.encAI)(hid||(hid=[])).push(n);if(!hid)return _in.apply(this,arguments);
+  npcs=npcs.filter(n=>!n.encAI);ENC.hidden=hid;try{return _in.apply(this,arguments)}finally{ENC.hidden=null;for(const n of hid)if(!n.dead&&!npcs.includes(n))npcs.push(n)}}}
+// while the core AI runs (caravan hidden), hostile NPCs can still see and target the caravan
+FOE_EXT.push(n=>{const L=ENC.foeL;L.length=0;if(!n||!ENC.hidden||n.encAI)return L;for(const c of ENC.hidden){if(c.dead||(n.team&&n.team===c.team))continue;if(Math.abs(c.x-n.x)<70&&Math.abs(c.z-n.z)<70)L.push(c)}return L});
+{const _na=npcAttack;npcAttack=function(n,t,d){const L=n&&ENC_KIT[n.kit];if(!L)return _na.apply(this,arguments);if(!L.atk)return;const k=n.kit;n.kit=L.atk;try{return _na.call(this,n,t,d)}finally{n.kit=k}}}
+// friendly caravan: never hostile to players unless a player attacked it
+{const _h=hostile;hostile=function(n,t){if(n&&n.encAI&&(t===P||(t&&t.t==='rplayer'))){const e=ENC.list.find(q=>q.id===n.encE);return !!(e&&e.d.angry&&e.d.angry[t===P?encMe():t.id])}return _h.apply(this,arguments)}}
+{const _dn=damageNpc;damageNpc=function(n,dmg,att,head,wname){if(!n||n.dead||NET.role==='client'||!(n.encRole||n.encD))return _dn.apply(this,arguments);
+  try{
+    // the captain's riot shield blocks most of what hits it from the front
+    if(n.encShield>0&&att&&att.x!==undefined||n.encShield>0&&att==='player'){const a=att==='player'?P:att;const ax=a.x-n.x,az=a.z-n.z,l=Math.hypot(ax,az)||1;const fr=(Math.sin(n.yaw)*ax+Math.cos(n.yaw)*az)/l;
+      if(fr>.42){const ab=dmg*.85;n.encShield=Math.max(0,n.encShield-ab);dmg*=.15;encFx({t:'clang',x:n.x,y:n.y+1.2,z:n.z});if(n.encShield<=0)encShieldBreak(n)}}
+    // a cornered survivor shrugs off most damage until someone comes to help (so the encounter is still there to find)
+    if(n.encD&&n.encPin)dmg*=.25;
+    // attacking the caravan turns it against you (and the story factions hear about it)
+    if(n.encAI&&n.encE&&(att==='player'||(att&&att.t==='rplayer'))){const e=ENC.list.find(q=>q.id===n.encE);if(e){const pid=att==='player'?encMe():att.id;if(!e.d.angry)e.d.angry={};if(!e.d.angry[pid]){e.d.angry[pid]=1;encRep({dock:-6,drift:-4},null);encToastTo(pid,'You attacked the caravan. They will not trade with you.','bad');encDirty()}}}
+  }catch(e){encErr('dmg',e)}
+  ENC.dying=n;try{return _dn.call(this,n,dmg,att,head,wname)}finally{ENC.dying=null}}}
+{const _db=dropBag;dropBag=function(x,z,inv,hadKey){const n=ENC.dying;if(n&&ENC_KIT[n.kit]&&inv&&typeof inv==='object'){delete inv[n.kit];const d=ENC_DROP[n.kit];if(d&&ITEMS[d])inv[d]=1;if(n.encRole==='trader'){inv.scrap=(inv.scrap||0)+RI(20,45)}}return _db.apply(this,arguments)}}
+function encShieldBreak(n){n.encShield=0;try{const sh=n.m&&n.m.shield;if(sh&&sh.parent)sh.parent.remove(sh)}catch(e){}encFx({t:'shbreak',x:n.x,y:n.y+1.2,z:n.z,id:n.id});encToastNear(n.x,n.z,90,'Varga\'s shield is broken!','good')}
+function encSpawnNpc(x,z,role,kit,eid){ENC.spawning=true;let n=null;try{n=spawnNpc(x,z,role,kit)}catch(e){encErr('npc',e)}finally{ENC.spawning=false}if(n)n.encE=eid;return n}
+function encDespawnNpc(n){if(!n)return;n.dead=true;n.rmv=1;npcs=npcs.filter(q=>q!==n);try{if(n.obj&&n.obj.parent)world.remove(n.obj);if(n.m&&n.m.rig&&n.m.rig.dispose)n.m.rig.dispose()}catch(e){}}
+// own AI for caravan members (host): follow / hold / fight with the core attack code
+function encThreatTo(L,r){let best=null,bd=1e9;for(const c of L){if(!c||c.dead)continue;
+    for(const zb of zombies){if(zb.dead||zb.rm||zb.mirror)continue;const d=dist2(zb.x,zb.z,c.x,c.z);if(d<r&&(d<9||zb.foe===c||ZM_ENG[zb.state])&&d<bd){bd=d;best=zb}}
+    for(const n of npcs){if(n.dead||n.encAI||n.friendly&&!(n.sv&&n.sv.revealed))continue;if(n.team&&n.team==='enccar')continue;const d=dist2(n.x,n.z,c.x,c.z);if(d<r+8&&(n.foe===c||n.rd||n.encRole==='dog'||(n.sv&&n.sv.revealed))&&d<bd){bd=d;best=n}}
+    for(const a of animals){if(a.dead||a.t!=='wolf'&&a.state!=='attack')continue;const d=dist2(a.x,a.z,c.x,c.z);if(d<r&&d<bd){bd=d;best=a}}}
+  return best}
+function encGuardFight(n,foe,dt,keep){const d=dist2(n.x,n.z,foe.x,foe.z);const want=KITS[n.kit]?KITS[n.kit].range:18;n.foe=foe;n.state='chase';const ang=Math.atan2(foe.x-n.x,foe.z-n.z);
+  let tx=n.x,tz=n.z,sp=0;if(d>want+4){tx=foe.x;tz=foe.z;sp=5.2}else if(d<6){tx=n.x-Math.sin(ang)*4;tz=n.z-Math.cos(ang)*4;sp=3.4}
+  if(keep&&dist2(n.x,n.z,keep.x,keep.z)>28){tx=keep.x;tz=keep.z;sp=5.5}if(sp>0)moveCreature(n,tx,tz,sp,dt,.4);else n.speed=0;n.yaw=ang;
+  n.aimT=(n.aimT||0)-dt;if(n.aimT<=0&&n.cd<=0){let see=true;try{see=d<8||canSeeT(n,foe)}catch(e){}if(see){try{npcAttack(n,foe,d)}catch(e){encErr('atk',e)}n.aimT=.25}}}
+
+/* ---- synthesized sounds (positional, through the core bus) ---- */
+const ENC_SFX={
+  enc_alarm:(t,d)=>{for(let i=0;i<6;i++){tn(t+i*.32,'square',i%2?720:960,0,.09,.01,.26,bp(d,1400,1.2))}},
+  enc_ring:(t,d)=>{tn(t,'sine',1320,0,.22,.005,.35,d);tn(t+.07,'sine',1760,0,.16,.005,.4,d);tn(t,'triangle',660,0,.08,.005,.25,d)},
+  enc_cd:(t,d)=>{tn(t,'square',520,0,.12,.005,.16,bp(d,900,1))},
+  enc_go:(t,d)=>{tn(t,'square',1040,0,.16,.005,.42,bp(d,1600,1));tn(t,'sine',520,0,.12,.005,.5,d)},
+  enc_fin:(t,d)=>{[784,988,1175,1568].forEach((f,i)=>{tn(t+i*.11,'triangle',f,0,.17,.008,.5,d)});tn(t+.44,'sine',1568,0,.14,.01,.9,d)},
+  enc_bell:(t,d)=>{for(const [f,a] of [[196,.32],[392,.18],[523,.1],[587,.08]])tn(t,'sine',f,f*.995,a,.004,2.6,d);nz(t,.2,'bandpass',2400,2,.18,.002,.15,d)},
+  enc_clang:(t,d)=>{tn(t,'square',1900,1200,.12,.002,.12,bp(d,2600,3));tn(t,'triangle',820,600,.1,.002,.2,d);nz(t,.1,'highpass',3000,.7,.12,.002,.08,d)},
+  enc_horn:(t,d)=>{tn(t,'sawtooth',220,215,.08,.08,.7,bp(d,600,1.4));tn(t,'sawtooth',277,272,.06,.08,.7,bp(d,700,1.4))},
+  enc_elite:(t,d)=>{tn(t,'sawtooth',110,70,.18,.05,1.4,bp(d,420,2));tn(t+.1,'sine',55,45,.22,.05,1.6,d);nz(t,.8,'lowpass',700,.8,.12,.2,.8,d)},
+  enc_whoosh:(t,d)=>{nz(t,.5,'bandpass',900,1.2,.22,.08,.35,d,2600)}};
+{const _s=sfx;sfx=function(type,vol,pos){const f=ENC_SFX[type];if(!f)return _s.apply(this,arguments);if(muted||!ac())return;if(AC.state==='suspended')AC.resume();try{f(AC.currentTime+.005,bus(pos,vol===undefined?1:vol,.12))}catch(e){}}}
+
+/* ---- encounter framework (host decides; everybody renders from the same view) ---- */
+function encDirty(){ENC.dirty=true}
+function encToastTo(pid,t,k){if(!pid||pid===encMe()){encToast(t,k);return}if(NET.role==='host')sendTo(pid,{k:'enc_ban',toast:t,c:k||'info'})}
+function encToastNear(x,z,r,t,k){for(const q of encPlayers())if(dist2(q.e.x,q.e.z,x,z)<r)encToastTo(q.id,t,k)}
+function encBanTo(pid,o){if(!pid||pid===encMe()){encBanner(o);return}if(NET.role==='host')sendTo(pid,{k:'enc_ban',b:o})}
+function encFx(o){try{encFxLocal(o)}catch(e){}if(NET.role==='host')netBroadcast(Object.assign({k:'enc_fx'},o))}
+function encAward(pid,rw){if(!rw)return;if(!pid||pid===encMe()){encAwardLocal(rw);return}if(NET.role==='host')sendTo(pid,{k:'enc_rw',rw})}
+function encAwardLocal(rw){try{if(rw.it)for(const k in rw.it){const n=Math.floor(rw.it[k]);if(n>0&&ITEMS[k])gain(k,n)}}catch(e){encErr('gain',e)}
+  try{if(rw.xp)for(const x of rw.xp)encXP(x[0],x[1],x[2]||'Encounter')}catch(e){}
+  if(rw.ev)encProg(rw.ev[0],rw.ev[1]);const m=ENC.me;if(rw.cnt)m.n[rw.cnt]=(m.n[rw.cnt]||0)+1;if(rw.el)m.el[rw.el]=(m.el[rw.el]||0)+1;
+  if(rw.b){const b=Object.assign({},rw.b);if(!b.r)b.r=encRwTxt(rw);encBanner(b)}if(rw.snd)sfx(rw.snd,.8)}
+function encRwTxt(rw){const L=[];const t=encItemsTxt(rw.it||{});if(t)L.push(t);const X={};for(const x of rw.xp||[])X[x[0]]=(X[x[0]]||0)+x[1];for(const k in X)L.push('+'+X[k]+' '+(k==='agility'?'Agility':k==='power'?'Power':'Survivor')+' XP');return L.join(' · ')}
+// everyone who saw it or is close shares the outcome
+function encParts(e,r){const L=[];for(const q of encPlayers()){if(dist2(q.e.x,q.e.z,e.x,e.z)<(r||110)||(e.seenBy&&e.seenBy[q.id]))L.push(q.id)}return L}
+function encRoll(tbl){const o={};for(const [k,a,b,p] of tbl){if(!ITEMS[k])continue;if(p!==undefined&&Math.random()>p)continue;const n=RI(a,b);if(n>0)o[k]=(o[k]||0)+n}return o}
+function encMerge(a,b){for(const k in b)a[k]=(a[k]||0)+b[k];return a}
+function encZombie(e,kind,x,z,o){o=o||{};let zb=null;try{zb=spawnZombie(kind,x,z,{home:{x:e?e.x:x,z:e?e.z:z},y:o.y,night:false})}catch(err){encErr('zombie',err)}if(!zb)return null;
+  if(e){zb.encE=e.id;e.zs.push(zb)}if(o.foe&&zmAlive(o.foe)){zb.foe=o.foe;zb.state='chase';zb.lastSeenT=S.time;zb.mem.x=o.foe.x;zb.mem.z=o.foe.z}else if(o.state)zb.state=o.state;
+  if(o.homeR)zb.homeR=o.homeR;return zb}
+function encZAlive(e){let n=0;for(const zb of e.zs)if(!zb.dead&&!zb.rm)n++;return n}
+function encStart(type,pl,o){const T=ENC_T[type];if(!T)return null;
+  const e={id:ENC.seq++,type,pid:pl.id,x:0,z:0,y:0,yaw:0,hx:0,hz:0,t0:S.time,until:S.time+(T.life||420),ph:'on',seen:false,seenT:0,seenBy:{},goal:'',sub:'',prog:-1,tmr:-1,cnt:-1,out:null,
+    d:{},zs:[],npcs:[],anim:[],lbl:T.n,prop:T.prop||null,farT:0,endT:0};
+  let ok=false;try{ok=!!T.spawn(e,pl,o||{})}catch(err){encErr('spawn '+type,err);ok=false}
+  if(!ok){encClean(e,true);return null}
+  const a=R(0,6.283),j=R(8,22);e.hx=e.x+Math.sin(a)*j;e.hz=e.z+Math.cos(a)*j;
+  ENC.list.push(e);ENC.n[type]=(ENC.n[type]||0)+1;ENC.recent.unshift(type);if(ENC.recent.length>3)ENC.recent.length=3;encSyncProps();encDirty();
+  // the "heard something" hint for the player it was aimed at
+  const pe=encPE(pl.id);if(pe){const dir=encDirName(e.x-pe.x,e.z-pe.z);encToastTo(pl.id,(T.hint||'Something is happening')+' to the '+dir+'.',type==='chase'?'bad':'warn')}
+  if(T.snd)encFx({t:'snd',s:T.snd,x:e.x,y:e.y+1,z:e.z});return e}
+function encDiscover(e,q){const T=ENC_T[e.type];e.seen=true;e.seenT=S.time;e.seenBy[q.id]=1;encDirty();
+  const b={k:'ENCOUNTER',t:(e.lbl||T.n).toUpperCase(),s:e.goal||T.goal0||'',c:T.col||ENC_COL.info};for(const pid of encParts(e,140))encBanTo(pid,b);
+  if(T.onSeen)try{T.onSeen(e,q)}catch(err){encErr('seen',err)}}
+function encEnd(e,out,o){if(e.ph!=='on')return;o=o||{};const T=ENC_T[e.type];e.ph='done';e.out=out;e.endT=S.time;encDirty();
+  let rw=null;try{rw=T.done?T.done(e,out):null}catch(err){encErr('done '+e.type,err)}
+  const ok=out==='ok',parts=encParts(e,ok?120:140);
+  if(e.seen||ok)for(const pid of parts){const r=rw&&rw[pid]?rw[pid]:rw&&rw.all?rw.all:null;const b=(rw&&rw.ban)||{k:ok?'ENCOUNTER COMPLETE':out==='fail'?'ENCOUNTER FAILED':'ENCOUNTER OVER',t:(e.lbl||T.n).toUpperCase(),s:o.s||'',c:ok?ENC_COL.ok:out==='fail'?ENC_COL.fail:ENC_COL.gone};
+    const pack=Object.assign({},r||{},{b,ev:['encounter_done',{type:e.type,ok,out}],cnt:ok?e.type:null});encAward(pid,pack)}
+  ENC.hist.unshift({t:Math.round(S.time),ty:e.type,o:out,d:Math.floor(S.time/S.dayLen)+1});if(ENC.hist.length>30)ENC.hist.length=30;
+  ENC.next=Math.max(ENC.next,S.time+R(ENC_CFG.cool[0],ENC_CFG.cool[1])*encDens())}
+function encClean(e,now){for(const n of e.npcs){if(!n||n.dead)continue;if(n.sv){n.encD=null;n.encPin=null;n.encB=null;continue}n.speed=0;if(now||encNearPD(n.x,n.z)>70)encDespawnNpc(n);else{n.encLeave=1}}
+  for(const a of e.anim){if(!a||a.dead)continue;if(now||encNearPD(a.x,a.z)>90){animals=animals.filter(q=>q!==a);try{world.remove(a.obj)}catch(err){}}else a.encS=null}
+  if(e.d.horse){const h=e.d.horse;if(!h.dead&&(now||encNearPD(h.x,h.z)>70)){animals=animals.filter(q=>q!==h);try{world.remove(h.obj)}catch(err){}}else if(h.hs){h.hs.mode='stay';h.hs.stay={x:h.x,z:h.z};h.hs.owner=null}}
+  for(const zb of e.zs){if(!zb.dead&&!zb.rm){zb.encE=null;if(now)zb.rm=true}}
+  e.cleaned=true}
+function encTickAll(dt){if(!ENC.list.length)return;const pls=encPlayers();
+  for(const e of ENC.list){const T=ENC_T[e.type];
+    if(e.ph==='on'){
+      if(!e.seen||Object.keys(e.seenBy).length<pls.length)for(const q of pls){if(e.seenBy[q.id])continue;const mx=e.mx!==undefined?e.mx:e.x,mz=e.mz!==undefined?e.mz:e.z;
+        if(dist2(q.e.x,q.e.z,mx,mz)<(T.disc||ENC_CFG.disc)){if(!e.seen)encDiscover(e,q);else{e.seenBy[q.id]=1;encBanTo(q.id,{k:'ENCOUNTER',t:(e.lbl||T.n).toUpperCase(),s:e.goal||'',c:T.col})}}}
+      try{T.tick(e,dt)}catch(err){encErr('tick '+e.type,err)}
+      if(e.ph==='on'&&S.time>e.until)encEnd(e,T.expire?T.expire(e):'gone');
+      if(e.ph==='on'){const nd=encNearPD(e.mx!==undefined?e.mx:e.x,e.mz!==undefined?e.mz:e.z);e.farT=nd>(T.far||260)?e.farT+dt:0;if(e.farT>25)encEnd(e,'gone')}}
+    else if(!e.cleaned){if(S.time-e.endT>(T.linger||ENC_CFG.linger))encClean(e,false)}}
+  // forget finished encounters once their props are out of sight
+  for(let i=ENC.list.length-1;i>=0;i--){const e=ENC.list[i];if(e.ph!=='on'&&e.cleaned&&S.time-e.endT>(ENC_CFG.linger+20)&&encNearPD(e.x,e.z)>60){ENC.list.splice(i,1);encDirty()}}}
+// view rows shared by host and clients: [id,type,x,z,seen,result,goal,prog,timer,count,yaw,pid,hx,hz,label,mx,mz,sub,uv,trunk]
+function encView(e){const r1=v=>Math.round((+v||0)*10)/10;return[e.id,e.type,r1(e.x),r1(e.z),e.seen?1:0,e.ph==='on'?0:e.out==='ok'?1:e.out==='fail'?2:3,e.goal||'',Math.round((e.prog>=0?e.prog:-1)*100)/100,
+  Math.round(e.tmr>=0?e.tmr:-1),e.cnt,Math.round((e.yaw||0)*100)/100,e.pid||'',Math.round(e.hx),Math.round(e.hz),e.lbl||'',e.mx!==undefined?r1(e.mx):r1(e.x),e.mz!==undefined?r1(e.mz):r1(e.z),e.sub||'',
+  e.d.uv?[r1(e.d.uv.x),r1(e.d.uv.y),r1(e.d.uv.z),e.d.uv.b?1:0]:0,e.d.trunk?(e.d.looted?-1:e.d.tier||1):0,e.type==='caravan'&&e.d.angry?Object.keys(e.d.angry):0]}
+function encViews(){if(encHost())return ENC.list.map(encView);return(ENC.cst&&ENC.cst.L)||[]}
+// props (van / wreck / cache / UV beacon) and the trunk object exist on every machine, built from the view
+function encSyncProps(){const V=encViews(),seen=new Set();
+  for(const v of V){const id=v[0],type=v[1],T=ENC_T[type];if(!T)continue;seen.add(id);let pr=ENC.props[id];
+    if(!pr){pr=ENC.props[id]={id,list:[],trunk:null,uv:null};if(T.prop){const p=encMkProp(T.prop,v[2],v[3],v[10]);pr.list.push(p);
+        if(T.prop==='wreck'){const yaw=v[10],bx=p.x-Math.sin(yaw)*2.05,bz=p.z-Math.cos(yaw)*2.05;pr.trunk={t:'enc_trunk',id:'enctr'+id+':'+Math.round(p.x)+':'+Math.round(p.z),encId:id,x:bx,z:bz,y:p.y+.62,r:.75,ph:.7,solid:0}}}}
+    if(pr.trunk){const st=v[19];if(st===-1)pr.trunk.looted=true;else if(st>0&&pr.trunk.lock===undefined){try{if(typeof lpMakeLocked==='function')lpMakeLocked(pr.trunk,st);else{pr.trunk.lock=0}}catch(e){pr.trunk.lock=0}}}
+    const uv=v[18];if(uv&&uv[3]&&!pr.uv){const p=encMkProp('beacon',uv[0],uv[2],0);pr.list.push(p);pr.uv={x:uv[0],y:p.y+2.6,z:uv[2],p}}
+    if(type==='cache'&&pr.list[0]&&pr.list[0].parts.lamp){pr.lampP=v[7]}}
+  for(const id in ENC.props){if(seen.has(+id))continue;const pr=ENC.props[id];for(const p of pr.list)encRmProp(p);if(pr.trunk&&typeof LP!=='undefined'&&LP.reg){const i=LP.reg.indexOf(pr.trunk);if(i>=0)LP.reg.splice(i,1)}delete ENC.props[id]}}
+
+/* ---- encounter types (host logic; props and markers come from the view on every machine) ---- */
+const ENC_HELP=['Help! Somebody, please!','They\'re all around the van!','I\'m almost out of ammo!','Anyone out there? Please!','I can\'t get down!','Over here! Please hurry!'];
+const ENC_BAIT=['Help! Over here, by the van!','Please, my leg is broken!','Is someone there? Please help me!','They took everything! Help!'];
+function encZStat(e){let a=0,d=0,g=0;for(const zb of e.zs){if(zb.dead)d++;else if(zb.rm)g++;else a++}return{a,d,g}}
+// a far-away wandering survivor gets "relocated" into trouble (keeps the survivor population steady); else a new one is made
+function encBorrowSurvivor(bandit){try{if(typeof suAll!=='function')return null;const L=suAll().filter(n=>{const s=n.sv;return s&&!s.owner&&!s.revealed&&!s.downed&&!!s.bandit===!!bandit&&!n.encD&&!n.encB&&encNearPD(n.x,n.z)>230});
+  return L.length?pick(L):null}catch(e){return null}}
+// revealed bandits of one crew must not pick each other as targets (survivors' suPickFoe has no team check)
+if(typeof suPickFoe==='function'){const _sp=suPickFoe;suPickFoe=function(n,anchor){if(!n||!n.sv||!n.sv.revealed||!n.team)return _sp.apply(this,arguments);const tm=[];for(const h of npcs)if(h!==n&&h.sv&&h.sv.revealed&&h.team===n.team){h.sv.revealed=false;tm.push(h)}
+  try{return _sp.apply(this,arguments)}finally{for(const h of tm)h.sv.revealed=true}}}
+function encNewSurvivor(x,z,o){try{if(typeof suSpawn!=='function'||typeof SU==='undefined')return null;return suSpawn(SU.nextIdx,x,z,o||{})}catch(e){encErr('survivor',e);return null}}
+function encPin(n,x,z,y){n.encPin={x,z,y:y!==undefined?y:encGround(x,z)};n.x=x;n.z=z;n.y=n.encPin.y;if(n.sv){n.sv.wTgt=null;n.sv.home={x,z}}}
+function encHold(n){const p=n.encPin;if(!p)return;n.x=p.x;n.z=p.z;n.y=p.y;if(n.obj)n.obj.position.set(n.x,n.y,n.z)}
+function encNearRoad(x,z){try{if(typeof onRoad!=='function')return false;for(const [dx,dz] of [[0,0],[6,0],[-6,0],[0,6],[0,-6]])if(onRoad(x+dx,z+dz))return true}catch(e){}return false}
+// a straight-ish land route from a to b (lateral detours around water and buildings), or null
+function encRoute(a,b,step,o){const L=Math.hypot(b.x-a.x,b.z-a.z),n=Math.max(2,Math.ceil(L/step)),ux=(b.x-a.x)/L,uz=(b.z-a.z)/L,px=-uz,pz=ux,out=[];
+  for(let i=0;i<=n;i++){const t=i/n;let ok=null;for(const off of [0,5,-5,10,-10,16,-16]){const x=a.x+(b.x-a.x)*t+px*off,z=a.z+(b.z-a.z)*t+pz*off;if(encSpotOK(x,z,Object.assign({far:false,r:.8},o||{}))){ok={x,z};break}}if(!ok)return null;out.push(ok)}return out}
+function encPathSetup(pl,cMin,cMax,half0,half1,o){const pe=pl.e;for(let k=0;k<12;k++){const a=R(0,6.283),ux=Math.sin(a),uz=Math.cos(a),s=Math.random()<.5?1:-1,off=R(cMin,cMax);
+    const C={x:pe.x-uz*off*s,z:pe.z+ux*off*s};const h0=R(half0,half1),h1=R(half0,half1);const A={x:C.x-ux*h0,z:C.z-uz*h0},B={x:C.x+ux*h1,z:C.z+uz*h1};
+    if(!encSpotOK(A.x,A.z,Object.assign({r:1.2},o||{}))||encNearPD(A.x,A.z)<half0*.6)continue;const rt=encRoute(A,B,14,o);if(rt)return{A,B,C,rt,ux,uz}}return null}
+const ENC_T={
+ distress:{n:'Survivor in distress',col:'#ff9a3a',icon:'blood',prop:'van',disc:50,life:480,linger:45,hint:'You hear someone screaming for help',short:'Screams',goal0:'Clear the infected around the van',
+  need(){return typeof suSpawn==='function'&&typeof SU!=='undefined'},
+  spawn(e,pl){const sp=encSpot(pl,ENC_CFG.near[0]+5,ENC_CFG.near[1]+15,{flat:3,r:3.4,hidden:true,slope:.5,open:true});if(!sp)return false;
+    e.x=sp.x;e.z=sp.z;e.yaw=RI(0,3)*Math.PI/2;e.y=encGround(e.x,e.z);const roof=e.y+2.2;
+    let n=encBorrowSurvivor(false);if(!n)n=encNewSurvivor(e.x,e.z,{home:{x:e.x,z:e.z}});if(!n||!n.sv)return false;
+    encPin(n,e.x+R(-.3,.3),e.z+R(-.6,.6),roof);n.hp=Math.max(n.hp||0,85);n.encD=e.id;e.npcs.push(n);e.d.sv=n;e.sub=n.sv.pf.name;
+    const night=isNight(),cnt=RI(5,7)+(night?1:0);
+    for(let i=0;i<cnt;i++){const a=i/cnt*6.283+R(-.3,.3),r=R(3.4,8);const kind=(i===0&&night)||(i===1&&Math.random()<.45)?'runner':'shambler';encZombie(e,kind,e.x+Math.sin(a)*r,e.z+Math.cos(a)*r,{foe:n,homeR:7})}
+    e.tmr=230;e.d.reT=30;e.d.shT=2;return true},
+  tick(e,dt){const n=e.d.sv;if(!n||n.dead||!npcs.includes(n)){encEnd(e,'fail',{s:'They didn\'t make it.'});return}
+    if(e.tmr>0)e.tmr=Math.max(0,e.tmr-dt);
+    if(n.encPin){encHold(n);if(e.tmr<=0){n.encPin=null;const a=e.yaw+Math.PI/2;n.x=e.x+Math.sin(a)*1.8;n.z=e.z+Math.cos(a)*1.8;n.y=encGround(n.x,n.z);encSayN(n,pick(['The roof is giving way!','I can\'t hold them off any longer!','I\'m going down!']),'scared');encDirty()}}
+    const st=encZStat(e);e.cnt=st.a;e.d.shT-=dt;if(e.d.shT<=0){e.d.shT=R(7,12);if(n.encPin&&st.a)encSayN(n,pick(ENC_HELP),'scared')}
+    e.goal=st.a?`Clear the infected around ${n.sv?n.sv.pf.first:'the survivor'} · ${st.a} left`:'';
+    if(!e.seen){e.d.reT-=dt;if(e.d.reT<=0&&st.a<4&&e.zs.length<13){e.d.reT=28;for(let i=0;i<2;i++){const a=R(0,6.283),r=R(14,22);const x=e.x+Math.sin(a)*r,z=e.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false}))encZombie(e,'shambler',x,z,{foe:n,homeR:7})}}}
+    if(st.a===0){if(st.d>0&&encNearPD(e.x,e.z)<90)encEnd(e,'ok');else encEnd(e,'gone')}},
+  done(e,out){const n=e.d.sv;if(n){n.encPin=null;n.encD=null}if(out!=='ok'||!n||n.dead)return null;const nm=n.sv?n.sv.pf.first:'The survivor';
+    try{if(typeof suTrust==='function')suTrust(n,18,e.pid)}catch(err){}encSayN(n,pick(['You came for me. I won\'t forget that.','Thank you! I owe you my life.','I thought that was it. Thank you!']),'happy');encRep({drift:3},'You saved '+(n.sv?n.sv.pf.name:'a survivor')+' from the infected.','good');
+    const it=encRoll([['bandage',1,3],['scrap',20,45],['pistol_ammo',6,12,.5],['arrow',8,14,.5],['medical_syringe',1,1,.3],['uv_flare',1,1,.25],['cooked_meat',1,3,.5]]);
+    return{all:{it,xp:[['survivor',80,'Rescue']]},ban:{k:'SURVIVOR RESCUED',t:(n.sv?n.sv.pf.name:'Survivor').toUpperCase(),s:nm+' owes you one. Talk to them (E): they might join you.',c:ENC_COL.ok}}}},
+ ambush:{n:'Survivor in distress',col:'#ff9a3a',icon:'blood',prop:'van',disc:40,life:420,linger:40,hint:'Someone is calling for help',short:'Cries for help',goal0:'Find the survivor by the van',
+  need(){return typeof suSpawn==='function'&&typeof suReveal==='function'},
+  spawn(e,pl){const sp=encSpot(pl,ENC_CFG.near[0]+5,ENC_CFG.near[1]+10,{flat:3,r:3.4,hidden:true,slope:.5,open:true});if(!sp)return false;e.x=sp.x;e.z=sp.z;e.yaw=RI(0,3)*Math.PI/2;e.y=encGround(e.x,e.z);
+    const pe=pl.e,al=Math.hypot(pe.x-e.x,pe.z-e.z)||1,ux=(pe.x-e.x)/al,uz=(pe.z-e.z)/al;const g=7000+e.id;e.d.g=g;
+    const mk=(x,z)=>{let n=encBorrowSurvivor(true);if(!n)n=encNewSurvivor(x,z,{bandit:true,group:g,home:{x,z}});if(!n||!n.sv)return null;n.sv.group=g;n.sv.bandit=true;encPin(n,x,z);n.encB=e.id;n.encHp0=n.hp;e.npcs.push(n);return n};
+    const bait=mk(e.x+ux*2.6,e.z+uz*2.6);if(!bait)return false;e.d.bait=bait;e.sub=bait.sv.pf.name;e.d.crew=[];
+    const k=RI(2,3);for(let i=0;i<k;i++){const side=(i%2?1:-1)*R(1.2,3.2),back=R(3.2,5.5);let x=e.x-ux*back-uz*side,z=e.z-uz*back+ux*side;if(!encSpotOK(x,z,{far:false,r:.5})){const a=R(0,6.283);x=e.x+Math.sin(a)*R(9,14);z=e.z+Math.cos(a)*R(9,14);if(!encSpotOK(x,z,{far:false,r:.5}))continue}
+      const n=mk(x,z);if(n)e.d.crew.push(n)}
+    e.d.closeT=0;e.d.shT=1.5;return true},
+  tick(e,dt){const crew=[e.d.bait].concat(e.d.crew).filter(q=>q&&!q.dead&&npcs.includes(q));
+    if(!e.d.rev){for(const q of crew)encHold(q);const n=e.d.bait;e.d.shT-=dt;if(e.d.shT<=0&&n&&!n.dead){e.d.shT=R(6,10);encSayN(n,pick(ENC_BAIT),'scared')}
+      let trig=null;for(const q of encPlayers()){const d=n&&!n.dead?dist2(n.x,n.z,q.e.x,q.e.z):99;if(d<7.5){e.d.closeT+=dt;if(e.d.closeT>1.6)trig=q}else if(d<14)e.d.closeT+=dt*.3}
+      if(!trig&&(crew.length<1+e.d.crew.length||crew.some(q=>q.hp<(q.encHp0||100)-1||(q.sv&&q.sv.revealed))))trig=encPlayers()[0]||null;
+      if(trig||(e.seen&&e.d.closeT>8)){const pid=trig?trig.id:e.pid;e.d.rev=1;for(const q of crew){q.encPin=null;try{if(!q.sv.revealed)suReveal(q,pid,q!==n)}catch(err){}}e.lbl='Ambush!';encDirty();
+        for(const p of encParts(e,120))encBanTo(p,{k:'AMBUSH',t:'IT\'S A TRAP',s:'Bandits! Fight them off or run.',c:ENC_COL.fail});return}
+      e.goal='Find the survivor by the van';return}
+    let k=0;for(const q of crew)if(encNearPD(q.x,q.z)<140)k++;e.cnt=k;e.goal=k?`Fight off the bandits · ${k} left`:'';if(!k)encEnd(e,'ok')},
+  done(e,out){for(const q of e.npcs)if(q)q.encB=null;if(out!=='ok'||!e.d.rev)return null;encRep({drift:2},'You broke up a bandit ambush.','good');
+    return{all:{xp:[['power',90,'Ambush'],['survivor',30,'Ambush']],it:encRoll([['bandage',1,2,.6],['scrap',15,35]])},ban:{k:'AMBUSH SURVIVED',t:'THE BAIT WAS A TRAP',s:'Their packs are yours. Not everyone who calls for help needs it.',c:ENC_COL.ok}}}},
+ wreck:{n:'Abandoned wreck',col:'#d8b24a',icon:'base',prop:'wreck',disc:36,life:600,linger:60,hint:'A car alarm is wailing',short:'Car alarm',goal0:'Search the wreck\'s locked trunk',snd:'enc_alarm',
+  spawn(e,pl){let sp=null;for(let k=0;k<4&&!sp;k++){const c=encSpot(pl,ENC_CFG.near[0],ENC_CFG.near[1],{flat:2.6,r:2.7,hidden:true,slope:.55,open:true});if(c&&(k>=2||encNearRoad(c.x,c.z)))sp=c}if(!sp)return false;
+    e.x=sp.x;e.z=sp.z;e.yaw=RI(0,3)*Math.PI/2;e.y=encGround(e.x,e.z);const ar=encArea(e.x,e.z);e.d.tier=ar==='city'?RI(2,3):ar==='town'?2:RI(1,2);e.d.trunk=1;e.d.inside=isNight()?3:2;e.d.alT=0;
+    for(let i=0;i<2;i++){const a=R(0,6.283),r=R(5,9);const x=e.x+Math.sin(a)*r,z=e.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false,r:.5}))encZombie(e,'shambler',x,z,{state:'idle',homeR:6})}
+    e.sub=pick(['A rusted sedan','A burnt-out hatchback','An abandoned estate car','A crashed taxi','A stripped pickup']);return true},
+  tick(e,dt){if(!e.d.burst){e.d.alT-=dt;if(e.d.alT<=0&&!e.seen){e.d.alT=9;encFx({t:'snd',s:'enc_alarm',x:e.x,y:e.y+1,z:e.z});noise(e.x,e.z,45)}
+      for(const q of encPlayers())if(dist2(q.e.x,q.e.z,e.x,e.z)<6.5){e.d.burst=1;encBurstOut(e,q);break}}
+    const st=encZStat(e);e.cnt=e.d.looted?-1:st.a;e.goal=e.d.looted?'':!e.d.burst||!st.a?'Search the wreck\'s locked trunk':`Deal with the infected (${st.a}) and search the trunk`;if(e.d.looted)encEnd(e,'ok')},
+  done(e,out){if(out!=='ok')return null;return{all:{xp:[['survivor',40,'Wreck']]},ban:{k:'WRECK SEARCHED',t:e.sub.toUpperCase(),s:'Whoever drove it left in a hurry.',c:ENC_COL.ok}}}},
+ cache:{n:'Supply cache',col:'#9bd35a',icon:'bag',prop:'cache',disc:45,life:540,linger:50,hint:'A supply beacon is blinking',short:'Beacon',goal0:'Stand by the cache to start its time-lock',
+  spawn(e,pl){const sp=encSpot(pl,ENC_CFG.near[0],ENC_CFG.near[1],{flat:2,r:1.8,slope:.5,open:true});if(!sp)return false;e.x=sp.x;e.z=sp.z;e.yaw=RI(0,3)*Math.PI/2;e.y=encGround(e.x,e.z);
+    const f=encStd('dock')>encStd('drift')?'dock':'drift';e.d.f=f;e.lbl='Supply cache';e.sub=f==='dock'?'A Docker supply cache':'A Drift supply cache';e.d.p=0;e.d.wave=0;e.d.waveT=3;e.d.away=0;e.prog=0;return true},
+  tick(e,dt){let inR=0;for(const q of encPlayers())if(dist2(q.e.x,q.e.z,e.x,e.z)<9&&Math.abs((q.e.y||0)-e.y)<4)inR++;
+    if(!e.d.started){e.goal='Stand by the cache to start its time-lock';e.prog=0;if(inR){e.d.started=1;e.until=Math.max(e.until,S.time+240);encFx({t:'snd',s:'enc_horn',x:e.x,y:e.y+1,z:e.z});
+        for(const p of encParts(e,60))encBanTo(p,{k:'HOLD THE CACHE',t:'TIME-LOCK STARTED',s:'Stay within 9 m for 60 seconds. The beacon will draw them in.',c:ENC_COL.info})}return}
+    if(inR){e.d.p=Math.min(60,e.d.p+dt*(inR>1?1.15:1));e.d.away=0}else{e.d.away+=dt;if(e.d.away>45){encEnd(e,'fail',{s:'The time-lock reset and the beacon died.'});return}}
+    e.prog=e.d.p/60;e.tmr=Math.ceil(60-e.d.p);e.goal=inR?'Hold the cache while the time-lock opens':'Get back to the cache! The lock pauses without you';
+    e.d.nT=(e.d.nT||0)-dt;if(e.d.nT<=0){e.d.nT=6;noise(e.x,e.z,60)}
+    e.d.waveT-=dt;if(e.d.waveT<=0&&e.d.wave<4){e.d.wave++;e.d.waveT=R(12,15);encCacheWave(e)}
+    if(e.d.p>=60)encEnd(e,'ok')},
+  done(e,out){if(out!=='ok')return null;const f=e.d.f;const fx={};fx[f]=3;encRep(fx,'You held a '+(f==='dock'?'Docker':'Drift')+' supply cache.','good');const rw={ban:{k:'CACHE SECURED',t:e.sub.toUpperCase(),s:'The time-lock clicks open.',c:ENC_COL.ok}};
+    for(const pid of encParts(e,40)){const it=encMerge(rollLoot('airdrop',1),{scrap:RI(25,50)});rw[pid]={it,xp:[['survivor',70,'Cache']]}}return rw}},
+ caravan:{n:'Trader caravan',col:'#e0a050',icon:'bag',disc:60,life:620,linger:0,far:300,hint:'A caravan horn sounds',short:'Horn',goal0:'Trade with the caravan (E on a trader)',snd:'enc_horn',
+  need(pl){return !isNight()},
+  spawn(e,pl){const R_=encPathSetup(pl,14,30,85,110,{});if(!R_)return false;const rt=R_.rt;e.d.rt=rt;e.d.wi=1;e.x=rt[0].x;e.z=rt[0].z;e.y=encGround(e.x,e.z);
+    const nm=encName(e.id*31+RI(0,97));e.d.nm=nm;e.lbl='Trader caravan';e.sub='The '+nm.split(' ')[1]+' caravan, bound for '+encPlaceName(R_.B.x,R_.B.z);e.d.seed=RI(1,999999);
+    const ux=R_.ux,uz=R_.uz,at=(k)=>({x:e.x-ux*k,z:e.z-uz*k});
+    const L=encSpawnNpc(e.x,e.z,'enc:trader','enc_trader',e.id);if(!L)return false;L.name=nm;e.npcs.push(L);e.d.lead=L;
+    const p2=at(3);const T2=encSpawnNpc(p2.x,p2.z,'enc:trader','enc_trader2',e.id);if(T2){T2.name=encName(e.id*17+5);e.npcs.push(T2);e.d.t2=T2}
+    const p3=at(6);const G=encSpawnNpc(p3.x,p3.z,'enc:guard','enc_guard',e.id);if(G){G.hp=130;e.npcs.push(G);e.d.guard=G}
+    try{if(typeof hrsSpawn==='function'){const p4=at(4.5);const h=hrsSpawn(p4.x,p4.z,RI(0,7));if(h&&h.hs){const s=h.hs;s.owner='caravan';s.bags=1;s.saddle=1;s.mode='hitch';s.hitch={x:p4.x,z:p4.z,px:p4.x,pz:p4.z};s.trust=100;h.encC=e.id;e.d.horse=h}}}catch(err){encErr('horse',err)}
+    e.d.atkAt=Math.random()<.5?R(25,60):0;e.d.foes=[];e.mx=e.x;e.mz=e.z;return true},
+  onSeen(e){encFx({t:'snd',s:'enc_horn',x:e.mx,y:e.y+1,z:e.mz})},
+  tick(e,dt){const tr=[e.d.lead,e.d.t2].filter(n=>n&&!n.dead&&npcs.includes(n));if(!tr.length){encEnd(e,'fail',{s:'The traders were killed.'});return}const L=tr[0];e.mx=L.x;e.mz=L.z;
+    if(e.d.atkAt&&!e.d.atk&&e.seen&&S.time-e.seenT>e.d.atkAt*.5&&S.time-e.t0>e.d.atkAt){e.d.atk=1;encCaravanAttack(e,L)}
+    if(e.d.atk&&!e.d.def){const al=e.d.foes.filter(f=>f&&!f.dead&&!f.rm&&dist2(f.x,f.z,L.x,L.z)<90).length;e.cnt=al;e.goal=al?`Defend the caravan · ${al} attackers`:'';if(!al){e.d.def=1;e.lbl='Trader caravan';encDirty();encCaravanThanks(e,L)}}
+    else{e.cnt=-1;e.goal=e.d.angry&&Object.keys(e.d.angry).length?'The caravan is hostile to you':'Trade with the caravan (E on a trader)'}
+    encCaravanMove(e,dt,tr)},
+  expire(){return 'ok'},
+  done(e,out){if(out==='fail')return{ban:{k:'CARAVAN LOST',t:(e.d.nm||'THE CARAVAN').toUpperCase(),s:'The road claimed another one.',c:ENC_COL.fail}};
+    if(e.d.def)return{ban:{k:'CARAVAN ARRIVED',t:'SAFE TRAVELS',s:'Word of what you did will reach the Dockers and the Drift.',c:ENC_COL.ok}};
+    if(e.d.traded)return{ban:{k:'CARAVAN MOVED ON',t:'SAFE TRAVELS',s:'"See you on the road, friend."',c:ENC_COL.ok}};return{ban:{k:'CARAVAN MOVED ON',t:'TRADER CARAVAN',s:'They walked on toward '+(e.sub.split('bound for ')[1]||'the next town')+'.',c:ENC_COL.gone}}}},
+ horde:{n:'Horde migration',col:'#ff5a40',icon:'blood',disc:85,life:330,linger:20,far:330,hint:'The ground is trembling. A horde is on the move',short:'Horde',goal0:'Keep clear of the horde, or lure it away with noise (firecrackers)',
+  spawn(e,pl){const R_=encPathSetup(pl,42,65,105,130,{minH:.6});if(!R_)return false;const A=R_.A;e.d.A=A;e.d.B=R_.B;e.d.C={x:A.x,z:A.z};e.x=R_.C.x;e.z=R_.C.z;e.y=encGround(e.x,e.z);e.mx=A.x;e.mz=A.z;
+    const night=isNight(),low=!!(typeof ZMS!=='undefined'&&ZMS.low);const N=low?11:RI(15,19);let made=0;
+    for(let i=0;i<N*2&&made<N;i++){const x=A.x+R(-7,7),z=A.z+R(-7,7);if(!encSpotOK(x,z,{far:false,r:.45,minH:.6}))continue;const kind=night&&made<2?'runner':made===2&&Math.random()<.35?'burster':'shambler';
+      const zb=encZombie(e,kind,x,z,{state:'wander',homeR:9});if(zb){zb.encOff={x:R(-6.5,6.5),z:R(-6.5,6.5)};made++}}
+    if(made<6)return false;e.d.n0=made;e.d.spd=night?1.3:1.12;return true},
+  tick(e,dt){const B=e.d.B,C=e.d.C;const dx=B.x-C.x,dz=B.z-C.z,d=Math.hypot(dx,dz);let n=0,sx=0,sz=0,lured=0;
+    for(const zb of e.zs){if(zb.dead||zb.rm)continue;n++;sx+=zb.x;sz+=zb.z;if(zb.state==='investigate'&&encNearPD(zb.gx,zb.gz)>22)lured++}
+    if(n){e.mx=sx/n;e.mz=sz/n;if(d>1&&dist2(e.mx,e.mz,C.x,C.z)<14){C.x+=dx/d*e.d.spd*dt;C.z+=dz/d*e.d.spd*dt}}
+    for(const zb of e.zs){if(zb.dead||zb.rm||!(zb.state==='idle'||zb.state==='wander'))continue;zb.state='wander';zb.gx=C.x+zb.encOff.x;zb.gz=C.z+zb.encOff.z;zb.wT=5;zb.hx=C.x;zb.hz=C.z}
+    if(!e.d.lured&&n&&lured>=Math.max(3,n*.4)){e.d.lured=1;encToastNear(e.mx,e.mz,160,'The horde turned toward the noise!','good')}
+    e.cnt=n;e.goal=n?`${n} infected on the move · ${Math.round(encNearPD(e.mx,e.mz))} m away`:'';
+    if(n===0||d<4)encEnd(e,'ok')},
+  expire(){return 'ok'},
+  done(e,out){if(out!=='ok')return null;const st=encZStat(e),k=st.d;const xp=[['survivor',50,'Horde passed']];let s='It moved on without you.';const it={};
+    if(e.d.lured){xp.push(['survivor',40,'Lured the horde']);s='You lured it away with noise.';it.firecracker=2}if(k>=e.d.n0*.5){xp.push(['power',80,'Thinned the horde']);s='You thinned the herd: '+k+' down.'}
+    for(const zb of e.zs)if(!zb.dead&&!zb.rm){zb.hx=e.d.B.x;zb.hz=e.d.B.z}return{all:{xp,it},ban:{k:'HORDE PASSED',t:'THE HORDE MOVED ON',s,c:ENC_COL.ok}}}},
+ stampede:{n:'Stampede',col:'#e8c84a',icon:'paw',disc:80,life:100,linger:15,far:320,hint:'Hooves are thundering this way',short:'Hooves',goal0:'Bring down 3 animals from the stampede',
+  need(pl){return !isNight()&&encArea(pl.e.x,pl.e.z)==='wild'},
+  spawn(e,pl){const R_=encPathSetup(pl,12,24,90,110,{slope:.55});if(!R_)return false;const A=R_.A,ux=R_.ux,uz=R_.uz;e.d.B=R_.B;e.d.ux=ux;e.d.uz=uz;e.x=R_.C.x;e.z=R_.C.z;e.y=encGround(e.x,e.z);
+    e.d.ch={x:A.x-ux*9,z:A.z-uz*9,y:0,t:'enc_chaser',dead:false};const k=RI(5,8);
+    for(let i=0;i<k;i++){const x=A.x+R(-5,5),z=A.z+R(-5,5);if(!encSpotOK(x,z,{far:false,r:.6}))continue;const sp=Math.random()<.6?'deer':'boar';let a=null;try{a=spawnAnimal(sp,x,z)}catch(err){}if(!a)continue;
+      a.encS=e.id;a.state='flee';a.tt=40;a.fleeFrom=e.d.ch;a.yaw=Math.atan2(ux,uz);e.anim.push(a)}
+    if(e.anim.length<4)return false;for(let i=0;i<3;i++){const x=e.d.ch.x+R(-3,3),z=e.d.ch.z+R(-3,3);if(encSpotOK(x,z,{far:false,r:.45}))encZombie(e,'runner',x,z,{state:'investigate'})}
+    e.d.kills=0;e.mx=A.x;e.mz=A.z;return true},
+  tick(e,dt){const c=e.d.ch;c.x+=e.d.ux*8.4*dt;c.z+=e.d.uz*8.4*dt;let n=0,sx=0,sz=0;
+    for(const a of e.anim){if(a.dead||!animals.includes(a))continue;n++;sx+=a.x;sz+=a.z;if(a.state!=='attack'){a.state='flee';a.tt=30;a.fleeFrom=c}}
+    if(n){e.mx=sx/n;e.mz=sz/n}for(const zb of e.zs){if(zb.dead||zb.rm||!(ZM_CALM[zb.state]))continue;zb.state='investigate';zb.gx=c.x+e.d.ux*6;zb.gz=c.z+e.d.uz*6;zb.wT=6}
+    e.cnt=e.d.kills;e.tmr=Math.max(0,e.until-S.time);e.goal=`Animals down: ${e.d.kills} / 3`;if(e.d.kills>=3)encEnd(e,'ok');else if(!n)encEnd(e,'gone',{s:'The herd scattered.'})},
+  expire(){return 'gone'},
+  done(e,out){for(const a of e.anim)if(a&&!a.dead){a.state='wander';a.fleeFrom=null}if(out!=='ok')return null;
+    return{all:{it:encRoll([['raw_meat',4,8],['leather',6,12],['animal_fat',4,8]]),xp:[['survivor',50,'Stampede hunt']]},ban:{k:'GOOD HUNTING',t:'STAMPEDE',s:'Three down before the herd scattered.',c:ENC_COL.ok}}}},
+ chase:{n:'Night chase',col:'#b070ff',icon:'moon',disc:60,life:260,linger:30,far:420,hint:'Something in the dark has your scent',short:'Hunted',goal0:'Reach the UV light before the pack catches you',
+  need(pl){return isNight()&&typeof ZMS!=='undefined'&&ZMS.depth>.12&&!encRedMoon()},
+  spawn(e,pl){const pe=pl.e;const fx=pe===P?-Math.sin(P.yaw):Math.sin(pe.yaw||0),fz=pe===P?-Math.cos(P.yaw):Math.cos(pe.yaw||0);
+    const bk=Math.atan2(-fx,-fz);const ps=encSpot(pl,55,75,{ang:bk,spread:.8,minH:.6})||encSpot(pl,55,80,{ang:bk,spread:2.2,minH:.6})||encSpot(pl,50,85,{minH:.6});if(!ps)return false;const away=Math.atan2(pe.x-ps.x,pe.z-ps.z);
+    let goal=null;try{const U=typeof uvSources==='function'?uvSources():[];let bs=-1e9;for(const u of U){if(u.cos>0||!(u.range>=7))continue;const d=dist2(u.x,u.z,pe.x,pe.z);if(d<55||d>240)continue;
+        const dot=((u.x-pe.x)*Math.sin(away)+(u.z-pe.z)*Math.cos(away))/d;if(dot<-.1)continue;const sc=dot*2-Math.abs(d-130)/80;if(sc>bs){bs=sc;goal={x:u.x,y:u.y,z:u.z,r:u.range,b:0}}}}catch(err){}
+    if(!goal){const g=encSpot(pl,105,150,{ang:away,spread:.7,r:1,minH:.8})||encSpot(pl,95,160,{ang:away,spread:1.6,r:1,minH:.8});if(!g)return false;goal={x:g.x,y:encGround(g.x,g.z)+2.6,z:g.z,r:9,b:1}}
+    e.d.uv=goal;e.x=goal.x;e.z=goal.z;e.y=encGround(e.x,e.z);e.mx=goal.x;e.mz=goal.z;e.lbl='Night chase';e.sub='Reach the UV light';
+    const k=3+(ZMS.depth>.6?1:0);for(let i=0;i<k;i++){const x=ps.x+R(-4,4),z=ps.z+R(-4,4);if(!encSpotOK(x,z,{far:false,r:.45,minH:.6}))continue;let zb=null;try{zb=spawnZombie('stalker',x,z,{state:'hunt',hunt:pe,night:true})}catch(err){}if(zb){zb.encE=e.id;e.zs.push(zb)}}
+    if(!e.zs.length)return false;e.seen=true;e.seenT=S.time;e.seenBy[pl.id]=1;e.goal='Reach the UV light before the pack catches you';
+    encBanTo(pl.id,{k:'NIGHT CHASE',t:'YOU ARE BEING HUNTED',s:'A Night Stalker pack has your scent. Reach the UV light on your compass.',c:ENC_COL.night});return true},
+  tick(e,dt){const pe=encPE(e.pid);if(!pe){encEnd(e,'fail',{s:'The pack caught you in the dark.'});return}const u=e.d.uv,d=dist2(pe.x,pe.z,u.x,u.z);
+    e.goal=`Reach the UV light · ${Math.round(d)} m`;if(d<Math.max(4,u.r*.75)&&Math.abs((pe.y||0)-(u.y-2.6))<6)encEnd(e,'ok');else if(typeof ZMS!=='undefined'&&!ZMS.night)encEnd(e,'gone',{s:'Dawn broke and the pack melted away.'})},
+  expire(){return 'gone'},
+  done(e,out){if(out==='ok')return{[e.pid]:{xp:[['agility',90,'Night chase'],['survivor',40,'Night chase']],it:encRoll([['uv_flare',1,1]])},ban:{k:'SAFE IN THE LIGHT',t:'YOU MADE IT',s:'The pack hisses at the edge of the light.',c:ENC_COL.night}};
+    if(out==='gone'&&encPE(e.pid))return{[e.pid]:{xp:[['survivor',30,'Outlasted the night']]},ban:{k:'NIGHT CHASE',t:'YOU OUTLASTED THEM',s:'Dawn broke and the pack melted away.',c:ENC_COL.night}};
+    return{ban:{k:'NIGHT CHASE',t:'CAUGHT IN THE DARK',s:'Next time, run for the light sooner.',c:ENC_COL.fail}}}}};
+function encBurstOut(e,q){const n=e.d.inside||2;for(let i=0;i<n;i++){const side=i%2?1:-1,a=e.yaw+Math.PI/2*side;const x=e.x+Math.sin(a)*1.5+Math.sin(e.yaw)*R(-1,1),z=e.z+Math.cos(a)*1.5+Math.cos(e.yaw)*R(-1,1);
+    encZombie(e,i===2?'runner':'shambler',x,z,{foe:q.e})}encFx({t:'glass',x:e.x,y:e.y+1.1,z:e.z});encToastTo(q.id,'There were infected in the car!','bad')}
+function encCacheWave(e){const night=isNight(),k=RI(3,5)+(e.d.wave>2?1:0);for(let i=0;i<k;i++){let x=0,z=0,ok=false;for(let t=0;t<8&&!ok;t++){const a=R(0,6.283),r=R(34,50);x=e.x+Math.sin(a)*r;z=e.z+Math.cos(a)*r;ok=encSpotOK(x,z,{far:false,r:.45})&&encNearPD(x,z)>24}if(!ok)continue;
+    const kind=i===0&&e.d.wave===4&&Math.random()<.35?(S.time>S.dayLen*3&&Math.random()<.4?'brute':'burster'):(night||e.d.wave>1)&&i===1?'runner':'shambler';const zb=encZombie(e,kind,x,z,{state:'investigate'});if(zb){zb.gx=e.x+R(-3,3);zb.gz=e.z+R(-3,3);zb.wT=40}}}
+// caravan movement (own AI) and its events
+function encCaravanMove(e,dt,tr){const L=tr[0],rt=e.d.rt;let halt=false,face=null;const thr=encThreatTo(e.npcs.filter(n=>n&&!n.dead),18);
+  for(const q of encPlayers()){if(e.d.angry&&e.d.angry[q.id])continue;if(dist2(q.e.x,q.e.z,L.x,L.z)<7.5){halt=true;face=q.e}}if(thr)halt=true;
+  const w=rt[Math.min(e.d.wi,rt.length-1)];
+  if(!halt){const d=moveCreature(L,w.x,w.z,1.9,dt,.4);if(d<2.2){if(e.d.wi<rt.length-1)e.d.wi++;else if(encNearPD(L.x,L.z)>70){encEnd(e,'ok');return}
+      else{const a=rt[rt.length-2],b=rt[rt.length-1],ux=b.x-a.x,uz=b.z-a.z,l=Math.hypot(ux,uz)||1;const nx=w.x+ux/l*30,nz=w.z+uz/l*30;if(encSpotOK(nx,nz,{far:false,r:.8})){rt.push({x:nx,z:nz});e.d.wi++}else{encEnd(e,'ok');return}}}}
+  else{L.speed=0;if(face)L.yaw=Math.atan2(face.x-L.x,face.z-L.z);else if(thr)L.yaw=Math.atan2(thr.x-L.x,thr.z-L.z)}
+  animateNpc(L,dt);const hd=L.yaw,bx=-Math.sin(hd),bz=-Math.cos(hd);
+  const T2=tr[1];if(T2){const tx=L.x+bx*3,tz=L.z+bz*3;if(dist2(T2.x,T2.z,tx,tz)>1&&!thr)moveCreature(T2,tx,tz,2.4,dt,.4);else{T2.speed=0;if(face)T2.yaw=Math.atan2(face.x-T2.x,face.z-T2.z)}animateNpc(T2,dt)}
+  const G=e.d.guard;if(G&&!G.dead&&npcs.includes(G)){G.cd-=dt;if(G.reload>0){G.reload-=dt;if(G.reload<=0)G.ammo=6}let gf=thr;if(e.d.angry)for(const q of encPlayers())if(e.d.angry[q.id]&&dist2(q.e.x,q.e.z,G.x,G.z)<40)gf=gf||q.e;
+    if(gf&&alive(gf))encGuardFight(G,gf,dt,L);else{G.foe=null;G.state='wander';const tx=L.x+bx*5.5+bz*1.6,tz=L.z+bz*5.5-bx*1.6;if(dist2(G.x,G.z,tx,tz)>1.2)moveCreature(G,tx,tz,dist2(G.x,G.z,tx,tz)>8?4.5:2.4,dt,.4);else{G.speed=0;G.yaw=hd}}animateNpc(G,dt)}
+  const h=e.d.horse;if(h&&!h.dead&&h.hs){const ix=L.x+bx*4.6-bz*1.2,iz=L.z+bz*4.6+bx*1.2,lag=dist2(h.x,h.z,ix,iz);let tx=ix,tz=iz;if(lag>3.5){const k=13/lag;tx=h.x+(ix-h.x)*k;tz=h.z+(iz-h.z)*k}h.hs.mode='hitch';h.hs.hitch={x:tx,z:tz,px:ix,pz:iz,yaw:hd}}}
+function encCaravanAttack(e,L){const dogs=typeof RD!=='undefined'&&encStd('dogs')<1&&Math.random()<.45;e.d.foes=[];const a0=R(0,6.283);
+  if(dogs){const k=RI(2,3);for(let i=0;i<k;i++){let sp=null;for(let t=0;t<10&&!sp;t++){const a=a0+R(-.5,.5),r=R(38,48);const x=L.x+Math.sin(a)*r,z=L.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false,r:.6}))sp={x,z}}if(!sp)continue;
+      const n=encSpawnNpc(sp.x,sp.z,'enc:dog',i===1?'enc_dogB':'enc_dogR',e.id);if(n){n.hp=85;n.foe=L;n.state='chase';n.mem={x:L.x,z:L.z,t:S.time};n.aimT=.8;e.npcs.push(n);e.d.foes.push(n)}}}
+  if(!e.d.foes.length){const night=isNight(),k=RI(4,6);for(let i=0;i<k;i++){let sp=null;for(let t=0;t<10&&!sp;t++){const a=a0+R(-.7,.7),r=R(30,42);const x=L.x+Math.sin(a)*r,z=L.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false,r:.45}))sp={x,z}}if(!sp)continue;
+      const zb=encZombie(e,i<2||night?'runner':'shambler',sp.x,sp.z,{foe:L});if(zb)e.d.foes.push(zb)}}
+  if(!e.d.foes.length){e.d.atk=0;e.d.atkAt=0;return}e.lbl='Caravan under attack';encDirty();
+  for(const p of encParts(e,150))encBanTo(p,{k:'CARAVAN',t:'UNDER ATTACK',s:dogs?'Cinder Dogs are hitting the caravan!':'Infected are rushing the caravan!',c:ENC_COL.fail});
+  encSayN(L,dogs?'Raiders! Get behind the horse!':'Biters! Protect the goods!','scared')}
+function encCaravanThanks(e,L){const parts=encParts(e,90);if(!parts.length)return;encRep({dock:3,drift:2},'You defended a trader caravan on the road.','good');
+  for(const pid of parts){const it=encRoll([['scrap',40,80],['medical_syringe',1,1,.4],['adv_lockpick',1,1,.3],['horse_saddle',1,1,.12],['saddlebags',1,1,.12],['katana',1,1,.05],['glider',1,1,.06]]);
+    encAward(pid,{it,xp:[['survivor',60,'Caravan defended']],b:{k:'CARAVAN SAVED',t:'"WE OWE YOU ONE"',s:(e.d.nm||'The trader')+' presses a gift into your hands.',c:ENC_COL.ok},ev:['encounter_done',{type:'caravan_defend',ok:true}]})}}
+
+/* ---- director (host/solo) ---- */
+function encPickType(pl,force){const x=pl.e.x,z=pl.e.z,night=isNight(),p=dayP(),dusk=p>.56&&p<.7,wild=encArea(x,z)==='wild';
+  const W={distress:(night?.6:1.1)*(wild?.85:1.25),caravan:night?0:(wild?1.3:.5)*(1+.25*Math.max(encStd('dock'),encStd('drift'))),
+    horde:(night?1.1:dusk?1.4:.6)*(wild?1.25:.75),ambush:(night?.35:.65)*(encStd('dogs')<0||encStd('drift')<0?1.3:1),wreck:(night?.8:1.05)*(wild?.8:1.25),
+    cache:(night?.7:1)*(1+.2*Math.max(encStd('drift'),encStd('dock'))),stampede:night?0:wild?.9:0,chase:night&&!encRedMoon()&&typeof ZMS!=='undefined'&&ZMS.depth>.12?1.5:0};
+  for(const k in W){const T=ENC_T[k];if(!T||(T.need&&!T.need(pl)))W[k]=0;const i=ENC.recent.indexOf(k);if(i>=0)W[k]*=i===0?.15:.45}
+  let tot=0;for(const k in W)tot+=W[k];if(tot<=0)return null;let r=Math.random()*tot;for(const k in W){r-=W[k];if(r<=0)return k}return null}
+function encEligible(q){return !ENC.list.some(e=>e.ph==='on'&&e.pid===q.id)&&!encSafe(q.e.x,q.e.z)&&!encInside(q)&&!encDriving(q)&&groundH(q.e.x,q.e.z)>.5&&!(q.me&&ENC.tr.cur)}
+function encDirector(dt){ENC.dirT-=dt;if(ENC.dirT>0)return;ENC.dirT=2;if(!encOn())return;
+  if(!ENC.next)ENC.next=Math.max(S.time+R(150,260),ENC_CFG.first);if(S.time<ENC.next)return;
+  if(ENC.list.filter(e=>e.ph==='on').length>=ENC_CFG.maxAll){ENC.next=S.time+30;return}
+  if(encBlocked()){ENC.next=S.time+45;return}
+  const pls=encPlayers().filter(encEligible);if(!pls.length){ENC.next=S.time+30;return}
+  const pl=pick(pls),type=encPickType(pl);if(!type){ENC.next=S.time+45;return}
+  const e=encStart(type,pl);ENC.next=S.time+(e?R(ENC_CFG.gap[0],ENC_CFG.gap[1])*encDens():25)}
+// encounter NPCs left behind walk off and disappear out of sight
+function encLeaveTick(dt){ENC.dgT=(ENC.dgT||0)-dt;if(ENC.dgT<=0){ENC.dgT=3;for(const n of [...npcs])if(n.encRole==='dog'&&!n.dead&&encNearPD(n.x,n.z)>150)encDespawnNpc(n)}
+  for(const n of npcs){if(!n.encLeave||n.dead||n.encRole==='dog')continue;if(encNearPD(n.x,n.z)>70){encDespawnNpc(n);continue}
+  if(!n.encLv){const a=R(0,6.283);n.encLv={x:n.x+Math.sin(a)*120,z:n.z+Math.cos(a)*120}}moveCreature(n,n.encLv.x,n.encLv.z,2.2,dt,.4);if(n.encAI)animateNpc(n,dt)}}
+
+/* ---- named elites ---- */
+const ENC_EL=[
+ {id:'grisholm',n:'Grisholm',ep:'The Wrecking Bell',kind:'brute',home:'cy_ind',area:'Saltreach Yards',hp:2300,sc:1.62,eye:'#ffb040',pal:{0:'#7d7064',1:'#3a2e26',2:'#3a2e26',3:'#2a2420',4:'#2a2420'},arm:'bell',eyeZ:-.225,days:3,loot:'enc_bellbreaker',ab:'charge',col:'#ffb040',xp:900,
+  info:'A towering Brute in riveted scrap plates with a cracked bell for a helmet. It charges, and every toll of its bell calls the yard\'s dead.'},
+ {id:'matron',n:'The Pale Matron',ep:'Mother of the Brood',kind:'stalker',home:'cy_dt',area:'Ironvale',night:1,hp:1250,sc:1.34,eye:'#ff2a2a',pal:{0:'#eeede8',1:'#dedcd4',2:'#dedcd4'},arm:'crown',days:2,loot:'enc_paleFang',ab:'brood',col:'#ff4a4a',xp:900,
+  info:'The oldest Night Stalker in Ironvale, crowned in bone. Her brood hunts with her, her shriek blinds, and UV light only staggers her.'},
+ {id:'varga',n:'Captain Rusk Varga',ep:'Cinder Dogs',human:1,home:'cy_sub',area:'Linden Park',hp:900,shield:420,days:3,loot:'enc_dogcatcher',ab:'captain',col:'#e07a32',xp:900,
+  info:'A Cinder Dogs captain behind a riot shield. Flank him or break the shield. He throws firebombs and calls his crew when it goes badly.'},
+ {id:'bellows',n:'Old Bellows',ep:'The Horde-Caller',kind:'burster',home:'town',area:'Marrow Creek',hp:1050,sc:1.52,eye:'#c8f040',pal:{0:'#9aa868',1:'#5a5a38',2:'#5a5a38'},arm:'sacs',days:2,loot:'enc_gallspitter',ab:'bellow',col:'#b8e05a',xp:800,
+  info:'A bloated Burster that never bursts. It bellows the horde to it, spits bile and vents gas when hurt. When it finally drops, run.'},
+ {id:'deacon',n:'The Hollow Deacon',ep:'Keeper of the Bell Tower',kind:'shambler',home:'c2_vm',area:'Vellmarch',hp:1150,sc:1.4,eye:'#b070ff',pal:{0:'#8a8f84',1:'#1e1a24',2:'#1e1a24',3:'#1a1720',4:'#1a1720'},arm:'robe',eyeZ:-.178,days:3,loot:'enc_crook',ab:'sermon',col:'#b070ff',xp:850,
+  info:'A shambler in a rotten cassock. Infected near it move faster and heal, it raises more from the ground, and it blinks away when hurt.'},
+ {id:'skitter',n:'Skitterjack',ep:'The Roof Rat',kind:'runner',home:'c2_ts',area:'Tinstack Hill',hp:820,sc:1.14,eye:'#ffe040',pal:{0:'#b0b09a',1:'#5a4a2a',2:'#5a4a2a',3:'#3a3020',4:'#3a3020'},arm:'spikes',days:2,loot:'enc_jackknife',ab:'skitter',col:'#ffe040',xp:800,
+  info:'A Runner that never stops: it leaps onto roofs after you, dodges your aim and hits and runs. Corner it.'},
+ {id:'tidewife',n:'The Tidewife',ep:'Brinewick Harbour',kind:'brute',home:'c2_bw',area:'Brinewick',hp:1950,sc:1.52,eye:'#40f0e0',pal:{0:'#5f8a7e',1:'#2a3a34',2:'#2a3a34',3:'#22302a',4:'#22302a'},arm:'barnacle',days:3,loot:'enc_wrackhook',ab:'tide',col:'#40e0d0',xp:900,
+  info:'A barnacle-crusted Brute from the harbour floor. It hauls you in on a chain and soaks you in freezing brine.'}];
+const ENC_ELI={};ENC_EL.forEach((E,i)=>ENC_ELI[E.id]=i);
+// armour / decoration parts per elite: [bone, geometry, position, scale, rotation, material]
+const ENC_ARM={
+ bell:[['head','cone',[0,.17,0],[.215,.3,.215],0,'rust'],['head','torus',[0,.04,0],[.2,.2,.2],[Math.PI/2,0,0],'iron'],['head','sph',[0,.33,0],[.035,.035,.035],0,'iron'],['chest','box',[0,.15,-.15],[.46,.34,.05],0,'iron'],['chest','box',[0,.15,.15],[.44,.32,.05],0,'rust'],
+   ['armL','box',[0,.03,0],[.22,.1,.24],[0,0,.35],'rust'],['armR','box',[0,.03,0],[.22,.1,.24],[0,0,-.35],'rust'],['chest','cyl',[.14,.3,-.17],[.02,.05,.02],[Math.PI/2,0,0],'metal'],['chest','cyl',[-.14,.3,-.17],[.02,.05,.02],[Math.PI/2,0,0],'metal']],
+ crown:[['head','cone',[0,.26,.02],[.025,.2,.025],[-.25,0,0],'bone'],['head','cone',[.07,.24,0],[.022,.16,.022],[-.1,0,-.45],'bone'],['head','cone',[-.07,.24,0],[.022,.16,.022],[-.1,0,.45],'bone'],
+   ['head','cone',[.11,.19,.02],[.018,.12,.018],[0,0,-.9],'bone'],['head','cone',[-.11,.19,.02],[.018,.12,.018],[0,0,.9],'bone'],['chest','cone',[0,.2,.16],[.03,.14,.03],[Math.PI/2,0,0],'bone'],['chest','cone',[0,.08,.16],[.025,.1,.025],[Math.PI/2,0,0],'bone']],
+ sacs:[['chest','sph',[.12,.22,.15],[.09,.09,.09],0,'glow:#b8f048'],['chest','sph',[-.1,.1,.16],[.07,.07,.07],0,'glow:#b8f048'],['spine','sph',[.16,.05,-.12],[.08,.08,.08],0,'glow:#c8f060'],['head','sph',[.06,.16,-.04],[.04,.04,.04],0,'glow:#b8f048'],
+   ['armL','sph',[0,-.12,-.05],[.05,.05,.05],0,'glow:#a8e040'],['armR','sph',[0,-.15,.04],[.05,.05,.05],0,'glow:#a8e040']],
+ robe:[['head','sph',[0,.12,.025],[.165,.195,.175],0,'robe'],['head','cone',[0,.29,.05],[.1,.14,.1],[-.25,0,0],'robe'],['chest','box',[0,.05,0],[.5,.42,.32],0,'robe'],['spine','box',[0,-.15,0],[.46,.5,.34],0,'robe'],
+   ['head','cyl',[.08,.31,0],[.018,.06,.018],0,'bone'],['head','cyl',[-.08,.3,.02],[.018,.05,.018],0,'bone'],['head','cyl',[0,.32,-.04],[.018,.07,.018],0,'bone'],
+   ['head','sph',[.08,.36,0],[.018,.025,.018],0,'glow:#ffc860'],['head','sph',[-.08,.34,.02],[.018,.025,.018],0,'glow:#ffc860'],['head','sph',[0,.38,-.04],[.018,.025,.018],0,'glow:#ffc860']],
+ spikes:[['chest','cone',[0,.28,.14],[.03,.16,.03],[1.2,0,0],'iron'],['chest','cone',[.08,.18,.15],[.028,.14,.028],[1.2,0,-.3],'iron'],['chest','cone',[-.08,.18,.15],[.028,.14,.028],[1.2,0,.3],'iron'],
+   ['spine','cone',[0,.08,.14],[.026,.12,.026],[1.2,0,0],'iron'],['armL','box',[0,-.08,0],[.12,.2,.13],0,'rust'],['armR','box',[0,-.08,0],[.12,.2,.13],0,'rust']],
+ barnacle:[['chest','sph',[.12,.24,.13],[.09,.06,.07],0,'shell'],['chest','sph',[-.14,.18,.12],[.08,.05,.07],0,'shell'],['chest','sph',[.02,.08,.16],[.1,.06,.06],0,'shell'],['armL','sph',[0,.02,0],[.13,.09,.14],0,'shell'],['armR','sph',[0,.02,0],[.13,.09,.14],0,'shell'],
+   ['chest','torus',[0,.17,0],[.27,.27,.27],[Math.PI/2,0,.2],'chain'],['head','cone',[.05,.16,.04],[.025,.07,.025],[-.3,0,-.3],'shell'],['head','cone',[-.06,.15,.05],[.025,.07,.025],[-.3,0,.3],'shell']]};
+function encDecorate(zb,E){if(!zb||zb.encDeco===E.id)return;zb.encDeco=E.id;zb.encEl=E.id;const rig=zb.rig;if(!rig)return;
+  try{const root=rig.root;const s0=root&&root.scale?root.scale.x||1:1;if(root&&root.scale)root.scale.setScalar(E.sc);const k=E.sc/s0;zb.hh=(zb.hh||1.8)*k;zb.ph=zb.hh;zb.eyeH=Math.max(1.2,zb.hh*.9);
+    zb.r=(ZKINDS[zb.kind]?ZKINDS[zb.kind].rad:.4)*Math.min(1.35,k*1.05);if(rig.mesh)rig.mesh.frustumCulled=false;zb.obj.traverse&&zb.obj.traverse(c=>{if(c.isMesh)c.frustumCulled=false})}catch(e){encErr('scale',e)}
+  try{if(rig.pal&&E.pal)for(const i in E.pal){const c=col(E.pal[i]);rig.pal[i*3]=c.r;rig.pal[i*3+1]=c.g;rig.pal[i*3+2]=c.b}}catch(e){}
+  try{const B={head:rig.head,chest:rig.chest,spine:rig.spine,armL:rig.armL,armR:rig.armR};
+    if(B.head&&B.head.add){const ez=E.eyeZ||-.118;const ey=new THREE.Mesh(encGeo('eyes'),encMat('glow:'+E.eye));ey.position.set(0,.122,ez);ey.userData.zNoSh=true;B.head.add(ey);const gl=new THREE.Sprite(encSprMat(E.eye,.7));gl.scale.set(.15,.1,1);gl.position.set(0,.122,ez-.03);gl.renderOrder=3;B.head.add(gl);zb.encEye=gl}
+    for(const p of ENC_ARM[E.arm]||[]){const b=B[p[0]];if(!b||!b.add)continue;const g=ENCU[p[1]]||ENCU.box;const m=new THREE.Mesh(g,encMat(p[5]));m.position.set(p[2][0],p[2][1],p[2][2]);m.scale.set(p[3][0],p[3][1],p[3][2]);if(p[4])m.rotation.set(p[4][0],p[4][1],p[4][2]);m.castShadow=p[5].slice(0,5)!=='glow:';if(!m.castShadow)m.userData.zNoSh=true;b.add(m)}}catch(e){encErr('deco',e)}
+  zb.name=E.n}
+function encElHome(E){if(ENC.homes&&ENC.homes[E.id])return ENC.homes[E.id];ENC.homes=ENC.homes||{};let x=0,z=0,r=60;
+  try{if(E.home==='town'&&typeof TOWN!=='undefined'&&TOWN){x=TOWN.cx;z=TOWN.cz;r=Math.min(75,Math.max(30,(TOWN.x1-TOWN.x0)/2*.75))}
+    else if(E.home.slice(0,3)==='cy_'&&typeof CITY!=='undefined'){const d=CITY.districts.find(q=>q.id===E.home);if(d){x=d.cx;z=d.cz;r=Math.min(110,Math.min(d.x1-d.x0,d.z1-d.z0)/2*.8)}}
+    else if(typeof CITY2!=='undefined'){const t=CITY2.towns.find(q=>q.id===E.home);if(t){x=(t.x0+t.x1)/2;z=(t.z0+t.z1)/2;r=Math.min(100,Math.min(t.x1-t.x0,t.z1-t.z0)/2*.8)}}}catch(e){}
+  return ENC.homes[E.id]={x,z,r}}
+function encElSpot(E,mind){const H=encElHome(E);for(let i=0;i<40;i++){const a=R(0,6.283),r=Math.sqrt(Math.random())*H.r;const x=H.x+Math.sin(a)*r,z=H.z+Math.cos(a)*r;
+    if(!encSpotOK(x,z,{far:false,r:E.human?.6:1.1,minH:.6}))continue;if(encNearPD(x,z)<(mind||45))continue;try{if(typeof zmSpawnOK==='function'&&!E.human&&!zmSpawnOK(x,z))continue}catch(e){}return{x,z}}return null}
+function encElSpawn(E,s,at){const H=encElHome(E);const sp=at||encElSpot(E);if(!sp)return false;
+  if(E.human){const n=encSpawnNpc(sp.x,sp.z,'enc:captain','enc_captain',0);if(!n)return false;n.hp=E.hp;n.encMax=E.hp;n.encShield=E.shield;n.encEl=E.id;n.name=E.n;
+      n.extra={scrap:RI(60,110),pistol_ammo:RI(18,36),bandage:RI(2,4),molotov:RI(1,2)};n.state='wander';n.target={x:H.x,z:H.z};s.npc=n;s.zb=null}
+  else{let zb=null;try{zb=spawnZombie(E.kind,sp.x,sp.z,{home:{x:H.x,z:H.z},night:false})}catch(e){encErr('elite spawn',e)}if(!zb)return false;zb.hp=zb.maxHp=E.hp;zb.xp=E.xp;zb.homeR=Math.max(18,H.r*.6);
+    encDecorate(zb,E);s.zb=zb;s.npc=null;if(E.ab==='skitter')zb.run=8.4}
+  s.st='alive';s.t0=S.time;s.ab={};s.farT=0;s.sum=[];s.hp0=E.hp;encDirty();return true}
+function encElEnt(s){return s.zb||s.npc}
+function encElAlive(s){const t=encElEnt(s);if(!t)return false;if(s.zb)return !t.dead&&!t.rm;return !t.dead&&npcs.includes(t)}
+function encElDespawn(s){const t=encElEnt(s);if(s.zb&&!s.zb.dead)s.zb.rm=true;if(s.npc&&!s.npc.dead)encDespawnNpc(s.npc);for(const z of s.sum||[])if(!z.dead&&!z.rm&&encNearPD(z.x,z.z)>60)z.rm=true;s.zb=null;s.npc=null;s.st='dormant';encDirty()}
+function encElitesTick(dt){ENC.elT-=dt;const slow=ENC.elT<=0;if(slow)ENC.elT=1;
+  for(const E of ENC_EL){const s=ENC.el[E.id];if(!s)continue;
+    if(s.st==='alive'){if(!encElAlive(s)){const t=encElEnt(s);if(t&&t.dead&&s.st==='alive')encElKilled(E,s,null);else{s.zb=null;s.npc=null;s.st='dormant';encDirty()}continue}
+      const t=encElEnt(s);try{const f=ENC_AB[E.ab];if(f)f(E,s,t,dt)}catch(e){encErr('ability '+E.ab,e)}
+      if(slow){const H=encElHome(E);const nd=encNearPD(t.x,t.z);s.farT=nd>200?s.farT+1:0;if(s.farT>20||(E.night&&!isNight()&&nd>20)){encElDespawn(s);continue}
+        if(E.night&&!isNight()){encElDespawn(s);continue}if(s.zb&&dist2(t.x,t.z,H.x,H.z)>H.r+70&&!ZM_ENG[t.state]){t.state='wander';t.gx=H.x+R(-10,10);t.gz=H.z+R(-10,10);t.wT=30}}}
+    else if(slow){if(s.st==='dead'&&S.time>=s.t){s.st='dormant';encDirty()}
+      if(s.st==='dormant'&&(!E.night||isNight())){const H=encElHome(E);if(encNearPD(H.x,H.z)<H.r+130)encElSpawn(E,s)}}}
+  if(slow)for(const zb of zombies){if(zb.encFz&&S.time>zb.encFzT){zb.encFz=0;if(zb.encRun0)zb.run=zb.encRun0;if(zb.encWalk0)zb.walk=zb.encWalk0}}}
+function encElKilled(E,s,src){if(s.st!=='alive')return;const t=encElEnt(s);const x=t?t.x:0,z=t?t.z:0;s.st='dead';s.t=S.time+E.days*S.dayLen;s.k=(s.k||0)+1;s.zb=null;s.npc=null;encDirty();
+  for(const zz of s.sum||[])if(!zz.dead&&!zz.rm){zz.encE=null}
+  const parts=[];for(const q of encPlayers())if(dist2(q.e.x,q.e.z,x,z)<110)parts.push(q.id);if(src&&src.t==='rplayer'&&parts.indexOf(src.id)<0)parts.push(src.id);if(src==='player'&&parts.indexOf(encMe())<0)parts.push(encMe());
+  for(const pid of parts){const it=encMerge(rollLoot('airdrop',1),{scrap:RI(60,120)});if(ITEMS[E.loot])it[E.loot]=1;
+    encAward(pid,{it,xp:[['power',220,'Elite slain'],['survivor',80,'Elite slain']],el:E.id,ev:['elite_kill',{id:E.id,name:E.n}],snd:'enc_elite',
+      b:{k:'ELITE SLAIN',t:E.n.toUpperCase(),s:ITEMS[E.loot]?ITEMS[E.loot].n+' · Legendary':E.ep,c:E.col}})}
+  if(E.id==='varga')encRep({dogs:-12,drift:5},'You killed Captain Rusk Varga of the Cinder Dogs.','bad');else encRep({drift:3},'You put down '+E.n+'.','good');
+  if(E.id==='bellows')ENC.blasts.push({x,y:t?t.y:0,z,t:S.time+1.6,src:t});
+  try{killfeed(E.n+' has fallen')}catch(e){}}
+// abilities (host). zb is the zombie (or the captain NPC)
+function encSummon(s,src,kind,n,rmin,rmax,foe){s.sum=(s.sum||[]).filter(z=>!z.dead&&!z.rm);if(s.sum.length>=9)return 0;let k=0;
+  for(let i=0;i<n*2&&k<n;i++){const a=R(0,6.283),r=R(rmin,rmax);const x=src.x+Math.sin(a)*r,z=src.z+Math.cos(a)*r;if(!encSpotOK(x,z,{far:false,r:.45,minH:.5}))continue;
+    const zb=encZombie(null,kind,x,z,{foe:foe&&zmAlive(foe)?foe:null,state:'investigate'});if(!zb)continue;if(!zb.foe){zb.gx=src.x;zb.gz=src.z;zb.wT=20}s.sum.push(zb);k++;encFx({t:'rise',x,y:zb.y,z})}return k}
+function encFaceDot(zb,t){const ax=t.x-zb.x,az=t.z-zb.z,l=Math.hypot(ax,az)||1;return(Math.sin(zb.yaw)*ax+Math.cos(zb.yaw)*az)/l}
+const ENC_AB={
+ charge(E,s,zb,dt){const A=s.ab,f=zb.foe;A.cT=(A.cT===undefined?R(4,7):A.cT)-dt;
+   if(A.ch){const C=A.ch;C.t+=dt;if(C.t<0){zb.pT=0;zb.speed=0;zmFace(zb,dt,f||null)}else{zb.pT=.205;zb.hitDone=true;zb.lx=C.x;zb.lz=C.z;
+       for(const t of ZMS.targets){if(C.hit.has(t))continue;const d=dist2(t.x,t.z,zb.x,zb.z);if(d<2.1&&Math.abs(footY(t)-zb.y)<1.9){C.hit.add(t);if(!C.hitT)C.hitT=C.t;zmHitTarget(zb,t,32,E.n,Math.atan2(t.x-zb.x,t.z-zb.z),13,4.8)}}
+       const mv=Math.hypot(zb.x-C.px,zb.z-C.pz);C.px=zb.x;C.pz=zb.z;const blocked=C.t>.25&&mv<dt*3.2,arrived=dist2(zb.x,zb.z,C.x,C.z)<1.6;
+       if(blocked||arrived||C.t>2.4||(C.hitT&&C.t-C.hitT>.35)||zb.state!=='lunge'){A.ch=null;zb.atk=0;zb.hop=0;if(blocked){ENC.allowDown=true;try{zmDown(zb,2.4)}finally{ENC.allowDown=false}encFx({t:'slam',x:zb.x,y:zb.y,z:zb.z});encToastNear(zb.x,zb.z,60,'Grisholm hit the wall and is dazed. Hit it now!','good')}else if(zb.state==='lunge'){zb.state='chase';zb.cd=.9}}}
+     return}
+   if(f&&zmAlive(f)&&A.cT<=0&&(zb.state==='chase'||zb.state==='attack')){const d=dist2(zb.x,zb.z,f.x,f.z);
+     if(d>7&&d<28&&Math.abs(footY(f)-zb.y)<1.4&&zmLos(zb.x,zb.y+1.6,zb.z,f.x,eyeY(f),f.z)){A.cT=R(9,13);const a=Math.atan2(f.x-zb.x,f.z-zb.z),L=Math.min(d+6,30);
+       zmInterrupt(zb);zb.state='lunge';zb.pT=0;zb.lx=zb.x+Math.sin(a)*L;zb.lz=zb.z+Math.cos(a)*L;zb.hitDone=true;A.ch={t:-.8,x:zb.lx,z:zb.lz,px:zb.x,pz:zb.z,hit:new Set()};
+       sfx('zroar',1.4,zb);encFx({t:'tell',x:zb.x,z:zb.z,a,L,dur:.8})}}
+   const pc=zb.hp/zb.maxHp;for(const th of [.66,.33]){if(pc<th&&!A['t'+th]){A['t'+th]=1;try{zmSlam(zb)}catch(e){}encFx({t:'snd',s:'enc_bell',x:zb.x,y:zb.y+2,z:zb.z});encSummon(s,zb,'shambler',4,12,22,f);encToastNear(zb.x,zb.z,80,'The bell tolls. The yard is waking up.','warn')}}},
+ brood(E,s,zb,dt){const A=s.ab,f=zb.foe;if(!A.b){A.b=1;encSummon(s,zb,'stalker',2,4,8,f)}
+   if(zb.state==='stun'&&zb.uvStun){zb.stunT=Math.min(zb.stunT,.45);zb.uvStun=false}if(zb.state==='flee'&&zb.fleeT>.6)zb.fleeT=.6;if(zb.pcd>2.4)zb.pcd=2.4;
+   A.sT=(A.sT===undefined?R(6,9):A.sT)-dt;if(f&&zmAlive(f)&&A.sT<=0&&dist2(zb.x,zb.z,f.x,f.z)<30){A.sT=R(13,17);try{zmShriek(zb)}catch(e){}encFx({t:'flash',x:zb.x,y:zb.y,z:zb.z,r:26})}
+   if(zb.hp/zb.maxHp<.5&&!A.b2){A.b2=1;encSummon(s,zb,'stalker',2,5,10,f);sfx('zshriek',1.6,zb)}},
+ captain(E,s,n,dt){const A=s.ab,H=encElHome(E);if(n.state==='wander'&&(!n.target||dist2(n.target.x,n.target.z,H.x,H.z)>H.r)){const a=R(0,6.283),r=R(0,H.r*.8);n.target={x:H.x+Math.sin(a)*r,z:H.z+Math.cos(a)*r}}
+   if(n.hp<E.hp*.7&&!A.call){A.call=1;A.dogs=[];for(let i=0;i<3;i++){let sp=null;for(let t=0;t<10&&!sp;t++){const a=R(0,6.283),r=R(14,24);const x=n.x+Math.sin(a)*r,z=n.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false,r:.6}))sp={x,z}}if(!sp)continue;
+       const d=encSpawnNpc(sp.x,sp.z,'enc:dog',i===2?'enc_dogB':'enc_dogR',0);if(d){d.hp=90;const f=n.foe&&alive(n.foe)?n.foe:null;if(f){d.foe=f;d.state='chase';d.mem={x:f.x,z:f.z,t:S.time}}A.dogs.push(d)}}
+     encSayN(n,'Dogs! To me!','angry');encToastNear(n.x,n.z,90,'Varga called in his crew!','warn')}
+   A.fT=(A.fT===undefined?R(5,8):A.fT)-dt;const f=n.foe;if(f&&alive(f)&&A.fT<=0){const d=dist2(n.x,n.z,f.x,f.z);if(d>5&&d<28){A.fT=R(11,15);const v=velOf(f);encFirebomb(n,f.x+v.x*.9,f.z+v.z*.9)}}},
+ bellow(E,s,zb,dt){const A=s.ab,f=zb.foe;if(zb.state==='swell'){zb.state='chase';zb.pT=0;zb.cd=1.6;encBile(zb)}
+   A.bT=(A.bT===undefined?R(5,8):A.bT)-dt;if(f&&zmAlive(f)&&A.bT<=0){A.bT=R(11,14);sfx('zroar',1.5,zb);encFx({t:'snd',s:'enc_elite',x:zb.x,y:zb.y+1,z:zb.z});
+     for(const o of zombies){if(o===zb||o.dead||o.mirror||o.encEl||!ZM_CALM[o.state])continue;if(dist2(o.x,o.z,zb.x,zb.z)>90)continue;o.state='investigate';o.gx=f.x+R(-6,6);o.gz=f.z+R(-6,6);o.wT=30}
+     encSummon(s,zb,'shambler',3,16,28,f)}
+   if(A.lhp===undefined)A.lhp=zb.hp;if(zb.hp<A.lhp-25&&S.time>(A.gT||0)){A.gT=S.time+6;try{zmCloud(zb.x,zb.y,zb.z,zb)}catch(e){}}A.lhp=zb.hp},
+ sermon(E,s,zb,dt){const A=s.ab,f=zb.foe;A.aT=(A.aT||0)-dt;if(A.aT<=0){A.aT=.5;for(const o of zombies){if(o===zb||o.dead||o.mirror||o.encEl)continue;const d=dist2(o.x,o.z,zb.x,zb.z);
+       if(d<13){if(!o.encFz){o.encFz=1;o.encRun0=o.run;o.encWalk0=o.walk;o.run*=1.45;o.walk*=1.3}o.encFzT=S.time+1.2;o.hp=Math.min(o.maxHp,o.hp+o.maxHp*.012)}}}
+   A.rT=(A.rT===undefined?R(7,10):A.rT)-dt;if(f&&zmAlive(f)&&A.rT<=0&&ZM_ENG[zb.state]){A.rT=R(16,20);const k=encSummon(s,f,'shambler',3,6,9,f);if(k){sfx('thud',1,f);encToastNear(f.x,f.z,40,'The Deacon raises the dead around you!','warn')}}
+   A.h=(A.h||[]);A.h.push([S.time,zb.hp]);while(A.h.length&&S.time-A.h[0][0]>4)A.h.shift();
+   if(A.h.length&&A.h[0][1]-zb.hp>zb.maxHp*.15&&S.time>(A.fd||0)){A.fd=S.time+10;A.h.length=0;for(let i=0;i<12;i++){const a=R(0,6.283),r=R(8,12);const x=zb.x+Math.sin(a)*r,z=zb.z+Math.cos(a)*r;if(!encSpotOK(x,z,{far:false,r:.6,minH:.5}))continue;
+       encFx({t:'blink',x:zb.x,y:zb.y,z:zb.z});zb.x=x;zb.z=z;zb.y=encGround(x,z);zb.kvx=zb.kvz=0;encFx({t:'blink',x,y:zb.y,z});break}}},
+ skitter(E,s,zb,dt){const A=s.ab,f=zb.foe;zb.run=Math.max(zb.run,8.4);if(zb.cd>1.1)zb.cd=1.1;
+   if(A.lp){const L=A.lp;L.t+=dt;const u=Math.min(1,L.t/L.dur);zb.x=lerp(L.x0,L.x1,u);zb.z=lerp(L.z0,L.z1,u);zb.y=lerp(L.y0,L.y1,u)+Math.sin(u*Math.PI)*2.2;zb.state='stagger';zb.stag=.35;zb.speed=0;
+     if(zb.obj)zb.obj.position.set(zb.x,zb.y,zb.z);if(u>=1){A.lp=null;zb.state='chase';zb.stag=0;zb.y=L.y1}return}
+   if(A.ps==='lunge'&&zb.state==='chase'&&f&&zmAlive(f)&&Math.random()<.6){zb.state='flee';zb.fleeX=f.x;zb.fleeZ=f.z;zb.fleeT=1.3}A.ps=zb.state;
+   if(f&&zmAlive(f)&&S.time>(A.lpT||0)&&ZM_ENG[zb.state]){const dy=footY(f)-zb.y,d=dist2(zb.x,zb.z,f.x,f.z);if(dy>1.4&&dy<6.5&&d<10&&d>1){A.lpT=S.time+3.2;const k=Math.max(0,(d-1.2)/d);
+       A.lp={t:0,dur:.7,x0:zb.x,y0:zb.y,z0:zb.z,x1:zb.x+(f.x-zb.x)*k,y1:footY(f),z1:zb.z+(f.z-zb.z)*k};sfx('zscream',1,zb)}}
+   if(f===P&&P.alive&&S.time>(A.dgT||0)&&zb.state==='chase'){const d=dist2(zb.x,zb.z,P.x,P.z);if(d>3&&d<18){const lx=-Math.sin(P.yaw)*Math.cos(P.pitch),lz=-Math.cos(P.yaw)*Math.cos(P.pitch);
+       const ax=(zb.x-P.x)/d,az=(zb.z-P.z)/d;if(lx*ax+lz*az>.985){A.dgT=S.time+2.2;const sd=Math.random()<.5?1:-1;zb.kvx+=-az*sd*7.5;zb.kvz+=ax*sd*7.5}}}},
+ tide(E,s,zb,dt){const A=s.ab,f=zb.foe;A.hT=(A.hT===undefined?R(5,8):A.hT)-dt;
+   if(f&&zmAlive(f)&&A.hT<=0&&ZM_ENG[zb.state]){const d=dist2(zb.x,zb.z,f.x,f.z);if(d>6&&d<18&&Math.abs(footY(f)-zb.y)<3&&zmLos(zb.x,zb.y+1.8,zb.z,f.x,eyeY(f),f.z)){A.hT=R(9,12);
+       encFx({t:'hook',x:zb.x,y:zb.y+zb.hh*.72,z:zb.z,pid:f===P?encMe():f.t==='rplayer'?f.id:'',tx:f.x,ty:eyeY(f)-.4,tz:f.z,id:zb.n});if(f.t!=='rplayer'&&f!==P)knockback(f,(zb.x-f.x)/d,(zb.z-f.z)/d,8);zb.cd=.25}}
+   A.sT=(A.sT===undefined?R(3,5):A.sT)-dt;if(f&&zmAlive(f)&&A.sT<=0&&dist2(zb.x,zb.z,f.x,f.z)<4.6&&encFaceDot(zb,f)>.5){A.sT=R(7,10);encBrine(zb)}}};
+// elite zombies shrug off most knockdowns and shoves
+if(typeof zmDown==='function'){const _zd=zmDown;zmDown=function(zb,t){if(zb&&zb.encEl&&!ENC.allowDown&&Math.random()<.8)return;return _zd.apply(this,arguments)}}
+if(typeof zmKnock==='function'){const _zk=zmKnock;zmKnock=function(zb,dx,dz,power){if(zb&&zb.encEl)power*=.3;return _zk.call(this,zb,dx,dz,power)}}
+// short-range attacks of the elites
+function encCone(src,range,cosA,fn){for(const t of ZMS.targets){if(t===src)continue;const d=dist2(t.x,t.z,src.x,src.z);if(d>range||Math.abs(footY(t)-src.y)>2.2)continue;if(d>.8&&encFaceDot(src,t)<cosA)continue;fn(t,d)}}
+function encBile(zb){sfx('zcough',1.2,zb);encFx({t:'bile',x:zb.x,y:zb.y+zb.hh*.7,z:zb.z,a:zb.yaw});encCone(zb,4.8,.55,(t)=>{damageAny(t,12,zb,{cause:'infected',wname:'Bile'});try{applyStatus(t,'toxin',5,zb)}catch(e){}})}
+function encBrine(zb){sfx('splash',1.2,zb);encFx({t:'brine',x:zb.x,y:zb.y+zb.hh*.7,z:zb.z,a:zb.yaw});encCone(zb,5.2,.5,(t,d)=>{damageAny(t,11,zb,{cause:'infected',wname:'Brine'});if(t===P){P.wet=10;P.camShake=Math.max(P.camShake||0,.45)}
+  else if(t.t==='rplayer')sendTo(t.id,{k:'enc_fx',t:'soak'});const a=Math.atan2(t.x-zb.x,t.z-zb.z);if(t===P)knockback(P,Math.sin(a),Math.cos(a),5);else if(t.t!=='rplayer')knockback(t,Math.sin(a),Math.cos(a),5)})}
+function encFirebomb(n,tx,tz){const ty=encGround(tx,tz);encFx({t:'bomb',x:n.x,y:n.y+1.7,z:n.z,tx,ty,tz,dur:1.1});ENC.bombs.push({x:tx,y:ty,z:tz,t:S.time+1.1,src:n});sfx('swish',.8,n)}
+function encBombsTick(){for(let i=ENC.bombs.length-1;i>=0;i--){const b=ENC.bombs[i];if(S.time<b.t)continue;ENC.bombs.splice(i,1);encFx({t:'fire',x:b.x,y:b.y,z:b.z});
+    for(const t of evCreaturesEnc()){const d=Math.hypot(t.x-b.x,t.z-b.z);if(d>3.3||Math.abs(footY(t)-b.y)>2.5)continue;damageAny(t,6+12*(1-d/3.3),b.src||'fire',{cause:'npc',wname:'Firebomb',dot:true});try{applyStatus(t,'burn',4,b.src)}catch(e){}}}
+  for(let i=ENC.blasts.length-1;i>=0;i--){const b=ENC.blasts[i];if(S.time<b.t)continue;ENC.blasts.splice(i,1);encFx({t:'blast',x:b.x,y:b.y,z:b.z});
+    for(const t of evCreaturesEnc()){const d=Math.hypot(t.x-b.x,t.z-b.z);if(d>7.5)continue;const k=1-d/7.5,a=Math.atan2(t.x-b.x,t.z-b.z);damageAny(t,10+50*k,b.src||'blast',{cause:'infected',wname:'Old Bellows',explosive:true});
+      if(t===P){knockback(P,Math.sin(a),Math.cos(a),6+10*k);P.vy=Math.max(P.vy||0,4*k);P.onGround=false}else if(t.t==='rplayer')sendTo(t.id,{k:'z_pk',dx:Math.sin(a),dz:Math.cos(a),p:6+10*k,up:4*k});else knockback(t,Math.sin(a),Math.cos(a),6+10*k)}
+    try{zmCloud(b.x,b.y,b.z,null);zmCloud(b.x+2,b.y,b.z+1.5,null)}catch(e){}}}
+function evCreaturesEnc(){const o=[];if(P&&P.alive)o.push(P);if(NET.role==='host')for(const r of remoteList())if(r&&!r.dead)o.push(r);for(const n of npcs)if(!n.dead)o.push(n);for(const z of zombies)if(!z.dead&&!z.rm&&!z.mirror)o.push(z);return o}
+// legendary loot (craft module weapons when available)
+function encLegendary(){const D=[
+  ['enc_bellbreaker',{n:'Bellbreaker',c:'#d0a040',ico:'hammer',base:'sledgehammer',dmg:78,reach:2.9,rate:1.25,stam:19,dmax:230,knock:11,two:1,style:'slam',tilt:[-.38,.1,0],vmb:[.32,-.36,-.22],aoe:2.6,wt:1,
+     proc:{st:'shock',ch:.35,secs:2.5,txt:'35% chance to stun with a ringing blow'},d:'Grisholm\'s bell-hammer: a bell clapper welded to a sledge haft. Every hit rings like a church bell. Legendary.'}],
+  ['enc_paleFang',{n:'Pale Fang',c:'#f0e8e0',ico:'blade',base:'katana',dmg:44,reach:3,rate:.44,stam:8,dmax:150,knock:1.6,sharp:1,two:1,tilt:[-.75,.5,0],vmb:[.29,-.33,-.2],
+     proc:{st:'bleed',ch:.4,secs:6,txt:'40% chance to cause heavy bleeding'},d:'A long blade carved from the Pale Matron\'s claw. Weightless and cruel. Legendary.'}],
+  ['enc_dogcatcher',{n:'Dogcatcher',c:'#ff6a2a',ico:'axe',base:'fire_axe',mod:'fire_kit',dmg:54,reach:2.8,rate:.86,stam:12,dmax:160,knock:4,sharp:1,two:1,tilt:[-.55,.35,0],vmb:[.31,-.32,-.22],
+     d:'Captain Varga\'s breaching axe with a fuel line taped along the haft. It sets whatever it bites on fire. Legendary.'}],
+  ['enc_gallspitter',{n:'Gallspitter',c:'#a8f070',ico:'cleaver',base:ITEMS.cr_cleaver?'cr_cleaver':'machete',mod:'toxin_vial',dmg:37,reach:2.45,rate:.5,stam:7,dmax:140,knock:1.6,sharp:1,tilt:[-.6,.4,0],
+     proc:{st:'bleed',ch:.25,secs:4,txt:'25% chance to cause bleeding'},d:'A cleaver dipped in Old Bellows\' gall. Every cut poisons and slows. Legendary.'}],
+  ['enc_crook',{n:'Hollow Crook',c:'#b070ff',ico:'baton',base:'lead_pipe',mod:'shock_coil',dmg:36,reach:2.7,rate:.6,stam:8,dmax:220,knock:5,tilt:[-.5,.1,0],
+     d:'The Deacon\'s iron shepherd\'s crook, humming with a stolen battery. Hits stun and arc. Legendary.'}],
+  ['enc_jackknife',{n:'Jackknife',c:'#ffe040',ico:'blade',base:'machete',dmg:36,reach:2.6,rate:.38,stam:6,dmax:130,knock:1.4,sharp:1,tilt:[-.6,.45,0],vmb:[.3,-.3,-.24],
+     proc:{st:'bleed',ch:.35,secs:5,txt:'35% chance to cause bleeding'},d:'Skitterjack\'s sharpened roof-flashing blade. The fastest swing on the coast. Legendary.'}],
+  ['enc_wrackhook',{n:'Wrackhook',c:'#40c0b0',ico:'axe',base:'fire_axe',dmg:52,reach:2.85,rate:.88,stam:12,dmax:180,knock:6,sharp:1,two:1,tilt:[-.55,.35,0],vmb:[.31,-.32,-.22],
+     proc:{st:'bleed',ch:.3,secs:5,txt:'30% chance to cause bleeding'},d:'A barnacled boat hook from the Tidewife\'s chain. Long, heavy, hooked. Legendary.'}]];
+  for(const [id,o] of D){if(ITEMS[id])continue;const base=o.base;if(!ITEMS[base])continue;o.f='Unique drop: a named elite. One of a kind.';
+    try{if(typeof crWeapon==='function')crWeapon(id,o);else{const B=ITEMS[base];ITEMS[id]=Object.assign({},B,{n:o.n,c:o.c,melee:{dmg:o.dmg,reach:o.reach,rate:o.rate},stam:o.stam,dmax:o.dmax,d:o.d,f:o.f,ixBase:B.ixBase||base,
+        ixW:B.ixW?Object.assign({},B.ixW,{n:o.n,dmg:o.dmg,reach:o.reach,rate:o.rate,dmax:o.dmax,knock:o.knock}):undefined});if(typeof VMB!=='undefined'&&VMB[base])VMB[id]=VMB[base]}}catch(e){encErr('legendary '+id,e)}
+    if(ITEMS[id]){ITEMS[id].rarity='legendary';ITEMS[id].legendary=1;ITEMS[id].encEl=1;ITEMS[id].cat=ITEMS[id].cat||'Weapon'}}
+  encRarity()}
+function encRarity(){for(const E of ENC_EL){const id=E.loot;if(!ITEMS[id])continue;ITEMS[id].rarity='legendary';
+  try{if(typeof JUICE!=='undefined'&&JUICE){if(typeof JUICE.setRarity==='function')JUICE.setRarity(id,'legendary');else if(JUICE.rarity&&typeof JUICE.rarity==='object'&&typeof JUICE.rarity!=='function')JUICE.rarity[id]='legendary'}}catch(e){}
+  try{if(typeof RARITY!=='undefined'&&RARITY&&typeof RARITY==='object'&&!Array.isArray(RARITY)){if(typeof RARITY.set==='function')RARITY.set(id,'legendary');else RARITY[id]='legendary'}}catch(e){}}}
+try{encLegendary()}catch(e){encErr('legendary',e)}
+
+/* ---- rooftop time trials (per player, local) ----
+   Courses were generated from the roof / plank / steel-beam collision geometry (dev/encounters_tool.js) and each one was
+   run start to finish by a bot driving the real movement code (pkMove) with scripted keys at 30/45/60/120 fps. Waypoint rows:
+   x,y,z,action(0 start 1 line 2 walk 3 climb 4 jump 5 land),grab,dx,dz,gap,ring. Medals come from the bot's time (bt). */
+const ENC_TRIALS=[
+ {id:'iv_cable',n:'Cable & Plank',area:'Ironvale',bt:31.3,w:'1896.8,41.25,778.3,0,0,0,0,0,0;1901.6,41.25,778.3,1,0,1,0,0,0;1902.8,41.25,778.3,4,0,1,0,2.9,0;1907.5,41.25,778.3,5,0,1,0,0,1;1916.5,41.25,778.8,1,0,1,0,0,0;1918.3,41.7,778.8,2,0,1,0,0,0;1924,41.7,778.8,2,0,1,0,0,0;1926.1,41.25,778.8,5,0,1,0,0,1;1933.1,41.25,771.4,1,0,0,-1,0,0;1933.1,41.7,769.6,2,0,0,-1,0,0;1933.1,41.7,753.5,2,0,0,-1,0,0;1933.1,41.25,751.4,5,0,0,-1,0,1;1931.2,41.25,748.3,1,0,-1,0,0,0;1930,41.25,748.3,4,0,-1,0,2.2,0;1926,38.25,748.3,5,0,-1,0,0,0;1908.3,38.25,745.4,1,0,-1,0,0,0;1906.4,38.7,745.4,2,0,-1,0,0,0;1901.7,38.7,745.4,2,0,-1,0,0,0;1899.7,38.25,745.4,5,0,-1,0,0,1;1894.8,38.25,737.6,1,0,0,-1,0,0;1894.8,38.25,736.4,4,1,0,-1,2.1,0;1894.8,41.25,732.5,5,0,0,-1,0,1;1896.3,41.25,717.5,1,0,0,-1,0,0;1896.3,41.25,716.3,4,1,0,-1,2.1,0;1896.3,44.25,712.3,5,0,0,-1,0,1;1896.3,44.25,700.3,1,0,0,0,0,0;1894.8,44.25,700.3,1,0,0,-1,0,0;1894.8,44.25,699.1,4,1,0,-1,2.1,0;1894.8,47.25,695.2,5,0,0,-1,0,1;1904.4,47.25,688.2,1,0,1,0,0,0;1905.6,47.25,688.2,4,0,1,0,3,0;1910.4,47.25,688.2,5,0,1,0,0,1'},
+ {id:'iv_gutter',n:'Gutter Run',area:'Ironvale',bt:30.42,w:'1956.4,44.25,690.6,0,0,0,0,0,0;1956.4,44.25,695.4,1,0,0,1,0,0;1956.4,44.25,696.6,4,0,0,1,2.1,0;1956.4,41.25,700.5,5,0,0,1,0,1;1955.5,41.25,714,1,0,0,1,0,0;1955.5,41.25,715.2,4,1,0,1,1.8,0;1955.5,44.25,718.9,5,0,0,1,0,1;1952,44.25,732.6,1,0,0,1,0,0;1952,44.25,733.8,4,0,0,1,2.1,0;1952,41.25,737.7,5,0,0,1,0,1;1952,41.25,744.8,1,0,0,0,0,0;1945,41.25,744.8,1,0,-1,0,0,0;1943.8,41.25,744.8,2,0,-1,0,0,0;1942,41.25,744.8,5,0,-1,0,0,0;1942,41.25,748.3,1,0,0,0,0,0;1931.2,41.25,748.3,1,0,-1,0,0,0;1930,41.25,748.3,4,0,-1,0,2.2,0;1926,38.25,748.3,5,0,-1,0,0,1;1908.3,38.25,745.4,1,0,-1,0,0,0;1906.4,38.7,745.4,2,0,-1,0,0,0;1901.7,38.7,745.4,2,0,-1,0,0,0;1899.7,38.25,745.4,5,0,-1,0,0,1;1894.8,38.25,737.6,1,0,0,-1,0,0;1894.8,38.25,736.4,4,1,0,-1,2.1,0;1894.8,41.25,732.5,5,0,0,-1,0,1;1896.3,41.25,717.5,1,0,0,-1,0,0;1896.3,41.25,716.3,4,1,0,-1,2.1,0;1896.3,44.25,712.3,5,0,0,-1,0,1;1896.3,44.25,700.3,1,0,0,0,0,0;1894.8,44.25,700.3,1,0,0,-1,0,0;1894.8,44.25,699.1,4,1,0,-1,2.1,0;1894.8,47.25,695.2,5,0,0,-1,0,1'},
+ {id:'iv_arden',n:'Arden Steps',area:'Ironvale',bt:26.42,w:'1775.5,41.25,728.4,0,0,0,0,0,0;1775.5,41.25,733.2,1,0,0,1,0,0;1775.5,41.25,734.4,4,1,0,1,2,0;1775.5,44.25,738.2,5,0,0,1,0,1;1767.2,44.25,745.1,1,0,-1,0,0,0;1766,44.25,745.1,4,0,-1,0,2.1,0;1762.1,41.25,745.1,5,0,-1,0,0,1;1748.5,41.25,745.1,1,0,-1,0,0,0;1747.3,41.25,745.1,4,0,-1,0,1.7,0;1743.8,38.25,745.1,5,0,-1,0,0,1;1726,38.25,745.1,1,0,-1,0,0,0;1724.8,38.25,745.1,4,1,-1,0,2.1,0;1720.9,41.25,745.1,5,0,-1,0,0,1;1715.2,41.25,738.1,1,0,0,-1,0,0;1715.2,41.25,736.9,4,1,0,-1,2,0;1715.2,44.25,733,5,0,0,-1,0,1;1715.4,44.25,722.3,1,0,0,-1,0,0;1715.4,44.25,721.1,2,0,0,-1,0,0;1715.4,44.25,719.3,5,0,0,-1,0,0;1715.4,44.25,700.4,1,0,0,-1,0,0;1715.4,44.25,699.2,4,0,0,-1,2,0;1715.4,44.25,695.4,5,0,0,-1,0,1;1727.2,44.25,688.3,1,0,1,0,0,0;1728.4,44.25,688.3,2,0,1,0,0,0;1730.2,44.25,688.3,5,0,1,0,0,1'},
+ {id:'vm_chimney',n:'Chimney Line',area:'Vellmarch',bt:37.12,w:'1388.8,32.95,1760.9,0,0,0,0,0,0;1393.6,32.95,1760.9,1,0,1,0,0,0;1394.8,32.95,1760.9,4,0,1,0,2.2,0;1398.9,32.95,1760.9,5,0,1,0,0,1;1403.9,32.95,1760.9,1,0,1,0,0,0;1405.1,32.95,1760.9,2,0,1,0,0,0;1407,32.95,1760.9,5,0,1,0,0,0;1407,32.95,1758.6,1,0,0,0,0,0;1416,32.95,1758.6,1,0,1,0,0,0;1417.2,32.95,1758.6,4,0,1,0,3.2,0;1422.2,29.95,1758.6,5,0,1,0,0,1;1426.1,29.95,1762.8,1,0,0,1,0,0;1426.1,29.95,1764,2,0,0,1,0,0;1426.1,29.95,1765.8,5,0,0,1,0,0;1426.2,29.95,1774.6,1,0,0,1,0,0;1426.2,29.95,1775.8,2,0,0,1,0,0;1426.2,29.95,1777.6,5,0,0,1,0,0;1424.9,29.95,1783.3,1,0,0,1,0,0;1424.9,29.95,1784.5,2,0,0,1,0,0;1424.9,29.95,1786.3,5,0,0,1,0,0;1424.9,29.95,1794,1,0,0,1,0,0;1424.9,29.95,1795.2,4,0,0,1,3.2,0;1424.9,26.95,1800.2,5,0,0,1,0,1;1431.6,26.95,1804.4,1,0,1,0,0,0;1433.5,27.4,1804.4,2,0,1,0,0,0;1437,27.4,1804.4,2,0,1,0,0,0;1439.1,26.95,1804.4,5,0,1,0,0,1;1448.4,26.95,1803.8,1,0,1,0,0,0;1449.6,26.95,1803.8,4,1,1,0,1.6,0;1453.1,29.95,1803.8,5,0,1,0,0,1;1462,29.95,1803.8,1,0,1,0,0,0;1463.2,29.95,1803.8,4,0,1,0,3.2,0;1468.2,29.95,1803.8,5,0,1,0,0,1;1473.7,29.95,1803.8,1,0,1,0,0,0;1474.9,29.95,1803.8,2,0,1,0,0,0;1476.8,29.95,1803.8,5,0,1,0,0,0;1479.4,29.95,1800.1,1,0,0,-1,0,0;1479.4,29.95,1798.9,4,0,0,-1,3.2,0;1479.4,29.95,1793.8,5,0,0,-1,0,1;1482.2,29.95,1790.1,1,0,1,0,0,0;1483.4,29.95,1790.1,2,0,1,0,0,0;1485.2,29.95,1790.1,5,0,1,0,0,0;1489.8,29.95,1794,1,0,0,1,0,0;1489.8,29.95,1795.2,4,0,0,1,3.2,0;1489.8,29.95,1800.2,5,0,0,1,0,1;1494.5,29.95,1800.1,1,0,0,-1,0,0;1494.5,29.95,1798.9,4,0,0,-1,3.2,0;1494.5,29.95,1793.8,5,0,0,-1,0,0;1500.7,29.95,1794,1,0,0,1,0,0;1500.7,29.95,1795.2,4,0,0,1,3.2,0;1500.7,26.95,1800.2,5,0,0,1,0,1'},
+ {id:'vm_lantern',n:'Lantern Lane',area:'Vellmarch',bt:29.3,w:'1201.6,29.95,1709.8,0,0,0,0,0,0;1206.4,29.95,1709.8,1,0,1,0,0,0;1207.6,29.95,1709.8,2,0,1,0,0,0;1209.5,29.95,1709.8,5,0,1,0,0,0;1218.6,29.95,1709.8,1,0,1,0,0,0;1219.8,29.95,1709.8,2,0,1,0,0,0;1221.6,29.95,1709.8,5,0,1,0,0,0;1226.8,29.95,1713.5,1,0,0,1,0,0;1226.8,29.95,1714.7,2,0,0,1,0,0;1226.8,29.95,1716.6,5,0,0,1,0,0;1232,29.95,1720.2,1,0,1,0,0,0;1233.2,29.95,1720.2,4,0,1,0,3.2,0;1238.2,29.95,1720.2,5,0,1,0,0,1;1242.1,29.95,1717.2,1,0,0,-1,0,0;1242.1,29.95,1716,2,0,0,-1,0,0;1242.1,29.95,1714.2,5,0,0,-1,0,0;1242.1,29.95,1706.1,1,0,0,-1,0,0;1242.1,29.95,1704.9,4,0,0,-1,3.2,0;1242.1,29.95,1699.8,5,0,0,-1,0,1;1242.1,29.95,1695.9,1,0,0,0,0,0;1247.1,29.95,1695.9,1,0,1,0,0,0;1248.3,29.95,1695.9,2,0,1,0,0,0;1250.1,29.95,1695.9,5,0,1,0,0,0;1257.5,29.95,1695.9,1,0,1,0,0,0;1258.7,29.95,1695.9,2,0,1,0,0,0;1260.6,29.95,1695.9,5,0,1,0,0,0;1269,29.95,1695.9,1,0,1,0,0,0;1270.2,29.95,1695.9,2,0,1,0,0,0;1272,29.95,1695.9,5,0,1,0,0,0;1278,29.95,1696.9,1,0,1,0,0,0;1279.2,29.95,1696.9,4,0,1,0,3.2,0;1284.2,29.95,1696.9,5,0,1,0,0,1;1286.3,29.95,1700,1,0,0,1,0,0;1286.3,29.95,1701.2,4,0,0,1,3.2,0;1286.3,26.95,1706.2,5,0,0,1,0,0;1291.4,26.95,1706.1,1,0,0,-1,0,0;1291.4,26.95,1704.9,4,0,0,-1,3.2,0;1291.4,26.95,1699.8,5,0,0,-1,0,0;1300.7,26.95,1696.9,1,0,1,0,0,0;1301.9,26.95,1696.9,4,0,1,0,1.7,0;1305.4,26.95,1696.9,5,0,1,0,0,1;1306.7,26.95,1700,1,0,0,1,0,0;1306.7,26.95,1701.2,4,0,0,1,3.2,0;1306.7,26.95,1706.2,5,0,0,1,0,1;1306.7,26.95,1714.2,1,0,0,0,0,0;1308.2,26.95,1714.2,1,0,0,1,0,0;1308.2,26.95,1715.4,2,0,0,1,0,0;1308.2,26.95,1717.3,5,0,0,1,0,1'},
+ {id:'ts_tin',n:'Tin Roof Scramble',area:'Tinstack Hill',bt:28,w:'910.8,22.96,1550.8,0,0,0,0,0,0;915.6,22.96,1550.8,1,0,1,0,0,0;916.8,22.96,1550.8,2,0,1,0,0,0;918.6,23.07,1550.8,5,0,1,0,0,0;918.7,23.07,1551.8,1,0,0,1,0,0;918.7,23.07,1553,4,1,0,1,1.8,0;918.7,26.14,1556.6,5,0,0,1,0,1;917.4,26.14,1558.4,1,0,0,1,0,0;917.4,26.14,1559.6,4,1,0,1,1.8,0;917.4,29.23,1563.2,5,0,0,1,0,0;916,29.23,1565,1,0,0,1,0,0;916,29.23,1566.2,4,1,0,1,1.8,0;916,32.33,1569.8,5,0,0,1,0,1;914.6,32.33,1571.6,1,0,0,1,0,0;914.6,32.33,1572.8,4,1,0,1,1.8,0;914.6,34.74,1576.4,5,0,0,1,0,0;913.5,34.74,1578.1,1,0,0,1,0,0;913.5,34.74,1579.4,4,1,0,1,1.8,0;913.5,37.02,1583,5,0,0,1,0,1;912.5,37.02,1583.8,1,0,-1,0,0,0;911.3,37.02,1583.8,4,0,-1,0,4.2,0;905.2,36.99,1583.8,5,0,-1,0,0,0;903.1,36.99,1584.8,1,0,0,1,0,0;903.1,36.99,1586,4,1,0,1,1.8,0;903.1,38.72,1589.6,5,0,0,1,0,1;902.7,38.72,1591.4,1,0,0,1,0,0;902.7,38.72,1592.6,4,1,0,1,1.8,0;902.7,39.69,1596.2,5,0,0,1,0,0;903.5,39.69,1598,1,0,0,1,0,0;903.5,39.69,1599.2,4,0,0,1,1.8,0;903.5,39.83,1602.8,5,0,0,1,0,1;903.5,39.83,1604.1,1,0,0,0,0,0;899.9,39.83,1604.1,1,0,-1,0,0,0;898.7,39.83,1604.1,2,0,-1,0,0,0;896.8,39.85,1604.1,5,0,-1,0,0,0;896.5,39.85,1602.7,1,0,0,-1,0,0;896.5,39.85,1601.5,4,1,0,-1,1.8,0;896.5,42.24,1597.8,5,0,0,-1,0,0;897.5,42.24,1596.1,1,0,0,-1,0,0;897.5,42.24,1594.9,4,0,0,-1,1.8,0;897.5,38.69,1591.2,5,0,0,-1,0,1;896.3,38.69,1590.4,1,0,-1,0,0,0;895.1,38.69,1590.4,4,0,-1,0,3,0;890.2,38.54,1590.4,5,0,-1,0,0,0;890.2,38.54,1591.4,1,0,0,1,0,0;890.2,38.54,1592.6,4,1,0,1,1.8,0;890.2,39.61,1596.2,5,0,0,1,0,0;890.2,39.61,1597.5,1,0,0,0,0,0;889,39.61,1597.5,1,0,-1,0,0,0;887.8,39.61,1597.5,4,1,-1,0,1,0;884.9,42.24,1597.5,5,0,-1,0,0,1;883.3,42.24,1596.1,1,0,0,-1,0,0;883.3,42.24,1594.9,4,0,0,-1,1.8,0;883.3,38.46,1591.2,5,0,0,-1,0,0;883.1,38.46,1589.5,1,0,0,-1,0,0;883.1,38.46,1588.3,4,0,0,-1,1.8,0;883.1,36.86,1584.6,5,0,0,-1,0,1;883.9,36.86,1583.8,1,0,1,0,0,0;885.1,36.86,1583.8,2,0,1,0,0,0;886.9,36.84,1583.8,5,0,1,0,0,0;886.6,36.84,1582.9,1,0,0,-1,0,0;886.6,36.84,1581.7,4,1,0,-1,1.8,0;886.6,37.45,1578,5,0,0,-1,0,1'},
+ {id:'ts_shanty',n:'Shanty Drop',area:'Tinstack Hill',bt:27.47,w:'844.2,39.93,1603.6,0,0,0,0,0,0;839.4,39.93,1603.6,1,0,-1,0,0,0;838.2,39.93,1603.6,4,0,-1,0,3.9,0;832.4,39.93,1603.6,5,0,-1,0,0,1;832,39.93,1602.7,1,0,0,-1,0,0;832,39.93,1601.5,4,0,0,-1,1.8,0;832,39.67,1597.8,5,0,0,-1,0,0;832.9,39.67,1596.1,1,0,0,-1,0,0;832.9,39.67,1594.9,4,0,0,-1,1.8,0;832.9,38.44,1591.2,5,0,0,-1,0,1;832.8,38.44,1591.4,1,0,-1,0,0,0;831.6,38.44,1591.4,4,0,-1,0,0.8,0;828.9,38.47,1591.4,5,0,-1,0,0,0;826.8,38.47,1590.4,1,0,-1,0,0,0;825.6,38.47,1590.4,2,0,-1,0,0,0;823.7,38.56,1590.4,5,0,-1,0,0,0;821,38.56,1590.4,1,0,-1,0,0,0;819.8,38.56,1590.4,4,1,-1,0,2.8,0;815.2,41.23,1590.4,5,0,-1,0,0,1;814.8,41.23,1589.5,1,0,0,-1,0,0;814.8,41.23,1588.3,4,0,0,-1,1.8,0;814.8,36.9,1584.6,5,0,0,-1,0,0;813.7,36.9,1582.9,1,0,0,-1,0,0;813.7,36.9,1581.7,4,0,0,-1,1.8,0;813.7,34.93,1578,5,0,0,-1,0,1;813.1,34.93,1576.3,1,0,0,-1,0,0;813.1,34.93,1575.1,4,0,0,-1,1.8,0;813.1,32.35,1571.4,5,0,0,-1,0,0;814.4,32.35,1569.7,1,0,0,-1,0,0;814.4,32.35,1568.5,4,0,0,-1,1.8,0;814.4,29.29,1564.8,5,0,0,-1,0,1;814.4,29.29,1563.1,1,0,0,-1,0,0;814.4,29.29,1561.9,4,0,0,-1,1.8,0;814.4,26.24,1558.2,5,0,0,-1,0,0;815.3,26.24,1558.4,1,0,1,0,0,0;816.6,26.24,1558.4,4,0,1,0,2.4,0;820.8,26.36,1558.4,5,0,1,0,0,0;823.3,26.36,1558.4,1,0,0,0,0,0;823.3,26.36,1556.5,1,0,0,-1,0,0;823.3,26.36,1555.3,4,0,0,-1,1.8,0;823.3,23,1551.6,5,0,0,-1,0,1;823.1,23,1549.9,1,0,0,-1,0,0;823.1,23,1548.7,4,0,0,-1,1.8,0;823.1,19.93,1545,5,0,0,-1,0,0;822.7,19.93,1543.3,1,0,0,-1,0,0;822.7,19.93,1542.1,4,0,0,-1,1.8,0;822.7,16.63,1538.4,5,0,0,-1,0,1;822.5,16.63,1536.7,1,0,0,-1,0,0;822.5,16.63,1535.5,4,0,0,-1,1.8,0;822.5,13.8,1531.8,5,0,0,-1,0,0;824.7,13.8,1531,1,0,1,0,0,0;825.9,13.8,1531,2,0,1,0,0,0;827.7,13.7,1531,5,0,1,0,0,0;829.5,13.7,1530.1,1,0,0,-1,0,0;829.5,13.7,1528.9,4,0,0,-1,1.8,0;829.5,11.2,1525.2,5,0,0,-1,0,1;832,11.2,1523.5,1,0,0,-1,0,0;832,11.2,1522.3,4,0,0,-1,1.8,0;832,8.93,1518.6,5,0,0,-1,0,0;835.8,8.93,1516.9,1,0,0,-1,0,0;835.8,8.93,1515.7,4,0,0,-1,1.8,0;835.8,6.92,1512,5,0,0,-1,0,1'},
+ {id:'bw_harbour',n:'Harbour Hop',area:'Brinewick',bt:27.98,w:'2233.2,12.65,1699.1,0,0,0,0,0,0;2228.4,12.65,1699.1,1,0,-1,0,0,0;2227.2,12.65,1699.1,4,0,-1,0,3,0;2222.3,12.65,1699.1,5,0,-1,0,0,1;2209.3,12.65,1699.1,1,0,-1,0,0,0;2208.1,12.65,1699.1,2,0,-1,0,0,0;2206.3,12.65,1699.1,5,0,-1,0,0,0;2193,12.65,1699.1,1,0,-1,0,0,0;2191.9,12.65,1699.1,4,0,-1,0,3.2,0;2186.8,12.65,1699.1,5,0,-1,0,0,1;2186.1,12.65,1694.9,1,0,0,-1,0,0;2186.1,13.1,1693.1,2,0,0,-1,0,0;2186.1,13.1,1686,2,0,0,-1,0,0;2186.1,12.65,1683.9,5,0,0,-1,0,1;2176.4,12.65,1680.3,1,0,-1,0,0,0;2175.2,12.65,1680.3,4,1,-1,0,1.5,0;2171.8,15.65,1680.3,5,0,-1,0,0,1;2161.2,15.65,1680.3,1,0,-1,0,0,0;2160,15.65,1680.3,2,0,-1,0,0,0;2158.1,15.65,1680.3,5,0,-1,0,0,0;2148.6,15.65,1676,1,0,0,-1,0,0;2148.6,15.65,1674.8,2,0,0,-1,0,0;2148.6,15.65,1673,5,0,0,-1,0,0;2146,15.65,1667,1,0,0,-1,0,0;2146,15.65,1665.8,4,0,0,-1,2.1,0;2146,15.65,1661.8,5,0,0,-1,0,1;2144,15.65,1652.2,1,0,0,-1,0,0;2144,15.65,1651,2,0,0,-1,0,0;2144,15.65,1649.2,5,0,0,-1,0,0;2144,15.65,1636,1,0,0,-1,0,0;2144,15.65,1634.8,2,0,0,-1,0,0;2144,15.65,1633,5,0,0,-1,0,1'}];
+const ENC_MEDAL=['NO MEDAL','BRONZE','SILVER','GOLD'],ENC_MCOL=['#bdb3a2','#c8834a','#d8dde4','#ffcf4a'];
+const encR05=v=>Math.round(v*2)/2;
+function encTrialsParse(){if(ENC.tr.parsed)return;ENC.tr.parsed=true;for(const C of ENC_TRIALS){C.wp=C.w.split(';').map(r=>{const a=r.split(',').map(Number);return{x:a[0],y:a[1],z:a[2],a:a[3],gr:a[4],dx:a[5],dz:a[6],g:a[7],r:a[8]}});
+  C.rings=C.wp.filter(w=>w.r).map(w=>({x:w.x,y:w.y+1.3,z:w.z,dx:w.dx,dz:w.dz,fy:w.y}));const s=C.wp[0],n1=C.wp[1];C.st={x:s.x,y:s.y,z:s.z,yaw:Math.atan2(-(n1.x-s.x),-(n1.z-s.z))};
+  C.g=encR05(C.bt*1.1);C.s=encR05(C.bt*1.38);C.b=encR05(C.bt*1.8);C.minY=Math.min(...C.wp.map(w=>w.y));C.ok=true}}
+// sanity check against the live collision (a later city change disables a course instead of stranding players)
+function encTrialsValidate(){encTrialsParse();let ok=0;for(const C of ENC_TRIALS){let good=true;const pts=[C.wp[0]].concat(C.wp.filter(w=>w.r));
+    for(const p of pts){const s=supportH(p.x,p.z,p.y+1.2,.3);if(!(Math.abs(s-p.y)<.75)){good=false;break}}C.ok=good;if(good)ok++}ENC.tr.ok=ok;return ok}
+function encTrialVis(){const T=ENC.tr;if(T.vis)return T.vis;encTrialsParse();const V=T.vis={starts:[],rings:[],ghost:null,pulse:[]};
+  for(const C of ENC_TRIALS){const g=new THREE.Group();g.position.set(C.st.x,C.st.y,C.st.z);const beam=new THREE.Mesh(ENCU.beam,encMat('beam'));beam.position.y=7;g.add(beam);
+    const pad=new THREE.Mesh(ENCU.pad,encMat('ring'));pad.rotation.x=Math.PI/2;pad.position.y=.06;g.add(pad);const lbl=encLabel(C);lbl.position.y=3.1;g.add(lbl);g.visible=false;world.add(g);V.starts.push({C,g,lbl,pad})}
+  for(let i=0;i<4;i++){const m=new THREE.Mesh(ENCU.ring,encMat(i===0?'ring':'ringDim'));m.visible=false;m.frustumCulled=false;world.add(m);V.rings.push(m)}
+  const gh=new THREE.Group();const body=new THREE.Mesh(ENCU.cyl,encMat('ghost'));body.scale.set(.26,1.05,.26);body.position.y=.95;gh.add(body);const hd=new THREE.Mesh(ENCU.sph,encMat('ghost'));hd.scale.setScalar(.2);hd.position.y=1.66;gh.add(hd);
+  gh.visible=false;world.add(gh);V.ghost=gh;for(let i=0;i<2;i++){const m=new THREE.Mesh(ENCU.ring,encMat('ringFin'));m.visible=false;world.add(m);V.pulse.push({m,t:0})}return V}
+function encLabel(C){const cv=document.createElement('canvas');cv.width=512;cv.height=160;const tex=new THREE.CanvasTexture(cv);const m=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,transparent:true,depthWrite:false,fog:false}));
+  m.scale.set(7.6,2.375,1);m.userData.cv=cv;m.userData.tex=tex;encLabelDraw(m,C);return m}
+function encLabelDraw(spr,C){try{const cv=spr.userData.cv,g=cv.getContext('2d');g.clearRect(0,0,512,160);g.textAlign='center';g.fillStyle='rgba(12,10,8,.72)';g.fillRect(40,8,432,144);g.fillStyle='#ffcf4a';g.fillRect(40,8,432,4);
+  g.font='bold 22px Roboto Condensed,Arial';g.fillStyle='#ffcf4a';g.fillText('TIME TRIAL · '+C.area.toUpperCase(),256,40);g.font='bold 40px Roboto Condensed,Arial';g.fillStyle='#f4efe4';g.fillText(C.n,256,86);
+  const me=ENC.me.tr[C.id];const lb=(ENC.cst&&ENC.cst.lb&&ENC.cst.lb[C.id])||ENC.lb[C.id];g.font='22px Roboto Condensed,Arial';g.fillStyle=me&&me.m?ENC_MCOL[me.m]:'#cfc6b2';
+  let t=me&&me.b?'Your best '+encFmt(me.b)+(me.m?' · '+ENC_MEDAL[me.m]:''):'Gold '+encFmt(C.g)+' · press E to run';if(lb&&lb[0]&&(!me||!me.b||lb[0]<me.b-.01))t+='  ·  Record '+encFmt(lb[0])+' '+String(lb[1]||'').slice(0,12);
+  g.fillText(t,256,128);spr.userData.tex.needsUpdate=true}catch(e){}}
+function encLabelsRefresh(){const V=ENC.tr.vis;if(!V)return;for(const s of V.starts)encLabelDraw(s.lbl,s.C)}
+// ghosts: best run per course in this browser (positions every 0.2 s, decimetres relative to the start)
+function encGhostLoad(){if(ENC.ghost)return ENC.ghost;try{ENC.ghost=JSON.parse(localStorage.getItem('ob_enc_ghost')||'{}')||{}}catch(e){ENC.ghost={}}return ENC.ghost}
+function encGhostSave(id,t,rec){const G=encGhostLoad();G[id]={t:+t.toFixed(2),d:rec};try{localStorage.setItem('ob_enc_ghost',JSON.stringify(G))}catch(e){}}
+function encGhostAt(C,t,out){const G=encGhostLoad()[C.id];if(!G||!G.d||!G.d.length)return false;const f=t/ENC_CFG.ghostDt,i=Math.floor(f);const n=G.d.length/3;if(i>=n-1)return false;const k=f-i,a=i*3,b=a+3,D=G.d;
+  out.x=C.st.x+(D[a]+(D[b]-D[a])*k)/10;out.y=C.st.y+(D[a+1]+(D[b+1]-D[a+1])*k)/10;out.z=C.st.z+(D[a+2]+(D[b+2]-D[a+2])*k)/10;out.yaw=Math.atan2(D[b]-D[a],D[b+2]-D[a+2]);return true}
+function encTrialStart(i,tele){encTrialsParse();const C=ENC_TRIALS[i];if(!C||!C.ok||!P||!P.alive)return false;if(typeof isDriving==='function'&&isDriving())return false;encTrialVis();
+  if(tele||dist2(P.x,P.z,C.st.x,C.st.z)>3){P.x=C.st.x;P.z=C.st.z;P.y=supportH(C.st.x,C.st.z,C.st.y+1.2,.3)}P.vx=P.vz=P.vy=0;P.yaw=C.st.yaw;P.pitch=-.05;
+  try{if(typeof PK!=='undefined'){PK.act=null;PK.gr=null}}catch(e){}
+  ENC.tr.cur={i,C,ph:'cd',cd:3.2,t:0,ri:0,sp:[],rec:[],recT:0,fall:0,lastRing:0,beat:3};encUI();encTrialHud(true);sfx('enc_cd',.8);
+  tip('enc_trial','Rooftop time trial','Run through the glowing rings in order. Sprint, jump gaps, hold <b>Space</b> into walls to climb, and slide (<b>C</b> while sprinting) to carry speed. Press <b>'+encKey('trialRestart',']').toUpperCase()+'</b> to restart. Beat the gold time for a better reward.');
+  return true}
+function encTrialAbort(why){const T=ENC.tr.cur;if(!T)return;ENC.tr.cur=null;ENC.tr.last={i:T.i,t:S.time};encTrialHud(false);try{hudMarkerRemove('enc_ring');if(ENC.mkC)delete ENC.mkC.enc_ring}catch(e){}
+  if(why)encBanner({k:'TIME TRIAL',t:'RUN OVER',s:why+' Press E at the start beacon (or '+encKey('trialRestart',']').toUpperCase()+' nearby) to try again.',c:ENC_COL.fail,dur:3200})}
+function encTrialFinish(){const T=ENC.tr.cur,C=T.C,t=T.t;ENC.tr.cur=null;ENC.tr.last={i:T.i,t:S.time};encTrialHud(false);try{hudMarkerRemove('enc_ring');if(ENC.mkC)delete ENC.mkC.enc_ring}catch(e){}sfx('enc_fin',1);
+  const medal=t<=C.g?3:t<=C.s?2:t<=C.b?1:0;const rec=ENC.me.tr[C.id]||(ENC.me.tr[C.id]={b:0,m:0,r:0});rec.r=(rec.r||0)+1;const first=!rec.b,pb=!rec.b||t<rec.b-.005;
+  if(pb){rec.b=+t.toFixed(2);rec.sp=T.sp.map(v=>+v.toFixed(2));encGhostSave(C.id,t,T.rec)}const it={},xp=[];
+  if(first){it.scrap=20;xp.push(['agility',60,'First run'])}for(let m=rec.m+1;m<=medal;m++){if(m===1){it.scrap=(it.scrap||0)+15;xp.push(['agility',40,'Bronze'])}
+    if(m===2){it.scrap=(it.scrap||0)+30;xp.push(['agility',70,'Silver']);encMerge(it,encRoll([['bandage',2,3],['stamina_shot',1,1,.6]]))}
+    if(m===3){it.scrap=(it.scrap||0)+50;xp.push(['agility',120,'Gold']);encMerge(it,encRoll([['adv_lockpick',1,1,.5],['medical_syringe',1,2],['katana',1,1,.12],['glider',1,1,.1]]))}}
+  if(!first&&medal===0&&pb)xp.push(['agility',20,'Personal best']);rec.m=Math.max(rec.m||0,medal);
+  const rw={it,xp,ev:['trial_done',{id:C.id,name:C.n,t:+t.toFixed(2),medal:ENC_MEDAL[medal].toLowerCase(),pb}],
+    b:{k:'TIME TRIAL · '+C.n.toUpperCase(),t:encFmt(t)+' · '+ENC_MEDAL[medal],s:pb?(first?'First finish!':'New personal best!'):'Best '+encFmt(rec.b)+(medal<3?' · gold '+encFmt(C.g):''),c:ENC_MCOL[medal]||ENC_COL.trial}};
+  encAwardLocal(rw);encLabelsRefresh();
+  const msg={k:'enc_tr',c:C.id,t:+t.toFixed(2),m:medal,nm:NET.name||'You'};if(NET.role)netSend(msg);encTrialRecord(msg,true)}
+function encTrialRecord(m,local){const C=ENC_TRIALS.find(q=>q.id===m.c);if(!C||!(m.t>0))return;
+  if(encHost()){const cur=ENC.lb[C.id];if(!cur||m.t<cur[0]){ENC.lb[C.id]=[m.t,String(m.nm||'?').slice(0,16)];encDirty()}}
+  if(!local)encToast((m.nm||'A teammate')+' ran '+C.n+' in '+encFmt(m.t)+(m.m?' ('+ENC_MEDAL[m.m].toLowerCase()+')':''),'info');encLabelsRefresh()}
+function encTrialTick(dt){const T=ENC.tr.cur;
+  if(!T){const L=ENC.tr.last;if(L&&P.alive&&keyPressed(encKey('trialRestart',']'))&&S.time-L.t<120){const C=ENC_TRIALS[L.i];if(C&&dist2(P.x,P.z,C.st.x,C.st.z)<160)encTrialStart(L.i,true)}return}
+  const C=T.C;if(!P.alive){encTrialAbort('You died.');return}
+  if(keyPressed(encKey('trialRestart',']'))){encTrialStart(T.i,true);return}
+  if(T.ph==='cd'){P.x=C.st.x;P.z=C.st.z;P.vx=P.vz=0;if(P.vy>0)P.vy=0;T.cd-=dt;const n=Math.ceil(T.cd);if(n<T.beat&&n>0){T.beat=n;sfx('enc_cd',.8)}
+    if(T.cd<=0){T.ph='run';T.t=0;sfx('enc_go',1);encCd('GO',true)}else encCd(String(Math.max(1,n)),true);return}
+  T.t+=dt;T.recT-=dt;if(T.recT<=0){T.recT+=ENC_CFG.ghostDt;if(T.rec.length<3*900)T.rec.push(Math.round((P.x-C.st.x)*10),Math.round((P.y-C.st.y)*10),Math.round((P.z-C.st.z)*10))}
+  if(T.t>.7)encCd('',false);
+  const r=C.rings[T.ri];if(r){const d=Math.hypot(P.x-r.x,(P.y+1.1)-r.y,P.z-r.z);if(d<ENC_CFG.ring){T.sp.push(T.t);T.ri++;T.lastRing=T.t;sfx('enc_ring',.9);encRingPulse(r);
+      const best=ENC.me.tr[C.id];if(best&&best.sp&&best.sp[T.ri-1]){const dl=T.t-best.sp[T.ri-1];T.dl=dl;T.dlT=2.2}if(T.ri>=C.rings.length){encTrialFinish();return}}}
+  const nx=C.rings[T.ri];if(nx){try{if(typeof hudMarker==='function')encMk('enc_ring',{x:nx.x,z:nx.z,label:'Ring '+(T.ri+1)+'/'+C.rings.length,color:'#ffcf4a',icon:'wp'})}catch(e){}
+    if(P.onGround&&P.y<C.minY-6){T.fall+=dt;if(T.fall>.5){encTrialAbort('You fell off the roofs.');return}}else T.fall=0;
+    if(dist2(P.x,P.z,nx.x,nx.z)>95||T.t-T.lastRing>ENC_CFG.trialAbort){encTrialAbort(T.t-T.lastRing>ENC_CFG.trialAbort?'Too slow.':'You left the course.');return}}
+  if(T.dlT>0)T.dlT-=dt}
+function encCd(txt,on){const U=encUI();try{if(U.cd.textContent!==txt)U.cd.textContent=txt;U.cd.classList.toggle('on',!!on&&!!txt)}catch(e){}}
+function encTrialHud(on){const U=encUI();try{document.body.classList.toggle('encTrial',!!on);U.tri.classList.toggle('hidden',!on);if(!on)encCd('',false)}catch(e){}}
+function encTrialHudTick(){const T=ENC.tr.cur;if(!T)return;const U=encUI(),C=T.C;try{U.triC.textContent=C.n+' · '+C.area;U.triT.textContent=encFmt(T.ph==='cd'?0:T.t);U.triR.textContent='Ring '+Math.min(T.ri+1,C.rings.length)+' / '+C.rings.length;
+  const dl=T.dlT>0?T.dl:null;U.triD.textContent=dl===null?'':(dl<=0?'−':'+')+Math.abs(dl).toFixed(2)+' s';U.triD.style.color=dl!==null&&dl<=0?'#9bd35a':'#ff7a5a';
+  const me=ENC.me.tr[C.id];const k=C.g+'|'+C.s+'|'+C.b+'|'+(me&&me.b);if(U.triM.dataset.k!==k){U.triM.dataset.k=k;U.triM.innerHTML=`<b style="background:${ENC_MCOL[3]}"></b>${encFmt(C.g)}<b style="background:${ENC_MCOL[2]}"></b>${encFmt(C.s)}<b style="background:${ENC_MCOL[1]}"></b>${encFmt(C.b)}`+(me&&me.b?` <span style="margin-left:12px;color:#cfc6b2">best ${encFmt(me.b)}</span>`:'')}}catch(e){}}
+function encRingPulse(r){const V=ENC.tr.vis;if(!V)return;const p=V.pulse.find(q=>q.t<=0)||V.pulse[0];p.t=.45;p.m.position.set(r.x,r.y,r.z);p.m.rotation.set(0,Math.atan2(r.dx,r.dz),0);p.m.scale.setScalar(1);p.m.visible=true}
+const encGo={x:0,y:0,z:0,yaw:0};
+function encTrialRender(dt){const V=ENC.tr.vis;if(!V||!P)return;const T=ENC.tr.cur;
+  for(const s of V.starts){const d=dist2(P.x,P.z,s.C.st.x,s.C.st.z);const vis=s.C.ok&&d<170&&(!T||T.C===s.C&&T.ph==='cd');if(s.g.visible!==vis)s.g.visible=vis;if(vis)s.pad.scale.setScalar(1+Math.sin(S.time*3)*.06)}
+  for(let i=0;i<V.rings.length;i++){const m=V.rings[i];const r=T?T.C.rings[T.ri+i]:null;if(!r){m.visible=false;continue}m.visible=true;m.position.set(r.x,r.y,r.z);m.rotation.set(0,Math.atan2(r.dx,r.dz),0);
+    const fin=T.ri+i===T.C.rings.length-1;m.material=fin?encMat('ringFin'):i===0?encMat('ring'):encMat('ringDim');m.scale.setScalar(i===0?1+Math.sin(S.time*6)*.05:.9)}
+  for(const p of V.pulse){if(p.t<=0){if(p.m.visible)p.m.visible=false;continue}p.t-=dt;p.m.scale.setScalar(1+(.45-p.t)*2.2);p.m.visible=p.t>0}
+  if(T&&T.ph==='run'&&encGhostAt(T.C,T.t,encGo)){V.ghost.visible=true;V.ghost.position.set(encGo.x,encGo.y,encGo.z);V.ghost.rotation.y=encGo.yaw}else if(V.ghost.visible)V.ghost.visible=false}
+// test bot: runs a course through the real movement code with scripted keys (used to validate the courses; ENC.bot(i))
+function encBot(i,opt){encTrialsParse();opt=opt||{};const C=ENC_TRIALS[i];if(!C)return null;const W=C.wp,dt=opt.dt||1/60;let k=1,t=0,seg=0,hold=0,fail=null;const rt=[];
+  const w0=W[0];P.x=w0.x;P.z=w0.z;P.y=supportH(w0.x,w0.z,w0.y+1.2,.3);P.vx=P.vz=P.vy=0;P.onGround=true;P.airPeak=P.y;P.yaw=C.st.yaw;P.pitch=0;P.alive=true;P.hp=100;P.stam=100;P.exhausted=false;
+  try{PK.act=null;PK.gr=null;PK.airT=0;PK.jumped=false;PK.jbuf=9;PK.spaceLock=false}catch(e){}for(const q in keys)keys[q]=false;const hp0=P.hp;
+  while(k<W.length){const w=W[k];const dx=w.x-P.x,dz=w.z-P.z,d=Math.hypot(dx,dz);for(const q in keys)keys[q]=false;P.yaw=Math.atan2(-dx,-dz);P.pitch=0;keys.w=d>.05;
+    let nj=null;for(let j=k;j<W.length&&j<k+3;j++)if(W[j].a===4){nj=W[j];break}const dj=nj?Math.hypot(nj.x-P.x,nj.z-P.z):1e9;keys.shift=(dj<14&&nj.g>2.4)||P.stam>45;
+    if(w.a===4){const al=(P.x-w.x)*w.dx+(P.z-w.z)*w.dz;if(al>-.35&&P.onGround){keys[' ']=true;hold=w.gr?1.2:0;k++;seg=0}}
+    else if(w.a===3){if(d<1.7)keys[' ']=true;if(PK.act&&PK.act.type==='climb'){k++;seg=0}}
+    else{if(d<(w.a===1?1:1.1)&&Math.abs(P.y-w.y)<1.6&&(P.onGround||w.a===2)){if(w.r)rt.push(+t.toFixed(2));k++;seg=0}}
+    if(hold>0){hold-=dt;keys[' ']=true;if(PK.act&&PK.act.type==='climb')hold=0}
+    pkMove(dt);S.time+=dt;t+=dt;seg+=dt;for(const q in keys)keysPrev[q]=keys[q];
+    if(!P.alive){fail='died at '+k;break}if(seg>9){fail='stuck at '+k;break}const ey=W[Math.max(0,k-1)].y;if(P.onGround&&P.y<Math.min(ey,w.y)-2.2){fail='fell at '+k;break}}
+  for(const q in keys)keys[q]=false;return{course:C.n,ok:!fail,fail,t:+t.toFixed(2),rings:rt.length,hpLost:+(hp0-P.hp).toFixed(1)}}
+
+/* ---- effects shared by host and clients (pooled; no lights, no per-frame materials) ---- */
+const ENCFX={tell:[],line:null,bomb:null,fires:[],flash:0,bombs:[]};
+function encFxInit(){if(ENCFX.ok)return;ENCFX.ok=true;for(let i=0;i<3;i++){const m=new THREE.Mesh(ENCU.box,encMat('tell'));m.visible=false;m.frustumCulled=false;scene.add(m);ENCFX.tell.push({m,t:0,d:1})}
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(6),3));ENCFX.line={l:new THREE.Line(g,new THREE.LineBasicMaterial({color:col('#9fd8d0'),fog:false})),g,t:0,src:null};ENCFX.line.l.visible=false;ENCFX.line.l.frustumCulled=false;scene.add(ENCFX.line.l);
+  const b=new THREE.Mesh(ENCU.sph,encMat('glow:#ffa040'));b.scale.setScalar(.12);b.visible=false;scene.add(b);ENCFX.bomb=b;
+  for(let i=0;i<6;i++){let f=null;try{f=flameSprite(1.4)}catch(e){f=new THREE.Sprite(encSprMat('#ff8a3a',.9))}f.visible=false;scene.add(f);ENCFX.fires.push({s:f,t:0})}}
+function encTell(o){encFxInit();const T=ENCFX.tell.find(q=>q.t<=0)||ENCFX.tell[0];const L=o.L||6,a=o.a||0;const m=T.m;m.position.set(o.x+Math.sin(a)*L/2,encGround(o.x,o.z)+.08,o.z+Math.cos(a)*L/2);m.rotation.set(0,a,0);m.scale.set(o.w||1.6,.04,L);m.visible=true;T.t=o.dur||.8;T.d=T.t}
+function encFxLocal(o){if(!o||!S)return;const p={x:+o.x||0,y:+o.y||0,z:+o.z||0};encFxInit();
+  switch(o.t){
+   case 'snd':sfx(o.s,1,p);break;
+   case 'glass':burst(p,['#cfe6f0','#9fc6d8','#ffffff'],18,3,2.2,9.8,.8);sfx('crack',.9,p);sfx('zscream',.9,p);break;
+   case 'tell':encTell(o);break;
+   case 'slam':burst(p,CHIP.dirt,30,5,3.4,9.8,1);sfx('zslam',1.4,p);if(P&&P.alive&&dist2(P.x,P.z,p.x,p.z)<22)P.camShake=Math.max(P.camShake||0,.9);break;
+   case 'flash':if(P&&P.alive&&dist2(P.x,P.z,p.x,p.z)<(o.r||25)){let rf=false;try{rf=typeof OPT!=='undefined'&&OPT&&typeof OPT.get==='function'&&!!OPT.get('reduceFlashes')}catch(e){}ENCFX.flash=rf?.3:.88;P.camShake=Math.max(P.camShake||0,.5)}break;
+   case 'clang':burst(p,['#ffe8a0','#ffffff','#ffb040'],10,3,2,9.8,.35);sfx('enc_clang',.9,p);break;
+   case 'shbreak':burst(p,['#3a3c3e','#d4641c','#8a8c8e'],22,3.5,2.5,9.8,.9);sfx('crack',1,p);{const n=npcs.find(q=>q.id===o.id);if(n&&n.m&&n.m.shield&&n.m.shield.parent)n.m.shield.parent.remove(n.m.shield)}break;
+   case 'rise':burst(p,CHIP.dirt,14,2,2.6,9.8,.8);sfx('thud',.7,p);break;
+   case 'blink':burst({x:p.x,y:p.y+1,z:p.z},['#2a2230','#5a4a6a','#b070ff'],26,1.6,2.4,-1,1.2);sfx('zuv',.8,p);break;
+   case 'bile':for(let i=0;i<3;i++){const d=1+i*1.3;burst({x:p.x+Math.sin(o.a||0)*d,y:p.y-.2*i,z:p.z+Math.cos(o.a||0)*d},['#b8e05a','#8aa830','#d0f070'],10,1.4,1,9.8,.6)}break;
+   case 'brine':for(let i=0;i<3;i++){const d=1+i*1.4;burst({x:p.x+Math.sin(o.a||0)*d,y:p.y-.25*i,z:p.z+Math.cos(o.a||0)*d},['#cfe6f0','#9fd8d0','#ffffff'],12,1.8,1.2,9.8,.7)}break;
+   case 'soak':if(P){P.wet=10;P.camShake=Math.max(P.camShake||0,.45)}break;
+   case 'hook':{const L=ENCFX.line;L.t=.6;L.src={x:p.x,y:p.y,z:p.z};L.tx=+o.tx;L.ty=+o.ty;L.tz=+o.tz;L.pid=o.pid;L.l.visible=true;sfx('enc_whoosh',1,p);if(o.pid&&o.pid===encMe()&&P&&P.alive){ENC.fx.pull={x:p.x,z:p.z,t:.6}}break}
+   case 'bomb':ENCFX.bombs.push({x0:p.x,y0:p.y,z0:p.z,x1:+o.tx,y1:+o.ty,z1:+o.tz,t:0,d:+o.dur||1.1});encTell({x:+o.tx,z:+o.tz,a:0,L:.01,w:.01,dur:.01});{const T=ENCFX.tell.find(q=>q.t<=0)||ENCFX.tell[1];T.m.position.set(+o.tx,(+o.ty)+.08,+o.tz);T.m.rotation.set(0,0,0);T.m.scale.set(6.4,.04,6.4);T.m.visible=true;T.t=T.d=+o.dur||1.1}break;
+   case 'fire':{burst(p,['#ffb040','#ff7020','#ffe080'],24,3,3,-2,1);sfx('crack',.8,p);let k=0;for(const F of ENCFX.fires){if(F.t>0)continue;F.t=4+R(0,.6);F.s.position.set(p.x+R(-1.4,1.4),p.y+.6,p.z+R(-1.4,1.4));F.s.visible=true;if(++k>=4)break}break}
+   case 'blast':try{if(typeof zmBurstFX==='function')zmBurstFX(p.x,p.y,p.z,null);else burst(p,['#b8e05a','#6a8a20'],60,7,4.5,9.8,1.1)}catch(e){}if(P&&P.alive&&dist2(P.x,P.z,p.x,p.z)<26)P.camShake=Math.max(P.camShake||0,1);break}}
+function encFxTick(dt){if(!ENCFX.ok)return;for(const T of ENCFX.tell){if(T.t<=0)continue;T.t-=dt;T.m.material.opacity=.55*Math.max(0,T.t/T.d)+.15;if(T.t<=0)T.m.visible=false}
+  const L=ENCFX.line;if(L.t>0){L.t-=dt;const a=L.g.attributes.position;let tx=L.tx,ty=L.ty,tz=L.tz;if(L.pid===encMe()&&P){tx=P.x;ty=P.y+1.2;tz=P.z}a.setXYZ(0,L.src.x,L.src.y,L.src.z);a.setXYZ(1,tx,ty,tz);a.needsUpdate=true;if(L.t<=0)L.l.visible=false}
+  for(let i=ENCFX.bombs.length-1;i>=0;i--){const b=ENCFX.bombs[i];b.t+=dt;const u=Math.min(1,b.t/b.d);ENCFX.bomb.visible=u<1;ENCFX.bomb.position.set(lerp(b.x0,b.x1,u),lerp(b.y0,b.y1,u)+Math.sin(u*Math.PI)*3.2,lerp(b.z0,b.z1,u));if(u>=1)ENCFX.bombs.splice(i,1)}
+  for(const F of ENCFX.fires){if(F.t<=0)continue;F.t-=dt;const k=.8+Math.sin(S.time*17+F.s.position.x)*.2;F.s.scale.set(1.4*k,2*k,1);if(F.t<=0)F.s.visible=false}
+  if(ENCFX.flash>0){ENCFX.flash=Math.max(0,ENCFX.flash-dt*1.4);try{encUI().flash.style.opacity=ENCFX.flash.toFixed(2)}catch(e){}}}
+// the Tidewife's chain pull (local player)
+function encPullTick(dt){const p=ENC.fx.pull;if(!p||!P||!P.alive){ENC.fx.pull=null;return}p.t-=dt;const dx=p.x-P.x,dz=p.z-P.z,d=Math.hypot(dx,dz);if(p.t<=0||d<2.4){ENC.fx.pull=null;return}
+  const o=ENC.o;o.x=P.x+dx/d*12*dt;o.z=P.z+dz/d*12*dt;o.blocked=0;collide(o,.32,P.y,1.75);P.x=o.x;P.z=o.z;P.vx=dx/d*3;P.vz=dz/d*3;P.camShake=Math.max(P.camShake||0,.25)}
+
+/* ---- HUD: markers, encounter tracker, boss bar ---- */
+// markers are only re-sent when they move or change (setWaypoint forces a minimap redraw)
+function encMk(id,o){const c=ENC.mkC||(ENC.mkC={});const p=c[id];if(p&&p.label===o.label&&p.color===o.color&&Math.abs(p.x-o.x)<2&&Math.abs(p.z-o.z)<2)return;c[id]=o;hudMarker(id,o)}
+function encMarkers(V){if(typeof hudMarker!=='function')return;const me=encMe(),keep=new Set();
+  for(const v of V){const T=ENC_T[v[1]];if(!T||v[5]!==0)continue;const id='enc'+v[0];const mine=v[11]===me;const d=dist2(P.x,P.z,v[15],v[16]);
+    if(v[4]&&d<420){keep.add(id);encMk(id,{x:v[15],z:v[16],label:v[1]==='chase'?'UV light':v[14]||T.n,color:T.col,icon:T.icon})}else if(mine){keep.add(id);encMk(id,{x:v[12],z:v[13],label:T.short||'?',color:'#cfc6b2',icon:'wp'})}
+}
+  for(const k of ENC.mk||[])if(!keep.has(k)){try{hudMarkerRemove(k)}catch(e){}if(ENC.mkC)delete ENC.mkC[k]}ENC.mk=[...keep]}
+function encUITick(dt){ENC.hudT-=dt;if(ENC.hudT>0)return;ENC.hudT=.2;const U=encUI();const V=encViews();const me=encMe();ENC.mkT-=.2;if(ENC.mkT<=0){ENC.mkT=.5;encMarkers(V)}
+  let best=null,bd=1e9;if(!ENC.tr.cur&&P.alive)for(const v of V){if(v[5]!==0)continue;const T=ENC_T[v[1]];if(!T)continue;const mine=v[11]===me;const d=dist2(P.x,P.z,v[15],v[16]);if(!(v[4]&&d<280)&&!mine)continue;const sc=d-(mine?60:0);if(sc<bd){bd=sc;best=v}}
+  if(best){const T=ENC_T[best[1]],seen=best[4]===1;const tm=best[8];
+    const k=seen?'ENCOUNTER':'SOMETHING IS HAPPENING',t=seen?(best[14]||T.n):(T.short||'?'),g=seen?(best[6]||T.goal0||''):T.hint+' · about '+Math.round(dist2(P.x,P.z,best[12],best[13])/10)*10+' m',
+      m=seen?[best[17]||'',tm>=0?Math.floor(tm/60)+':'+String(tm%60).padStart(2,'0'):''].filter(Boolean).join(' · '):'';const key=[k,t,g,m,best[7],T.col].join('|');
+    if(key!==ENC.trk){ENC.trk=key;U.trk.classList.remove('hidden');U.trk.style.setProperty('--c',T.col);U.trkK.textContent=k;U.trkT.textContent=t;U.trkG.textContent=g;U.trkM.textContent=m;
+      const pr=best[7];U.trkB.style.display=seen&&pr>=0?'':'none';if(pr>=0)U.trkBi.style.width=Math.round(pr*100)+'%'}}
+  else if(ENC.trk!==''){ENC.trk='';U.trk.classList.add('hidden')}
+  encBossTick(U);encTrialHudTick()}
+function encBossTick(U){let best=null,bd=1e9,E=null;
+  if(encHost()){for(const X of ENC_EL){const s=ENC.el[X.id];if(!s||s.st!=='alive')continue;const t=encElEnt(s);if(!t)continue;const d=dist2(P.x,P.z,t.x,t.z);if(d>75)continue;
+      const eng=t.foe===P||d<36||(t.lastHitT&&S.time-t.lastHitT<8&&d<60);if(eng&&d<bd){bd=d;best=t;E=X}}}
+  else for(const id in ENC.cEl||{}){const t=ENC.cEl[id];const X=ENC_EL[ENC_ELI[id]];if(!t||t.dead||t.rm||!X)continue;const d=dist2(P.x,P.z,t.x,t.z);if(d>75||!(d<40||(t.myHitT&&S.time-t.myHitT<8)))continue;if(d<bd){bd=d;best=t;E=X}}
+  if(!best||!P.alive){if(ENC.boss){ENC.boss='';U.boss.classList.add('hidden')}return}
+  const zb=best.t==='z';const hp=clamp(zb?(encHost()?best.hp/best.maxHp:(best.hpP||0)/100):(encHost()?best.hp/E.hp:(best.encHpP||0)/100),0,1);
+  const sh=E.shield?clamp(encHost()?(best.encShield||0)/E.shield:(best.encShP||0)/100,0,1):-1;
+  if(ENC.boss!==E.id){ENC.boss=E.id;U.boss.classList.remove('hidden');U.boss.style.setProperty('--c',E.col);U.bossN.textContent=E.n;U.bossE.textContent=E.ep+' · '+E.area;ENC.bossG=hp;
+    if(!ENC.me.f['el_'+E.id]){ENC.me.f['el_'+E.id]=1;encBanner({k:'ELITE',t:E.n.toUpperCase(),s:E.info,c:E.col,dur:5200});tip('enc_elite','Named elites','Elites are tougher than anything else out here and have tricks of their own. Watch for the wind-up before a big attack. Each drops a one-of-a-kind <b>Legendary</b> weapon and comes back a few days after it dies.')}sfx('enc_elite',.6)}
+  ENC.bossG=Math.max(hp,(ENC.bossG===undefined?hp:ENC.bossG)-.02);try{U.bossH.style.width=(hp*100).toFixed(1)+'%';U.bossG.style.width=(ENC.bossG*100).toFixed(1)+'%';if(sh>=0){U.bossS.classList.toggle('hidden',sh<=0);U.bossSi.style.width=(sh*100).toFixed(0)+'%'}else U.bossS.classList.add('hidden')}catch(e){}}
+function encRender(dt){encFxTick(dt);if(!ENC.tr.vis&&P)encTrialVis();encTrialRender(dt);
+  for(const id in ENC.props){const pr=ENC.props[id];for(const p of pr.list){if(p.parts.lamp){const on=Math.floor(S.time*(pr.lampP>0?4:1.5))%2===0;p.parts.lamp.material=encMat(on?'lampOn':'lampOff')}
+      if(p.parts.glow)p.parts.glow.scale.setScalar(4.2+Math.sin(S.time*3)*.5)}}
+  if(encHost())for(const E of ENC_EL){const s=ENC.el[E.id];const zb=s&&s.zb;if(zb&&zb.encEye)zb.encEye.visible=!zb.dead}}
+
+/* ---- trading with a caravan (each player has their own stock, like the camp trader) ---- */
+const ENC_STOCK=[['bandage',3,14],['medical_syringe',1,38],['pistol_ammo',12,30],['arrow',20,18],['molotov',1,30],['uv_flare',2,34],['lockpick',2,16],['adv_lockpick',1,55],['duct_tape',3,20],['battery',1,26],
+  ['firecracker',3,15],['hay',4,12],['horse_saddle',1,90],['saddlebags',1,70],['stamina_shot',1,28],['painkillers',2,22],['glider',1,150],['katana',1,240],['rd_charge',1,120],['gears',2,18],['rope',2,10],['nails',20,12],['cooked_meat',3,10],['shock_coil',1,60],['fire_kit',1,55]];
+const ENC_BUYS=[['leather',10,7],['animal_fat',20,6],['cloth',30,6],['bone',25,4],['raw_meat',5,5],['metal_frag',50,8],['wool',5,6],['fish_trout',1,8],['gears',1,11],['rope',1,5],['tarp',1,8],['sewing_kit',1,7],['chemicals',1,8],['alcohol',1,5],['hqm',5,14]];
+function encRng(seed){let a=seed>>>0;return()=>{a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function encOffers(id){const r=encRng(id*7919+1301);const st=ENC_STOCK.filter(s=>ITEMS[s[0]]),by=ENC_BUYS.filter(s=>ITEMS[s[0]]);const pickN=(L,n)=>{const a=L.slice(),o=[];while(a.length&&o.length<n)o.push(a.splice(Math.floor(r()*a.length),1)[0]);return o};
+  return{buy:pickN(st,8).map(s=>({id:s[0],q:s[1],p:s[2],left:1+Math.floor(r()*3)})),sell:pickN(by,6).map(s=>({id:s[0],l:s[1],p:s[2],cap:4+Math.floor(r()*6)}))}}
+function encPriceMul(){const hi=Math.max(encStd('dock'),encStd('drift')),lo=Math.min(encStd('dock'),encStd('drift'));return hi>0?.85:lo<0?1.25:1}
+function encCaravanOf(n){let best=null,bd=40;for(const v of encViews()){if(v[1]!=='caravan'||v[5]!==0)continue;const d=dist2(n.x,n.z,v[15],v[16]);if(d<bd){bd=d;best=v}}return best}
+function encTradeOpen(n){const v=encCaravanOf(n);if(!v){feedMsg('The trader waves you off.');return}if(Array.isArray(v[20])&&v[20].indexOf(encMe())>=0){feedMsg('"Back off! We don\'t deal with your kind."');sfx('click');return}
+  ENC.tradeId=v[0];ENC.tradeSub=v[17]||'Trader caravan';ENC.tradeSay=pick(['Road\'s been long. What are you after?','Fresh from the coast road. Take a look.','We trade, we don\'t fight. Usually.','Scrap talks, friend.']);encTradeRender();
+  tip('enc_trade','Caravans','Travelling traders sell rarer goods than the camps and pay well for hides and parts. Their stock is limited and moves on with them. Dockers and Drift friends get better prices.')}
+function encTradeRender(){const id=ENC.tradeId;if(id===undefined)return;const O=encOffers(id),T=ENC.trade[id]||(ENC.trade[id]={b:{},s:{}}),mul=encPriceMul(),sc=P.inv.scrap||0;let buy='',sell='';
+  O.buy.forEach((b,i)=>{const it=ITEMS[b.id];const left=b.left-(T.b[i]||0),p=Math.max(1,Math.round(b.p*mul)),ok=left>0&&sc>=p;
+    buy+=`<div class="recipe"><div class="dfsw" style="background:${it.c}"></div><div class="nm"><b>${encEsc(it.n)}${b.q>1?' ×'+b.q:''}</b><small>${left>0?left+' left':'<span class="warn">Sold out</span>'}</small></div><div class="cost"><span class="${sc>=p?'':'no'}">${p} Scrap</span></div><button class="btn sm" data-encb="${i}" ${ok?'':'disabled'}>Buy</button></div>`});
+  O.sell.forEach((s,i)=>{const it=ITEMS[s.id];const have=P.inv[s.id]||0,cap=s.cap-(T.s[i]||0),lots=Math.max(0,Math.min(Math.floor(have/s.l),cap));
+    sell+=`<div class="recipe"><div class="dfsw" style="background:${it.c}"></div><div class="nm"><b>${encEsc(it.n)}</b><small>You have ${have} · ${cap>0?'buys '+cap*s.l+' more':'<span class="warn">has enough</span>'}</small></div><div class="cost">${s.l>1?s.l+' for ':''}${s.p} Scrap</div><button class="btn sm" data-encs="${i}" ${lots>0?'':'disabled'}>Sell</button></div>`});
+  const note=mul<1?'Friends of the Dockers and the Drift get a discount.':mul>1?'Word is you\'re no friend of the Dockers or the Drift. Prices are steeper.':'';
+  const html=`<div class="dft-top"><div class="dft-face"></div><div><b>${encEsc(ENC.tradeSub)}</b><div class="dft-say">"${encEsc(ENC.tradeSay)}"</div></div><div class="dft-scrap">${sc}<small>SCRAP</small></div></div>
+<div class="cols"><div><div class="sec">Buy</div>${buy}</div><div><div class="sec">Sell</div>${sell}</div></div><p class="dft-foot">The caravan moves on soon · stock is limited · ${note}</p>`;
+  try{openPanel('Caravan Trade',html);document.querySelectorAll('#panelBody [data-encb]').forEach(b=>b.onclick=()=>encBuy(+b.dataset.encb));document.querySelectorAll('#panelBody [data-encs]').forEach(b=>b.onclick=()=>encSell(+b.dataset.encs))}catch(e){encErr('trade ui',e)}}
+function encTraded(){const id=ENC.tradeId;if(encHost()){const e=ENC.list.find(q=>q.id===id);if(e)e.d.traded=1}else if(!ENC.trade[id].sent){ENC.trade[id].sent=1;hostSend({k:'enc_act',a:'trade',id})}}
+function encBuy(i){const id=ENC.tradeId,O=encOffers(id),b=O.buy[i],T=ENC.trade[id];if(!b||!ITEMS[b.id])return;const left=b.left-(T.b[i]||0),p=Math.max(1,Math.round(b.p*encPriceMul()));
+  if(left<=0||!has('scrap',p)){ENC.tradeSay=left<=0?'That\'s all I had of those.':'Come back with more scrap.';sfx('click');encTradeRender();return}
+  take('scrap',p);feed('scrap',-p);gain(b.id,b.q);T.b[i]=(T.b[i]||0)+1;ENC.tradeSay=pick(['Pleasure.','Spend it wisely.','Good choice.','That\'ll keep you breathing.']);sfx('df_coin',.9);encTraded();encTradeRender()}
+function encSell(i){const id=ENC.tradeId,O=encOffers(id),s=O.sell[i],T=ENC.trade[id];if(!s||!ITEMS[s.id])return;const cap=s.cap-(T.s[i]||0);if(cap<=0||!has(s.id,s.l)){sfx('click');return}
+  take(s.id,s.l);feed(s.id,-s.l);gain('scrap',s.p);T.s[i]=(T.s[i]||0)+1;ENC.tradeSay=pick(['I can use that.','Fair trade.','Bring me more of those.']);sfx('df_coin',.9);encTraded();encTradeRender()}
+function encTrunkLoot(tr){if(!tr||tr.looted)return;tr.looted=true;const tier=tr.lock||1;const it=encMerge(rollLoot('trunk',1.5+tier*.45),{scrap:RI(8,20)*tier});
+  if(tier>=3)encMerge(it,encRoll([['medical_syringe',1,1,.6],['pipe_bomb',1,1,.4],['katana',1,1,.08]]));let any=false;for(const k in it){const n=Math.floor(it[k]);if(n>0&&ITEMS[k]){gain(k,n);any=true}}if(!any)gain('scrap',10);
+  sfx('pick',.9);try{burst({x:tr.x,y:tr.y+.4,z:tr.z},['#7a4a2e','#cfc6b2'],8,1.2,1.4)}catch(e){}if(encHost()){const e=ENC.list.find(q=>q.id===tr.encId);if(e){e.d.looted=true;encDirty()}}else hostSend({k:'enc_act',a:'trunk',id:tr.encId})}
+function encAct(m){const e=ENC.list.find(q=>q.id===m.id);if(!e)return;if(m.a==='trunk'&&e.type==='wreck'){e.d.looted=true;encDirty()}if(m.a==='trade'&&e.type==='caravan')e.d.traded=1}
+
+/* ---- interaction, prompts and look-at cards ---- */
+AIM_EXT.push((o,d,maxT,consider)=>{for(const id in ENC.props){const tr=ENC.props[id].trunk;if(!tr||tr.looted)continue;if(Math.abs(tr.x-o.x)>maxT+2||Math.abs(tr.z-o.z)>maxT+2)continue;consider(rayCyl(o,d,tr.x,tr.z,.85,tr.y-.5,tr.y+.6,maxT),{kind:'ent',e:tr})}
+  const V=ENC.tr.vis;if(V&&!ENC.tr.cur)for(const s of V.starts){const C=s.C;if(!C.ok||Math.abs(C.st.x-o.x)>maxT+2||Math.abs(C.st.z-o.z)>maxT+2)continue;consider(rayCyl(o,d,C.st.x,C.st.z,.75,C.st.y-.2,C.st.y+3.2,maxT),{kind:'enc_trial',e:C})}});
+INTERACT_EXT.push(a=>{if(!a||!a.e)return null;if(a.kind==='npc'&&a.e.encRole==='trader'&&!a.e.dead)return{kind:'enc_trade',e:a.e};
+  if(a.kind==='ent'&&a.e.t==='enc_trunk'){if(a.e.looted)return null;try{if(typeof lpIsLocked==='function'&&lpIsLocked(a.e))return null}catch(e){}return{kind:'enc_trunk',e:a.e}}
+  if(a.kind==='enc_trial'){const i=ENC_TRIALS.indexOf(a.e);if(i>=0)return{kind:'enc_trial_'+i,e:a.e}}return null});
+INTERACT_DO.enc_trade=t=>encTradeOpen(t.e);INTERACT_DO.enc_trunk=t=>encTrunkLoot(t.e);
+Object.assign(PROMPTS,{enc_trade:'Trade with the caravan',enc_trunk:'Search the trunk'});
+Object.assign(INFO,{enc_trade:{k:'Caravan',t:'Travelling trader',d:'Press E to trade. Caravans carry rarer goods than the camps and pay well for hides and parts.',rows:[['Prices','Better when the Dockers or the Drift trust you'],['Careful','Attack them and they will never trade with you']],g:'encounters'},
+  enc_trunk:{k:'Encounter',t:'Wreck trunk',d:'Press E to search it. Most are locked: pick the lock or smash it with a heavy weapon.',rows:[['Inside','Better than town loot, best behind hard locks']],g:'encounters'}});
+ENC_TRIALS.forEach((C,i)=>{INTERACT_DO['enc_trial_'+i]=()=>encTrialStart(i,false);PROMPTS['enc_trial_'+i]='Start time trial · '+C.n;
+  INFO['enc_trial_'+i]={k:'Time trial · '+C.area,t:C.n,d:'A rooftop run through glowing rings. Press E to start the countdown.',rows:[['Gold','under '+encFmt(encR05(C.bt*1.1))],['Silver','under '+encFmt(encR05(C.bt*1.38))],['Bronze','under '+encFmt(encR05(C.bt*1.8))]],g:'encounters'}});
+// the encounter's "infected / bandit / trader" look-at cards keep their own names
+onHook('status',o=>{if(!P||!ENC.tr.cur)return;o.push('<span style="color:#ffcf4a">TIME TRIAL</span>')});
+// UV beacons placed by night chases feed uvSources(): Night Stalkers really avoid them
+if(typeof uvSources==='function'){const _uv=uvSources;uvSources=function(){const out=_uv.apply(this,arguments);if(!S||!Array.isArray(out))return out;let any=false;for(const id in ENC.props)if(ENC.props[id].uv){any=true;break}if(!any)return out;
+  if(ENC.uvT===S.time&&ENC.uvOut)return ENC.uvOut;ENC.uvT=S.time;const o=ENC.uvOut||(ENC.uvOut=[]);o.length=0;for(const u of out)o.push(u);for(const id in ENC.props){const u=ENC.props[id].uv;if(u)o.push({x:u.x,y:u.y,z:u.z,dx:0,dy:0,dz:0,range:9,cos:0})}return o}}
+
+/* ---- maps ---- */
+onHook('minimap',(m,s)=>{if(!P||!S)return;try{const V=encViews();for(const v of V){if(v[5]!==0||!v[4])continue;const T=ENC_T[v[1]];if(!T)continue;m.fillStyle=T.col;m.beginPath();m.arc(v[15]*s,v[16]*s,Math.max(2.2,3*s*(170/WS)>2?3:2.6),0,7);m.fill()}
+  m.fillStyle='#ffcf4a';for(const C of ENC_TRIALS){if(!C.ok||!C.st)continue;if(dist2(C.st.x,C.st.z,P.x,P.z)>260)continue;m.fillRect(C.st.x*s-2,C.st.z*s-2,4,4)}
+  const els=encHost()?ENC_EL.map(E=>{const s2=ENC.el[E.id];return s2&&s2.st==='alive'?[E,encElEnt(s2)]:null}).filter(Boolean):Object.keys(ENC.cEl||{}).map(id=>[ENC_EL[ENC_ELI[id]],ENC.cEl[id]]);
+  for(const [E,t] of els){if(!t||!E||dist2(t.x,t.z,P.x,P.z)>110||!ENC.me.f['el_'+E.id])continue;m.fillStyle=E.col;m.save();m.translate(t.x*s,t.z*s);m.rotate(Math.PI/4);m.fillRect(-3,-3,6,6);m.restore()}}catch(e){}});
+onHook('bigmap',(g,s)=>{try{g.font='bold 11px Roboto Condensed,Arial';g.textAlign='left';for(const C of ENC_TRIALS){if(!C.ok||!C.st)continue;const x=C.st.x*s,y=C.st.z*s;g.fillStyle='#ffcf4a';g.fillRect(x-3,y-3,6,6);g.strokeStyle='#000';g.strokeRect(x-3,y-3,6,6);
+    const me=ENC.me.tr[C.id];g.fillStyle='#f4efe4';g.fillText(C.n+(me&&me.m?' · '+ENC_MEDAL[me.m].toLowerCase():''),x+6,y+4)}
+  for(const E of ENC_EL){if(!ENC.me.f['el_'+E.id])continue;const H=encElHome(E);g.strokeStyle=E.col;g.setLineDash&&g.setLineDash([4,4]);g.beginPath();g.arc(H.x*s,H.z*s,Math.max(8,H.r*s),0,7);g.stroke();g.setLineDash&&g.setLineDash([]);g.fillStyle=E.col;g.fillText(E.n,H.x*s+4,H.z*s-4)}}catch(e){}});
+
+/* ---- network ---- */
+function encPack(){return{k:'enc_s',L:ENC.list.map(encView),el:ENC_EL.map(E=>{const s=ENC.el[E.id];return s?[s.st==='alive'?1:s.st==='dead'?2:0,Math.round(s.t||0),s.k|0]:[0,0,0]}),lb:ENC.lb}}
+function encNetTick(dt){ENC.stT-=dt;if(ENC.dirty){ENC.dirty=false;encSyncProps();ENC.mkT=0;ENC.trk='~';if(NET.role==='host'&&ENC.stT>.4)ENC.stT=.4}if(NET.role==='host'&&ENC.stT<=0){ENC.stT=2;netBroadcast(encPack())}}
+function encClientTick(dt){if(!ENC.cst&&S.time>ENC.reqT){ENC.reqT=S.time+4;hostSend({k:'enc_req'})}}
+RELAY.add('enc_tr');
+onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.slice(0,4)!=='enc_'||!S)return;const host=NET.role==='host';
+  try{switch(m.k){
+   case 'enc_s':if(!host){const lb=JSON.stringify(m.lb||{});ENC.cst=m;encSyncProps();ENC.mkT=0;ENC.trk='~';if(lb!==ENC.lbS){ENC.lbS=lb;encLabelsRefresh()}}break;
+   case 'enc_req':if(host&&m.from)sendTo(m.from,encPack());break;
+   case 'enc_ban':if(!host){if(m.b)encBanner(m.b);if(m.toast)encToast(m.toast,m.c)}break;
+   case 'enc_rw':if(!host&&m.rw)encAwardLocal(m.rw);break;
+   case 'enc_fx':if(!host)encFxLocal(m);break;
+   case 'enc_act':if(host)encAct(m);break;
+   case 'enc_tr':if(m.from!==NET.myId)encTrialRecord(m,false);break}}catch(e){encErr('net '+m.k,e)}});
+// elites ride along in the snapshot so clients dress the right infected and see the captain's health
+onHook('snapshot',m=>{if(!S)return;const ee=[];for(const E of ENC_EL){const s=ENC.el[E.id];if(!s||s.st!=='alive')continue;if(s.zb&&!s.zb.dead&&!s.zb.rm)ee.push([s.zb.n,ENC_ELI[E.id]]);
+  else if(s.npc&&!s.npc.dead)ee.push([s.npc.id,ENC_ELI[E.id],Math.round(s.npc.hp/E.hp*100),Math.round((s.npc.encShield||0)/(E.shield||1)*100)])}if(ee.length)m.ee=ee});
+onHook('applySnap',m=>{if(!m||!S)return;const C={};if(Array.isArray(m.ee))for(const r of m.ee){const E=ENC_EL[r[1]];if(!E)continue;
+    if(typeof r[0]==='number'){const zb=typeof ZMS!=='undefined'?ZMS.byId.get(r[0]):null;if(zb&&!zb.dead){if(zb.encDeco!==E.id)encDecorate(zb,E);zb.maxHp=E.hp;C[E.id]=zb}}
+    else{const n=npcs.find(q=>q.id===r[0]);if(n){n.encEl=E.id;n.encHpP=r[2];n.encShP=r[3];if(r[3]<=0&&n.m&&n.m.shield&&n.m.shield.parent)n.m.shield.parent.remove(n.m.shield);C[E.id]=n}}}ENC.cEl=C});
+
+/* ---- saves ---- */
+onHook('saveState',w=>{try{w.ext=w.ext||{};const el={};for(const E of ENC_EL){const s=ENC.el[E.id];if(s)el[E.id]={t:s.st==='dead'?Math.round(s.t):0,k:s.k|0}}
+  w.ext.encounters={v:1,next:Math.round(ENC.next||0),hist:ENC.hist.slice(0,30),n:Object.assign({},ENC.n),el,lb:Object.assign({},ENC.lb)}}catch(e){encErr('save',e)}});
+onHook('loadState',w=>{try{const d=w&&w.ext&&w.ext.encounters;if(!d||!encHost())return;if(d.next>0)ENC.next=Math.max(+d.next,S.time+60);if(Array.isArray(d.hist))ENC.hist=d.hist.slice(0,30);if(d.n&&typeof d.n==='object')ENC.n=Object.assign({},d.n);
+  if(d.el&&typeof d.el==='object')for(const E of ENC_EL){const r=d.el[E.id],s=ENC.el[E.id];if(!r||!s)continue;s.k=r.k|0;if(r.t>S.time){s.st='dead';s.t=+r.t}}
+  if(d.lb&&typeof d.lb==='object')ENC.lb=Object.assign({},d.lb);encLabelsRefresh()}catch(e){encErr('load',e)}});
+onHook('saveChar',ch=>{try{ch.ext=ch.ext||{};ch.ext.encounters={v:1,n:ENC.me.n,tr:ENC.me.tr,el:ENC.me.el,f:ENC.me.f}}catch(e){}});
+onHook('loadChar',ch=>{try{const d=ch&&ch.ext&&ch.ext.encounters;if(!d)return;ENC.me={n:d.n||{},tr:d.tr||{},el:d.el||{},f:d.f||{}};encLabelsRefresh()}catch(e){encErr('loadChar',e)}});
+
+/* ---- lifecycle hooks ---- */
+onHook('newGame',()=>{for(const k of ENC.mk||[])try{hudMarkerRemove(k)}catch(e){}ENC.mk=[];ENC.mkC={};ENC.list=[];ENC.props={};ENC.next=0;ENC.dirT=2;ENC.stT=1;ENC.hist=[];ENC.n={};ENC.recent=[];ENC.cst=null;ENC.reqT=0;ENC.lb={};ENC.lbS='';
+  ENC.me={n:{},tr:{},el:{},f:{}};ENC.trade={};ENC.cEl={};ENC.boss='';ENC.trk='~';ENC.fx.pull=null;ENC.bombs=[];ENC.blasts=[];ENC.tr.cur=null;ENC.tr.vis=null;ENC.tr.val=0;ENC.tr.last=null;ENCFX.ok=false;ENCFX.tell=[];ENCFX.fires=[];ENCFX.bombs=[];ENCFX.flash=0;
+  ENC.el={};for(const E of ENC_EL)ENC.el[E.id]={st:'dormant',t:0,k:0,ab:{},sum:[]};try{encRarity()}catch(e){}
+  try{const U=encUI();U.boss.classList.add('hidden');U.trk.classList.add('hidden');U.tri.classList.add('hidden');encCd('',false)}catch(e){}});
+onHook('death',()=>{if(ENC.tr.cur)encTrialAbort('You died.')});
+onHook('kill',(t,src)=>{if(!t||!encHost())return;try{
+  if(t.encEl){const E=ENC_EL[ENC_ELI[t.encEl]];const s=E&&ENC.el[E.id];if(s&&s.st==='alive'&&(s.zb===t||s.npc===t))encElKilled(E,s,src)}
+  if(t.encS){const e=ENC.list.find(q=>q.id===t.encS);if(e&&e.ph==='on'&&(src==='player'||(src&&src.t==='rplayer'))){e.d.kills=(e.d.kills||0)+1;encDirty()}}}catch(e){encErr('kill',e)}});
+onHook('worldTick',dt=>{if(!S||!P)return;try{encDirector(dt)}catch(e){encErr('director',e)}try{encTickAll(dt);encLeaveTick(dt)}catch(e){encErr('tick',e)}try{encElitesTick(dt);encBombsTick()}catch(e){encErr('elites',e)}try{encNetTick(dt)}catch(e){encErr('net',e)}});
+onHook('clientTick',dt=>{if(!S||!P)return;try{encClientTick(dt)}catch(e){encErr('client',e)}});
+onHook('playerTick',dt=>{try{encTrialTick(dt);encPullTick(dt)}catch(e){encErr('player',e)}});
+onHook('anyTick',dt=>{if(!S||!P)return;if(!ENC.tr.val&&typeof built!=='undefined'&&built&&S.time>0){ENC.tr.val=1;try{encTrialsValidate()}catch(e){encErr('validate',e)}}try{encUITick(dt)}catch(e){encErr('ui',e)}});
+onHook('render',dt=>{if(!S||!P)return;try{encRender(dt)}catch(e){encErr('render',e)}});
+
+/* ---- Field Guide, controls reference ---- */
+try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='encounters'))GUIDE.push({id:'encounters',t:'Encounters, Elites & Trials',h:`<h2>Encounters, elites and rooftop trials</h2>
+<p>The coast does not wait for the story. Every few minutes something may happen <b>near you</b>: you will hear it first (a scream, a car alarm, a horn, hooves) and a grey <b>?</b> appears on your compass. Get close and the goal shows on the right of your screen.</p>
+<table><tr><td>Survivor in distress</td><td>Someone is trapped on a stalled van. Clear the infected before the roof gives way. Rescued survivors trust you and may join you.</td></tr>
+<tr><td>Trader caravan</td><td>Travelling traders with a pack horse. Press <b>E</b> on a trader to buy and sell. Raiders or the infected may hit them: defend them for a gift.</td></tr>
+<tr><td>Horde migration</td><td>A crowd of infected crossing the land. Keep clear, lure it away with noise (a firecracker) or thin it out.</td></tr>
+<tr><td>Ambush</td><td>Not everyone calling for help is in trouble. Bandits use bait.</td></tr>
+<tr><td>Abandoned wreck</td><td>A car with a locked trunk worth picking. Something may still be inside the car.</td></tr>
+<tr><td>Supply cache</td><td>Stand within 9 m of the beacon for 60 seconds while its time-lock opens. The noise brings waves.</td></tr>
+<tr><td>Stampede</td><td>A herd running from the infected. Bring down three before it scatters.</td></tr>
+<tr><td>Night chase</td><td>A Night Stalker pack hunts you. Reach the UV light marked on your compass.</td></tr></table>
+<p>Encounters never start during a Red Moon, a raid on your base or a story fight, and never inside a safe zone.</p>
+<h3>Named elites</h3><p>Seven named elites roam their own districts: <b>Grisholm</b> (Saltreach Yards), <b>the Pale Matron</b> (Ironvale, at night), <b>Captain Rusk Varga</b> (Linden Park), <b>Old Bellows</b> (Marrow Creek), <b>the Hollow Deacon</b> (Vellmarch), <b>Skitterjack</b> (Tinstack Hill) and <b>the Tidewife</b> (Brinewick). A health bar with the name appears when you fight one. Each has its own tricks, drops a one-of-a-kind <b>Legendary</b> weapon and comes back a few days after it dies.</p>
+<h3>Rooftop time trials</h3><p>Golden light beams on rooftops in Ironvale, Vellmarch, Tinstack Hill and Brinewick mark <b>time trials</b>. Look at the beacon and press <b>E</b>. Run through the rings in order; the next ring is gold and on your compass. Beat the bronze, silver and gold times for rewards. A blue ghost replays your best run. Press <b>]</b> to restart.</p>`})}catch(e){}
+try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)&&!H2_GROUPS.some(g=>g[0]==='Encounters'))H2_GROUPS.push(['Encounters','story',[['E','Start a time trial at its beacon · trade with a caravan'],[']','Restart the time trial']]])}catch(e){}
+if(typeof HXI!=='undefined'&&HXI&&!HXI.moon)HXI.moon={f:'M14 3a9 9 0 1 0 7 14A7 7 0 0 1 14 3z'};
+
+/* ---- test helpers (console) ---- */
+Object.assign(ENC,{
+  force(type,o){if(!encHost()||!ENC_T[type])return null;const pl=encPlayers().find(q=>q.me)||encPlayers()[0];if(!pl)return null;const e=encStart(type,pl,o);return e?{id:e.id,type,x:Math.round(e.x),z:Math.round(e.z),d:Math.round(dist2(e.x,e.z,P.x,P.z))}:null},
+  end(id,out){const e=ENC.list.find(q=>q.id===id)||ENC.list.find(q=>q.ph==='on');if(e)encEnd(e,out||'ok');return !!e},
+  elite(id,near){const E=ENC_EL[ENC_ELI[id]];if(!E||!encHost())return null;const s=ENC.el[E.id];if(s.st==='alive')encElDespawn(s);s.st='dormant';s.t=0;let at=null;
+    if(near){const pl=encPlayers()[0];for(let i=0;i<30&&!at;i++){const a=R(0,6.283),r=R(14,26);const x=P.x+Math.sin(a)*r,z=P.z+Math.cos(a)*r;if(encSpotOK(x,z,{far:false,r:1}))at={x,z}}}
+    const ok=encElSpawn(E,s,at);const t=encElEnt(s);return ok&&t?{id,x:Math.round(t.x),z:Math.round(t.z),hp:t.hp}:null},
+  trial(i,tele){return encTrialStart(i,tele!==false)},bot:encBot,trials:()=>ENC_TRIALS.map((C,i)=>({i,n:C.n,area:C.area,ok:C.ok,gold:C.g,silver:C.s,bronze:C.b,rings:C.rings?C.rings.length:0,start:C.st})),
+  state(){return{next:Math.round(ENC.next-S.time),blocked:encBlocked(),list:ENC.list.map(e=>({id:e.id,type:e.type,ph:e.ph,out:e.out,seen:e.seen,goal:e.goal,d:Math.round(dist2(e.mx!==undefined?e.mx:e.x,e.mz!==undefined?e.mz:e.z,P.x,P.z))})),
+    elites:ENC_EL.map(E=>{const s=ENC.el[E.id];return{id:E.id,st:s?s.st:'?',k:s?s.k:0}}),me:ENC.me,hist:ENC.hist.slice(0,5)}}});
+try{window.ENC=ENC}catch(e){}
+
 /* ================= SOCIAL: PINGS, EMOTES, TEAMMATES, DOWNED AND REVIVE, SHARED MARKERS AND CHAT ================= */
 // Wave-6 module "social" (co-op quality of life: relatedness and social play). Wraps and hooks only, no patches.
 // · Pings: tap middle mouse = contextual ping where you aim: an enemy (tracked, named: "Runner", red), loot or a container
