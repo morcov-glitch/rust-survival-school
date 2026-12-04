@@ -27502,6 +27502,677 @@ function stats(){let hi=0,lo=0;for(const it of RG.list){if(it.cur===it.e.lo)lo++
   return{ok:Object.assign({},st.ok),err:Object.assign({},st.err),rigs:RG.list.length,hi,lo,geos:RG.nGeo,geoMs:Math.round(RG.builtMs),lv:RG.lv,tier:st.tier,s:Object.assign({},st.s)}}
 return{st,set,get:()=>Object.assign({},st.s),stats,RG,U}})();
 
+/* ================= SOCIAL: PINGS, EMOTES, TEAMMATES, DOWNED AND REVIVE, SHARED MARKERS AND CHAT ================= */
+// Wave-6 module "social" (co-op quality of life: relatedness and social play). Wraps and hooks only, no patches.
+// · Pings: tap middle mouse = contextual ping where you aim: an enemy (tracked, named: "Runner", red), loot or a container
+//   ("Loot", yellow), a vehicle or a horse, else a place ("Go here"). Hold middle mouse = ping wheel: Go here · Danger ·
+//   Loot here · Need help · Defend · Regroup. Each ping plays a short synthesized cue and a callout line (speech synthesis,
+//   captioned through CAPTION.say when the options module is there). Pings show in the world (icon, label, distance, seen
+//   through walls, clamped to the screen edge), on the compass, minimap and big map (hudMarker); they expire after ~12 s and
+//   are rate-limited (4 per 5 s). Tap your own ping again to remove it. Right-click (or middle-click) the big map to ping a
+//   spot for 60 s; explore's map markers (EXP.markers, guarded) get a Share button in the map side panel. Solo: pings are
+//   personal markers, and your survivor companions react to Defend (guard the spot), Regroup and Need help (come to you).
+// · Emotes: hold , = emote wheel (Wave · Point · Thumbs up · Cheer · Follow me · Friendly · Dance · Sit); tap , = last emote.
+//   You see your own arms do it (hands module arms on the camera); teammates see your avatar rig do it (synced in 'st').
+//   "Friendly" raises your hands and says "friendly" to nearby strangers through the survivors talk API (SURVIVORS.say);
+//   "Follow me" also tells your companions to follow. Moving cancels Dance / Sit; attacking or getting hit cancels any emote.
+// · Teammates: DOM nameplates (name in the player's colour, health bar, DOWN timer, driving / riding, talking) scaled by
+//   distance, dimmed when a wall hides a near teammate, always readable when far (the 3D name sprite is hidden while they
+//   show). One colour per player on nameplates, compass, minimap ring, big map, pings and chat. A squad panel (name,
+//   health, status: downed / dead / driving / riding, distance). hud_f already draws teammates on the compass and minimap;
+//   this adds their colours there and turns downed teammates red with a pulsing minimap ring.
+// · Downed (co-op only): at 0 HP from damage you go down for 45 s instead of dying (25 s if you go down again within 90 s
+//   of a revive): crawl (~1.2 m/s, low camera), shoot a pistol if you carry one (it is selected for you), ping for help (a
+//   tracked "<name> is down" ping goes out automatically), hold E to give up. A teammate holds E for 4 s next to you to
+//   revive you (35 HP). The host is authoritative: it times and validates every revive (so_rv heartbeats → so_rvp progress
+//   → so_rvok). Bleeding out calls the normal die() (death screen, bases respawn picker, every 'death' hook). Human NPCs
+//   leave downed players alone and the infected cannot grab them, but their hits shorten the timer. Starving, freezing,
+//   radiation, poison and drowning still kill outright. Solo is unchanged, except that one of your survivor companions
+//   (if you have one within 80 m) can revive you once per in-game day: it walks over and picks you up (30 s timer).
+// · Chat polish: timestamps, a colour per player, a system-message style (joins, leaves, downs, revives, shared markers),
+//   NPC speech styled apart, and a chat log above the input while typing. Enter / V routing (survivors) is untouched.
+// Network: so_ping, so_unping (relayed by the host) · so_rv (client→host revive hold) · so_rvp, so_rvok (host→all) ·
+//   'st' gains soh (hp) sod (downed seconds left) sov (d = driving, r = riding) soe (emote "id.seq").
+// Public: window.SOCIAL (ping, pingAim, emote, downed, isDowned, peers, color, giveUp, cfg). Reports PROG.event('ping',
+//   'emote', 'downed', 'revived', 'revive'). Prefs (voice lines, nameplates) in localStorage 'ob_social'.
+const SO={n:0,hn:0,pings:new Map(),myT:[],rx:{},rlT:0,wheel:null,mmb:{down:false,t0:0},ek:{down:false,t0:0},lastEm:'wave',em:null,emSeq:0,
+  fp:null,vmHid:false,vmHidD:false,peers:{},down:null,lastUp:-999,eye:1.62,rev:null,hrev:{},compDay:-1,lastBy:'',sayT:0,voice:null,force:false,
+  el:{},built:false,v3:null,plates:{},pseen:{},sqKey:'',sqT:0,log:[],logOn:false,kfId:0,kfKey:'',kfNext:null,kfHold:false,kfDirty:0,errs:{},
+  colKey:'',cols:{},colT:0,pT:0,dShown:false,rShown:false,dKey:'',rKey:'',prevSel:undefined,mapM:[],ann:{},downPid:null};
+const SO_CFG={voice:true,plates:true};
+try{const o=JSON.parse(localStorage.getItem('ob_social')||'null');if(o&&typeof o==='object')for(const k in SO_CFG)if(typeof o[k]===typeof SO_CFG[k])SO_CFG[k]=o[k]}catch(e){}
+function soSaveCfg(){try{localStorage.setItem('ob_social',JSON.stringify(SO_CFG))}catch(e){}}
+const SO_REV_T=4,SO_DOWN_T=45,SO_DOWN_T2=25,SO_COMP_T=30,SO_PING_N=4,SO_PING_W=5;
+
+/* ---------- helpers ---------- */
+const soMe=()=>NET.myId||'me';
+const soEsc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function soErr(k,e){if(SO.errs[k])return;SO.errs[k]=1;try{console.warn('[social] '+k,e)}catch(_){}}
+function soCoop(){if(!NET.role)return false;for(const id in avatars)if(avatars[id])return true;return false}
+function soName(id){if(!id||id===soMe())return NET.role?(NET.name||'You'):'You';return (NET.names&&NET.names[id])||'Friend'}
+function soHash(s){let h=2166136261;s=String(s);for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+const SO_PAL=['#5fd8ff','#ffb347','#c79cff','#7ee07a','#ff7aa8','#ffe066','#5ee0c8','#ff8a5c'];
+// one colour per player: hashed, then de-duplicated in sorted-id order (the same on every machine that knows the same players)
+function soColUpd(){const ids=[soMe()];for(const k in avatars)ids.push(k);ids.sort();const key=ids.join('|');if(key===SO.colKey)return;SO.colKey=key;SO.cols={};
+  const used=new Set();for(const k of ids){let i=soHash(k)%SO_PAL.length;for(let j=0;j<SO_PAL.length&&used.has(i);j++)i=(i+1)%SO_PAL.length;used.add(i);SO.cols[k]=SO_PAL[i]}}
+function soColor(id){id=id||soMe();return SO.cols[id]||SO_PAL[soHash(id)%SO_PAL.length]}
+function soIdByName(nm){nm=String(nm||'');if(nm===NET.name||nm==='You')return soMe();if(NET.names)for(const k in NET.names)if(NET.names[k]===nm)return k;return 'n:'+nm}
+function soDist(d){return d<1000?Math.round(d)+' m':(d/1000).toFixed(1)+' km'}
+function soClock(ts){if(!ts)return'';const d=new Date(ts);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')}
+function soTyping(e){const t=e&&e.target;if(!t)return false;const n=(t.tagName||'').toUpperCase();return n==='INPUT'||n==='TEXTAREA'||n==='SELECT'||!!t.isContentEditable}
+function soPhoto(){try{return typeof PHM!=='undefined'&&!!PHM&&!!PHM.on}catch(e){return false}}
+function soInputOK(){return !!(S&&P&&inGame()&&S.active&&!anyOpen()&&P.alive&&!soPhoto())}
+function soPistol(id){const it=id&&ITEMS[id];if(!it||!it.ranged||it.ranged.xbow||id==='bow')return false;if(id==='revolver'||it.ranged.ammo==='pistol_ammo')return true;return /pistol|revolver|handgun/i.test(id+' '+(it.n||''))}
+function soVehState(){try{if(typeof HRSR!=='undefined'&&HRSR)return'r';if(typeof AS!=='undefined'&&AS&&AS.pax)return'r';if(P&&P.vehicle)return'd'}catch(e){}return''}
+function soProg(type,data){try{if(typeof PROG!=='undefined'&&PROG&&typeof PROG.event==='function')PROG.event(type,data||{})}catch(e){}}
+function soToast(txt,kind){try{if(typeof hudToast==='function'){hudToast(txt,kind||'info');return}}catch(e){}try{feedMsg(txt)}catch(e){}}
+function soSpeaking(id){try{return typeof VC!=='undefined'&&!!VC&&!!VC.calls&&!!VC.calls[id]&&!!VC.calls[id].speaking}catch(e){return false}}
+function soHostSide(){return NET.role!=='client'}
+function soFromHost(m){return !!(NET.host&&m&&m.from===NET.host.peer)}
+const soNow=()=>performance.now()/1000;
+
+/* ---------- sounds (synthesized with the core helpers; no samples) ---------- */
+const SO_SFX={
+  so_ping:(t,d)=>{tn(t,'sine',1320,1320,.32,.004,.11,d);tn(t+.075,'sine',1760,1760,.28,.004,.17,d)},
+  so_danger:(t,d)=>{tn(t,'square',880,880,.16,.003,.09,bp(d,1500,2));tn(t+.12,'square',660,660,.16,.003,.13,bp(d,1200,2))},
+  so_loot:(t,d)=>{tn(t,'triangle',1568,1568,.3,.003,.1,d);tn(t+.065,'triangle',2093,2093,.26,.003,.2,d)},
+  so_help:(t,d)=>{for(let i=0;i<3;i++)tn(t+i*.13,'sawtooth',760,700,.11,.004,.09,bp(d,1100,3))},
+  so_defend:(t,d)=>{tn(t,'triangle',523,523,.3,.004,.14,d);tn(t+.1,'triangle',784,784,.3,.004,.22,d)},
+  so_regroup:(t,d)=>{tn(t,'sine',988,988,.28,.004,.1,d);tn(t+.09,'sine',784,784,.28,.004,.1,d);tn(t+.18,'sine',988,988,.28,.004,.16,d)},
+  so_wheel:(t,d)=>{tn(t,'sine',2400,2200,.07,.001,.03,d)},
+  so_emote:(t,d)=>{nz(t,.12,'bandpass',900,1.2,.12,.02,.1,d)},
+  so_down:(t,d)=>{tn(t,'sawtooth',220,105,.32,.01,.65,bp(d,600,1.2));nz(t,.45,'lowpass',500,.7,.35,.01,.42,d)},
+  so_heart:(t,d)=>{tn(t,'sine',64,40,.85,.005,.13,d);tn(t+.21,'sine',58,38,.55,.005,.16,d)},
+  so_revive:(t,d)=>{tn(t,'sine',523,523,.28,.01,.18,d);tn(t+.12,'sine',659,659,.28,.01,.18,d);tn(t+.24,'sine',784,784,.32,.01,.38,d)},
+  so_alarm:(t,d)=>{for(let i=0;i<2;i++){tn(t+i*.22,'square',988,988,.11,.003,.1,bp(d,1500,2));tn(t+i*.22+.1,'square',740,740,.11,.003,.1,bp(d,1200,2))}}};
+{const _soSfx=sfx;sfx=function(type,vol,pos){const f=typeof type==='string'&&type.charCodeAt(0)===115&&type.charCodeAt(1)===111&&type.charCodeAt(2)===95?SO_SFX[type]:null;
+  if(!f)return _soSfx.apply(this,arguments);if(muted||!ac())return;try{if(AC.state==='suspended')AC.resume();f(AC.currentTime+.005,bus(pos,vol===undefined?1:vol,.04))}catch(e){}}}
+// callout lines: speech synthesis (one voice, pitch per player), captions through the options module when present
+function soVoicePick(){if(SO.voice!==null)return SO.voice||null;try{const L=window.speechSynthesis.getVoices()||[];if(!L.length)return null;
+    const en=L.filter(v=>/^en/i.test(v.lang||''));SO.voice=en.find(v=>/natural|neural|google|online/i.test(v.name||''))||en[0]||L[0]||false}catch(e){SO.voice=false}return SO.voice||null}
+function soSay(text,pid,x,z){try{if(typeof CAPTION!=='undefined'&&CAPTION&&typeof CAPTION.say==='function'){let dir;if(P&&isFinite(x)&&pid!==soMe())dir=Math.atan2(x-P.x,z-P.z);CAPTION.say(soName(pid),text,{kind:'speech',dir})}}catch(e){}
+  if(!SO_CFG.voice||muted)return;try{const ss=window.speechSynthesis;if(!ss||typeof SpeechSynthesisUtterance!=='function')return;const now=performance.now();if(now-SO.sayT<1100||ss.pending)return;SO.sayT=now;
+    const u=new SpeechSynthesisUtterance(text);u.rate=1.12;u.pitch=.8+(soHash(pid)%45)/100;u.volume=pid===soMe()?.5:.7;const v=soVoicePick();if(v)u.voice=v;ss.speak(u)}catch(e){}}
+
+/* ---------- icons (24×24, currentColor) — also registered in the HUD icon table for compass / minimap markers ---------- */
+const SO_IC={
+  so_go:{f:'M12 1.8a7.2 7.2 0 0 0-7.2 7.2c0 5.3 7.2 13.2 7.2 13.2s7.2-7.9 7.2-13.2A7.2 7.2 0 0 0 12 1.8zm0 4.3a2.9 2.9 0 1 1 0 5.8 2.9 2.9 0 0 1 0-5.8z'},
+  so_danger:{f:'M12 1.8 .8 21.5h22.4zm-1.35 6.4h2.7l-.45 6.9h-1.8zm1.35 8.4a1.55 1.55 0 1 1 0 3.1 1.55 1.55 0 0 1 0-3.1z'},
+  so_enemy:{f:'M12 9.4a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2z',s:'M12 4.2a7.8 7.8 0 1 0 0 15.6 7.8 7.8 0 0 0 0-15.6zM12 .8v4.6M12 18.6v4.6M.8 12h4.6M18.6 12h4.6',w:2.1},
+  so_loot:{f:'M12 2.2 2.6 6.9v10.2l9.4 4.7 9.4-4.7V6.9zm0 2.3 6.7 3.3L12 11.2 5.3 7.8zM4.6 9.4l6.4 3.2v6.6l-6.4-3.2zm14.8 0v6.6L13 19.2v-6.6z'},
+  so_help:{f:'M12 1.8a10.2 10.2 0 1 1 0 20.4 10.2 10.2 0 0 1 0-20.4zm-1.7 4.7v4h-4v3.4h4v4h3.4v-4h4v-3.4h-4v-4z'},
+  so_defend:{f:'M12 1.6 3.4 4.9v6.3c0 5.4 3.7 9.8 8.6 11.2 4.9-1.4 8.6-5.8 8.6-11.2V4.9zm0 3.1 5.6 2.2v4.3c0 3.7-2.4 6.9-5.6 8.1z'},
+  so_regroup:{f:'M12 8.6a3.4 3.4 0 1 1 0 6.8 3.4 3.4 0 0 1 0-6.8z',s:'M2.5 2.5l5 5M7.5 3.5v4h-4M21.5 2.5l-5 5M16.5 3.5v4h4M2.5 21.5l5-5M7.5 20.5v-4h-4M21.5 21.5l-5-5M16.5 20.5v-4h4',w:1.9},
+  so_veh:{f:'M4.6 10.6 6.8 5h10.4l2.2 5.6h1.4v6.6h-1.6v2.2h-3v-2.2H7.8v2.2h-3v-2.2H3.2v-6.6zm3.6-3.4-1.3 3.4h10.2l-1.3-3.4zM7 12.6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zm10 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z'},
+  so_down:{f:'M12 1.8a10.2 10.2 0 1 1 0 20.4 10.2 10.2 0 0 1 0-20.4zm-1.7 4.7v4h-4v3.4h4v4h3.4v-4h4v-3.4h-4v-4z'},
+  so_spk:{f:'M2.8 8.8h4.4l5.4-4.6v15.6l-5.4-4.6H2.8z',s:'M15.6 8.6a4.8 4.8 0 0 1 0 6.8M18.6 5.6a9 9 0 0 1 0 12.8',w:2},
+  em_wave:{f:'M8.2 21.6c-2.7-1-4.4-3.6-4.4-6.5V9.6a1.5 1.5 0 0 1 3 0v3.6h.7V4.6a1.5 1.5 0 0 1 3 0v7.6h.7V3.4a1.5 1.5 0 0 1 3 0v8.8h.7V5.2a1.5 1.5 0 0 1 3 0v10.1c0 3.6-2.5 6.5-6 6.5z'},
+  em_point:{f:'M2.5 10.3h11.7V5.6l7.8 6.4-7.8 6.4v-4.7H2.5z'},
+  em_thumbs:{f:'M2.4 10h4.2v11.2H2.4zm6.2 11.2V10.1l4.8-7.4c.5-.8 1.7-.9 2.3-.2.4.4.5 1 .3 1.6L14.6 9h5.9c1.2 0 2 1 1.8 2.1l-1.6 8.3c-.2 1-1.1 1.8-2.1 1.8z'},
+  em_cheer:{f:'M12 1.6l2.7 6.4 6.9.6-5.2 4.6 1.6 6.8L12 16.4 6 20l1.6-6.8-5.2-4.6 6.9-.6z'},
+  em_follow:{s:'M3.5 5.5l6.5 6.5-6.5 6.5M12 5.5l6.5 6.5-6.5 6.5',w:2.6},
+  em_friendly:{f:'M5.6 3.6a1.5 1.5 0 0 1 3 0v7.2h.8V2.6a1.5 1.5 0 0 1 3 0v8.2h.8V3.8a1.5 1.5 0 0 1 3 0v7.4h.8V7a1.5 1.5 0 0 1 3 0v6.6c0 4.6-3.2 8.4-7.3 8.4-3.4 0-6.1-2.7-6.1-6.2z'},
+  em_dance:{f:'M9 18.6a3 3 0 1 1-2-2.8V4.2l12.2-2.1v13.6a3 3 0 1 1-2-2.8V6.6L9 8z'},
+  em_sit:{f:'M5 2.6h3v8.2h9.2a2 2 0 0 1 2 2V14H8v7.4H5zm10.6 13.2h3v5.6h-3z'}};
+try{if(typeof HXI!=='undefined'&&HXI)for(const k in SO_IC)if(!HXI[k])HXI[k]=SO_IC[k]}catch(e){}
+function soSvg(n){const d=SO_IC[n]||(typeof HXI!=='undefined'&&HXI&&HXI[n]);if(!d)return'';return `<svg viewBox="0 0 24 24" aria-hidden="true">${d.f?`<path d="${d.f}" fill="currentColor" fill-rule="evenodd"/>`:''}${d.s?`<path d="${d.s}" fill="none" stroke="currentColor" stroke-width="${d.w||2}" stroke-linecap="round" stroke-linejoin="round"/>`:''}</svg>`}
+
+/* ---------- ping types ---------- */
+const SO_PT={
+  go:{n:'Go here',c:'#6fd0ff',ic:'so_go',snd:'so_ping',vo:["Let's go here.",'Head over here.','Going here.']},
+  danger:{n:'Danger',c:'#ff5a46',ic:'so_danger',snd:'so_danger',vo:['Danger here!','Careful, danger!','Watch this spot!']},
+  enemy:{n:'Enemy',c:'#ff4433',ic:'so_enemy',snd:'so_danger',vo:['Enemy!','Hostile here!','Enemy spotted!']},
+  loot:{n:'Loot here',c:'#ffd24a',ic:'so_loot',snd:'so_loot',vo:['Loot here.','Supplies over here.','Got loot here.']},
+  help:{n:'Need help',c:'#ff9a3a',ic:'so_help',snd:'so_help',vo:['I need help!','Help me out here!','Need a hand!']},
+  defend:{n:'Defend',c:'#7ee07a',ic:'so_defend',snd:'so_defend',vo:['Defend this spot!','Hold here!','Defend here!']},
+  regroup:{n:'Regroup',c:'#c79cff',ic:'so_regroup',snd:'so_regroup',vo:['Regroup on me!','On me!','Regroup here!']},
+  veh:{n:'Vehicle',c:'#8ff0d8',ic:'so_veh',snd:'so_ping',vo:['Ride over here.','Vehicle here.']},
+  wp:{n:'Go here',c:'#4fd1ff',ic:'so_go',snd:'so_ping',vo:['Meet me here.','Marked a spot on the map.']},
+  mk:{n:'Marker',c:'#4fd1ff',ic:'so_go',snd:'so_ping',vo:['Check the map, I marked a spot.','Shared a marker.']},
+  down:{n:'Down',c:'#ff3a3a',ic:'so_down',snd:'so_alarm',vo:["I'm down!","Help, I'm down!"]}};
+const SO_WHEEL_P=['go','danger','loot','help','defend','regroup'];
+const SO_HY={z:2.15,n:2.15,p:1.05,v:2.3,a:1.9};
+
+function soPingTTL(ty,o){return o&&+o.ttl>0?clamp(+o.ttl,2,180):ty==='wp'?60:ty==='mk'?120:ty==='down'?SO_DOWN_T:12}
+function soRate(){const now=performance.now();SO.myT=SO.myT.filter(t=>now-t<SO_PING_W*1000);if(SO.myT.length>=SO_PING_N)return false;SO.myT.push(now);return true}
+function soPing(ty,o){o=o||{};if(!S||!P||!SO_PT[ty])return null;
+  if(!o.force&&!soRate()){if(performance.now()-SO.rlT>1500){SO.rlT=performance.now();feedMsg('Too many pings: wait a moment')}return null}
+  const x=+o.x,z=+o.z;if(!isFinite(x)||!isFinite(z))return null;let y=+o.y;if(!isFinite(y))y=groundH(x,z);
+  const pid=soMe()+':'+(++SO.n),lb=String(o.lb||SO_PT[ty].n).slice(0,40);
+  const m={k:'so_ping',pid,ty,x:+x.toFixed(1),y:+y.toFixed(1),z:+z.toFixed(1),lb,tk:o.tk||'',ti:o.ti===undefined||o.ti===null?'':String(o.ti),ttl:soPingTTL(ty,o)};
+  soAddPing(m,soMe(),true);if(NET.role)netSend(m);
+  if(ty!=='down')soProg('ping',{type:ty,label:lb});
+  if(soHostSide())soCompReact(ty,x,z,soMe());
+  return pid}
+function soAddPing(m,from,local){const T=SO_PT[m.ty];if(!T)return;
+  let mine=0,oldest=null;for(const p of [...SO.pings.values()]){if(p.from!==from)continue;if(p.ty===m.ty&&(m.ty==='go'||m.ty==='defend'||m.ty==='regroup'||m.ty==='wp'||m.ty==='down')){soDropPing(p.pid);continue}mine++;if(!oldest)oldest=p}
+  if(mine>=5&&oldest)soDropPing(oldest.pid);
+  const p={pid:m.pid,from,ty:m.ty,x:+m.x,y:+m.y,z:+m.z,lb:m.lb,tk:m.tk||'',ti:m.ti===undefined?'':String(m.ti),ttl:+m.ttl||12,t0:soNow(),tgt:null,el:null,lbE:null,dsE:null,
+    hk:'so'+(++SO.hn),mx:NaN,mz:NaN,fT:0,gone:false,k1:'',k2:'',edge:null,op:-1};
+  SO.pings.set(p.pid,p);soPingTarget(p,true);soHudMark(p);
+  if(!(m.ty==='down'&&from===soMe())){const d=P?Math.hypot(p.x-P.x,p.z-P.z):0;sfx(T.snd,local?.42:.6);
+    if(local||d<600)soSay(pick(T.vo),from,p.x,p.z)}}
+function soDropPing(pid){const p=SO.pings.get(pid);if(!p)return;SO.pings.delete(pid);try{if(p.el&&p.el.parentNode)p.el.parentNode.removeChild(p.el)}catch(e){}try{if(typeof hudMarkerRemove==='function')hudMarkerRemove(p.hk)}catch(e){}}
+function soCancelPing(pid){const p=SO.pings.get(pid);if(!p)return;soDropPing(pid);if(NET.role&&p.from===soMe())netSend({k:'so_unping',pid});sfx('so_wheel',.4)}
+function soSelfPing(p){return p.from===soMe()&&(p.ty==='down'||(p.tk==='p'&&p.ti===soMe()))}
+function soPLabel(p,sep){return (p.from!==soMe()&&p.ty!=='down'?soName(p.from)+sep:'')+p.lb}
+function soHudMark(p){if(soSelfPing(p))return;if(typeof hudMarker!=='function')return;if(Math.abs(p.x-p.mx)<1.5&&Math.abs(p.z-p.mz)<1.5)return;p.mx=p.x;p.mz=p.z;
+  const T=SO_PT[p.ty];try{hudMarker(p.hk,{x:p.x,z:p.z,label:soPLabel(p,': '),color:T.c,icon:T.ic})}catch(e){}}
+function soFindT(tk,ti){if(!tk||ti==='')return null;try{
+  if(tk==='z'){if(typeof zombies==='undefined')return null;for(const z of zombies)if(z&&z.id===ti&&!z.rm)return z;return null}
+  if(tk==='n'){for(const n of npcs)if(n&&String(n.id)===ti)return n;return null}
+  if(tk==='a'){for(const a of animals)if(a&&String(a.id)===ti)return a;return null}
+  if(tk==='v'){if(typeof vehicles==='undefined')return null;for(const v of vehicles)if(v&&String(v.id)===ti)return v;return null}
+  if(tk==='p')return ti===soMe()?P:(avatars[ti]&&avatars[ti].init?avatars[ti]:null)}catch(e){}return null}
+function soPingTarget(p,first){if(!p.tk||p.gone)return;let t=p.tgt;if(!t||t.rm||(p.tk!=='p'&&p.tk!=='v'&&t.dead)||(p.tk==='p'&&t!==P&&avatars[p.ti]!==t)){t=soFindT(p.tk,p.ti);p.tgt=t}
+  if(!t||t.dead&&p.tk!=='v'){if(!first){p.gone=true;p.tgt=null;p.ttl=Math.min(p.ttl,soNow()-p.t0+2.5)}return}
+  if(isFinite(t.x)&&isFinite(t.z)){p.x=t.x;p.z=t.z;p.y=isFinite(t.y)?t.y:p.y}}
+function soPingTick(){const now=soNow();for(const p of [...SO.pings.values()]){if(now-p.t0>p.ttl){soDropPing(p.pid);continue}if(p.tk){soPingTarget(p,false);soHudMark(p)}}}
+
+/* ---------- what is under the crosshair → a ping ---------- */
+const SO_AGGRO={wolf:1,boar:1,bear:1};
+function soLbl(t){try{if(INFO[t]&&INFO[t].t)return INFO[t].t}catch(e){}t=String(t||'');return t.charAt(0).toUpperCase()+t.slice(1).replace(/_/g,' ')}
+function soVehName(v){const k=v&&v.kind;return({car:'Car',bike:'Motorbike',pickup:'Pickup',heli:'Minicopter',mini:'Minicopter',minicopter:'Minicopter',rowboat:'Rowboat',boat:'Motorboat',rhib:'Motorboat',raft:'Raft'})[k]||(v&&v.K&&v.K.n)||'Vehicle'}
+function soAssistEnemy(o,d,maxT){let best=null,bs=1e9;const lim0=Math.min(maxT+4,170);
+  const cand=(e,kind,y,h)=>{const dx=e.x-o.x,dy=y+h-o.y,dz=e.z-o.z,t=dx*d.x+dy*d.y+dz*d.z;if(t<1.5||t>lim0)return;const off=Math.hypot(dx-d.x*t,dy-d.y*t,dz-d.z*t),lim=Math.max(.9,t*.045);if(off>lim)return;
+    const sc=off/lim+t*.002;if(sc>=bs)return;if(!los(o.x,o.y,o.z,e.x,y+h,e.z))return;bs=sc;best={kind,e,t}};
+  try{if(typeof zombies!=='undefined')for(const z of zombies)if(z&&!z.dead&&!z.rm&&!z.gibHidden&&isFinite(z.x))cand(z,'z',z.y||0,1.25)}catch(e){}
+  for(const n of npcs)if(n&&!n.dead&&!(n.sv&&n.friendly&&!n.sv.revealed))cand(n,'npc',n.y,1.25);
+  for(const a of animals)if(a&&!a.dead&&SO_AGGRO[a.t])cand(a,'animal',a.y,.6);
+  return best}
+function soClassify(a){const k=a.kind,e=a.e,pt=a.point;const at=(ty,lb,ex)=>Object.assign({ty,lb,x:pt?pt.x:P.x,y:pt?pt.y:P.y,z:pt?pt.z:P.z},ex||{});
+  const on=(ty,lb,ex)=>Object.assign({ty,lb,x:e.x,y:isFinite(e.y)?e.y:groundH(e.x,e.z),z:e.z},ex||{});
+  if(k==='z'&&e&&!e.dead)return on('enemy',(typeof ZKINDS!=='undefined'&&ZKINDS[e.kind]&&ZKINDS[e.kind].n)||'Infected',{tk:'z',ti:e.id});
+  if(k==='zbody'&&e)return Object.assign(on('loot',e.searched?'Searched body':'Body'),{x:isFinite(e.cx)?e.cx:e.x,z:isFinite(e.cz)?e.cz:e.z});
+  if(k==='npc'&&e){if(e.sv&&e.friendly&&!e.sv.revealed)return on('go',(e.sv.met||e.sv.owner)&&e.sv.pf?e.sv.pf.first:'Survivor',{tk:'n',ti:e.id});return on('enemy',String(e.name||'Hostile').slice(0,24),{tk:'n',ti:e.id})}
+  if(k==='animal'&&e){if(e.t==='horse')return on('veh','Horse',{tk:'a',ti:e.id});if(SO_AGGRO[e.t]||e.state==='attack')return on('enemy',soLbl(e.t),{tk:'a',ti:e.id});return on('loot',soLbl(e.t),{tk:'a',ti:e.id})}
+  if(k==='corpse'&&e)return on('loot','Carcass');
+  if(k==='vehicle'&&e)return on('veh',soVehName(e),{tk:'v',ti:e.id});
+  if(k==='lootbag'&&e)return on('loot','Backpack');
+  if(k==='bag'&&e)return on('go',e.name||'Sleeping bag');
+  if(k==='ent'&&e){const t=e.t;if(typeof CT!=='undefined'&&CT&&CT[t])return on('loot',(CT[t].n||'Container')+(e.searched?' (searched)':''));
+    if(t==='crate'||t==='barrel'||t==='airdrop'||t==='crashcrate'||t==='mooncache')return on('loot',t==='airdrop'?'Supply drop':soLbl(t));
+    if(t==='stone'||t==='metal'||t==='sulfur'||t==='hemp'||t==='mushroom'||t==='corn')return on('loot',soLbl(t))}
+  if(k==='dep'&&e){const t=e.type;if(t==='box'||t==='large_box'||t==='tc'||t==='furnace')return on('loot',soLbl(t));return at('go',soLbl(t))}
+  if(pt)return at('go','Go here');return null}
+function soAimPing(){if(!S||!P)return null;let a=null;try{a=aim(240)}catch(e){a=null}let o,d;if(a&&a.o){o=a.o;d=a.d}else{const r=aimRay();o=r.o;d=r.d}
+  const hit=a&&a.kind?a:null;const tgtKinds={z:1,npc:1,animal:1,vehicle:1};
+  const en=soAssistEnemy(o,d,hit?hit.t:240);
+  if(en&&(!hit||!tgtKinds[hit.kind]||en.t<hit.t-.5))return soClassify({kind:en.kind,e:en.e,t:en.t,point:null});
+  if(!hit)return null;return soClassify(hit)}
+function soQuickPing(){if(!S||!P)return;
+  try{const {o,d}=aimRay();for(const p of SO.pings.values()){if(p.from!==soMe()||soSelfPing(p))continue;const dx=p.x-o.x,dy=p.y+(SO_HY[p.tk]||.6)-o.y,dz=p.z-o.z,L=Math.hypot(dx,dy,dz)||1;
+    if((dx*d.x+dy*d.y+dz*d.z)/L>.9986){soCancelPing(p.pid);return}}}catch(e){}
+  const r=soAimPing();if(!r){feedMsg('Nothing to ping there');return}soPing(r.ty,r)}
+function soWheelPing(ty){if(!S||!P)return;const o={lb:SO_PT[ty].n};
+  if(ty==='help'||ty==='regroup'){o.x=P.x;o.y=P.y;o.z=P.z;o.tk='p';o.ti=soMe()}
+  else{const r=soAimPing();if(r){o.x=r.x;o.y=r.y;o.z=r.z;if(ty==='danger'&&r.ty==='enemy'){o.tk=r.tk;o.ti=r.ti;o.lb='Danger: '+r.lb}else if(ty==='loot'&&r.ty==='loot')o.lb=r.lb}
+    else{o.x=P.x-Math.sin(P.yaw)*10;o.z=P.z-Math.cos(P.yaw)*10;o.y=groundH(o.x,o.z)}}
+  soPing(ty,o)}
+// survivor companions (host / solo side): Defend = guard the spot, Regroup / Need help / Follow me = come along
+const SO_CL={defend:['Holding this spot.','Got it, I will guard it.','Defending here.'],regroup:['On my way.','Coming to you.','Right behind you.'],help:['Coming!','Hang on, I am coming!'],
+  revive:['Hold still, I have got you.','Up you get. Easy now.','I have got you. Breathe.'],reviving:['Hang on! I am coming!','Stay with me!']};
+function soComps(pid){const L=[];try{if(typeof suAll!=='function')return L;for(const n of suAll()){const s=n.sv;if(s&&s.owner===pid&&!s.downed&&!n.dead&&!s.revealed)L.push(n)}}catch(e){}return L}
+function soCompSay(n,key,pid){try{if(typeof suLine==='function')suLine(n,pick(SO_CL[key]),'calm',pid)}catch(e){}}
+function soCompReact(ty,x,z,pid){if(ty!=='defend'&&ty!=='regroup'&&ty!=='help'&&ty!=='follow')return;const L=soComps(pid);if(!L.length)return;
+  try{for(const n of L){const s=n.sv;if(ty==='defend'){s.order='guard';s.guardAt={x,z};s.pTgt=null;s.tgt=null}else{s.order='follow';s.tgt=null;s.waitAt=null}}
+    if(typeof SU!=='undefined'&&SU&&SU.flags)SU.flags.dirty=1;soCompSay(L[0],ty==='defend'?'defend':ty==='help'?'help':'regroup',pid)}catch(e){soErr('comp',e)}}
+
+/* ---------- emotes ---------- */
+const SO_EM={wave:{n:'Wave',d:2.4},point:{n:'Point',d:2.2},thumbs:{n:'Thumbs up',d:1.9},cheer:{n:'Cheer',d:2.6},follow:{n:'Follow me',d:2.3},
+  friendly:{n:'Friendly',d:3},dance:{n:'Dance',d:0,loop:1},sit:{n:'Sit',d:0,loop:1}};
+const SO_EML=['wave','point','thumbs','cheer','follow','friendly','dance','sit'];
+function soEmote(id){if(!SO_EM[id]||!S||!P||!P.alive||SO.down)return false;
+  try{if(typeof isDriving==='function'&&isDriving()){feedMsg('Not while driving or riding');return false}}catch(e){}
+  if(SO.em)soEmoteEnd('switch');SO.em={id,t:0,seq:(++SO.emSeq)%1000};SO.lastEm=id;sfx('so_emote',.5);
+  if(id==='friendly')soFriendly();else if(id==='follow'){try{if(soHostSide())soCompReact('follow',P.x,P.z,soMe());else soSurvSay('follow me')}catch(e){}}
+  soProg('emote',{id});return true}
+function soEmoteEnd(why){if(!SO.em)return;SO.em=null;soFpHide()}
+function soEmoteTick(dt){const E=SO.em;if(!E)return;E.t+=dt;const D=SO_EM[E.id];
+  if(D.loop){if(E.t>.3&&(keys.w||keys.a||keys.s||keys.d||keys[' ']))soEmoteEnd('move')}else if(E.t>=D.d)soEmoteEnd('done');
+  try{if(SO.em&&typeof isDriving==='function'&&isDriving())soEmoteEnd('drive')}catch(e){}}
+// "friendly" also counts as saying it to nearby people (survivors talk API); skipped when nobody is close, so no "nobody heard you"
+function soSurvSay(txt){try{if(typeof SURVIVORS==='undefined'||!SURVIVORS||typeof SURVIVORS.say!=='function')return false;let near=false;for(const n of npcs)if(n&&!n.dead&&dist2(n.x,n.z,P.x,P.z)<30){near=true;break}
+  if(!near)return false;return !!SURVIVORS.say(txt,'emote')}catch(e){soErr('survsay',e);return false}}
+function soFriendly(){soSurvSay('friendly friendly')}
+
+/* ---------- first-person emote arms (hands module arms on the camera; the viewmodel hides meanwhile) ---------- */
+// per emote and side: [hand pose, fill(t, o)] with o = [px,py,pz, rx,ry,rz, roll] for the arm pivot in camera space (Euler YXZ)
+const SO_HP={point:{f:[[.02,.05,.04],[.85,1.6,.55],[.85,1.55,.6],[.8,1.3,.75]],t:[.35,.6,.5],roll:[0,0,Math.PI/2],o:[0,-.0286,.044],w:[0,0,0]},
+  thumb:{f:[[.85,1.5,.6],[.85,1.6,.55],[.85,1.55,.6],[.8,1.3,.75]],t:[-.35,-.1,0],roll:[0,0,Math.PI/2],o:[0,-.0286,.044],w:[0,0,0]}};
+const SO_FPK={
+  wave:{R:['open',(t,o)=>{const s=Math.sin(t*10);o[0]=.26;o[1]=-.46;o[2]=-.4;o[3]=1.3;o[4]=-.05+.3*s;o[5]=.14*s;o[6]=-1.57}]},
+  point:{R:[SO_HP.point,(t,o)=>{o[0]=.25;o[1]=-.33;o[2]=-.12;o[3]=.27;o[4]=.36;o[5]=0;o[6]=-.5}]},
+  thumbs:{R:[SO_HP.thumb,(t,o)=>{const b=.01*Math.sin(t*5);o[0]=.19;o[1]=-.31+b;o[2]=-.2;o[3]=.3;o[4]=.25;o[5]=0;o[6]=-.8}]},
+  cheer:{R:['fist',(t,o)=>{const s=Math.abs(Math.sin(t*6.5));o[0]=.26;o[1]=-.46+.06*s;o[2]=-.42;o[3]=1.4+.1*s;o[4]=-.08;o[5]=.12;o[6]=-.9}],
+    L:['fist',(t,o)=>{const s=Math.abs(Math.sin(t*6.5+.5));o[0]=-.26;o[1]=-.46+.06*s;o[2]=-.42;o[3]=1.4+.1*s;o[4]=.08;o[5]=-.12;o[6]=-.9}]},
+  follow:{R:['open',(t,o)=>{const s=.5+.5*Math.sin(t*5.6-1.6);o[0]=.26;o[1]=-.44;o[2]=-.36;o[3]=.55+.85*s;o[4]=-.1-.25*s;o[5]=.1*s;o[6]=-1.57}]},
+  friendly:{R:['open',(t,o)=>{const b=.01*Math.sin(t*3);o[0]=.24;o[1]=-.44+b;o[2]=-.4;o[3]=1.36;o[4]=-.1;o[5]=.06;o[6]=-1.57}],
+    L:['open',(t,o)=>{const b=.01*Math.sin(t*3+1);o[0]=-.24;o[1]=-.44+b;o[2]=-.4;o[3]=1.36;o[4]=.1;o[5]=-.06;o[6]=-1.57}]},
+  dance:{R:['fist',(t,o)=>{const s=Math.sin(t*6.2);o[0]=.25;o[1]=-.46+.05*s;o[2]=-.36;o[3]=.85+.5*s;o[4]=-.15;o[5]=.25*s;o[6]=-.9}],
+    L:['fist',(t,o)=>{const s=-Math.sin(t*6.2);o[0]=-.25;o[1]=-.46+.05*s;o[2]=-.36;o[3]=.85+.5*s;o[4]=.15;o[5]=.25*s;o[6]=-.9}]}};
+const SO_FO=[0,0,0,0,0,0,0];
+function soFpBuild(){if(SO.fp!==null)return SO.fp||null;SO.fp=false;
+  try{if(typeof HANDS==='undefined'||!HANDS||typeof HANDS.make!=='function'||!camera||typeof camera.add!=='function')return null;
+    const mk=side=>{const pv=new THREE.Group();pv.name='soEmoteArm';pv.rotation.order='YXZ';const arm=HANDS.make({pose:'open',side});arm.position.set(0,0,-.34);const roll=new THREE.Group();roll.add(arm);pv.add(roll);pv.visible=false;camera.add(pv);return{pv,roll,arm,pose:null,side}};
+    SO.fp={R:mk(1),L:mk(-1),on:false}}catch(e){soErr('fp',e);SO.fp=false;return null}return SO.fp}
+function soFpHide(){const F=SO.fp;if(F&&F.on){F.on=false;F.R.pv.visible=false;F.L.pv.visible=false}if(SO.vmHid){SO.vmHid=false;try{vm.visible=true}catch(e){}}}
+function soFpArm(A,spec,t,k){if(!spec){A.pv.visible=false;return}const pose=spec[0];if(A.pose!==pose){A.pose=pose;try{HANDS.pose(A.arm,pose,1)}catch(e){}}
+  spec[1](t,SO_FO);const o=SO_FO,dn=(1-k)*.45;A.pv.position.set(o[0],o[1]-dn,o[2]);A.pv.rotation.set(o[3]*k,o[4],o[5]);A.roll.rotation.z=o[6]*(A.side<0?-1:1);A.pv.visible=true}
+function soFpTick(dt){const E=SO.em;const K=E&&!SO.down&&P&&P.alive?SO_FPK[E.id]:null;if(!K){if((SO.fp&&SO.fp.on)||SO.vmHid)soFpHide();return}
+  const F=soFpBuild();if(!F)return;const D=SO_EM[E.id],t=E.t;const k=smooth(0,1,D.loop?Math.min(1,t/.3):Math.min(1,t/.3,Math.max(0,(D.d-t)/.35)));
+  F.on=true;if(vm.visible){vm.visible=false;SO.vmHid=true}soFpArm(F.R,K.R,t,k);soFpArm(F.L,K.L,t,k)}
+
+/* ---------- avatar emote poses (other players' rigs; applied after every other avatar animation) ---------- */
+function soBl(b,x,y,z,w){if(!b)return;const r=b.rotation;r.x+=(x-r.x)*w;r.y+=(y-r.y)*w;r.z+=(z-r.z)*w}
+// targets that need a different rotation order (arm swung forward, then out to the side) blend as quaternions; built once
+const SO_QT={};function soQt(k,x,y,z){return SO_QT[k]||(SO_QT[k]=new THREE.Quaternion().setFromEuler(new THREE.Euler(x,y,z,'YXZ')))}
+function soBq(b,q,w){if(b&&q&&b.quaternion)b.quaternion.slerp(q,w)}
+function soAvPose(r,id,t,w){const H=r.H||1;
+  switch(id){
+    case'wave':{const s=Math.sin(t*9);soBl(r.armR,2.55,0,.3+.32*s,w);soBl(r.foreR,.45+.3*Math.sin(t*9+1),0,0,w);soBl(r.head,.06,-.12,0,w);break}
+    case'point':{soBl(r.armR,1.5,0,.05,w);soBl(r.foreR,.04,0,0,w);soBl(r.chest,0,.16,0,w);soBl(r.head,-.04,.12,0,w);break}
+    case'thumbs':{soBl(r.armR,.95,-.25,.12,w);soBl(r.foreR,1.45,0,0,w);soBl(r.head,.05,-.08,0,w);break}
+    case'cheer':{const s=Math.abs(Math.sin(t*6.5));soBl(r.armL,2.85-.3*s,0,-.32,w);soBl(r.armR,2.85-.3*s,0,.32,w);soBl(r.foreL,.2+.55*s,0,0,w);soBl(r.foreR,.2+.55*s,0,0,w);soBl(r.head,-.22,0,0,w);
+      if(r.pelvis)r.pelvis.position.y+=.045*s*H*w;break}
+    case'follow':{const s=.5+.5*Math.sin(t*5.6-1.6);soBl(r.armR,1.25+1.45*s,0,.12,w);soBl(r.foreR,.35,0,0,w);soBl(r.chest,0,.28,0,w);soBl(r.head,0,.32,0,w);break}
+    case'friendly':{const b=.04*Math.sin(t*3);soBq(r.armL,soQt('fl',1.45,1.2,0),w);soBq(r.armR,soQt('fr',1.45,-1.2,0),w);soBl(r.foreL,1.45+b,0,0,w);soBl(r.foreR,1.45-b,0,0,w);soBl(r.head,-.06,0,0,w);break}
+    case'dance':{const s=Math.sin(t*6.2),c=Math.cos(t*3.1),b=Math.abs(s);soBl(r.armL,1.35+.85*s,0,-.5,w);soBl(r.armR,1.35-.85*s,0,.5,w);soBl(r.foreL,1.1,0,0,w);soBl(r.foreR,1.1,0,0,w);
+      soBl(r.pelvis,0,.32*c,.07*s,w);soBl(r.spine,0,-.18*c,-.1*s,w);soBl(r.head,.1*b,.14*c,0,w);soBl(r.thighL,.32*b,0,0,w);soBl(r.thighR,.32*b,0,0,w);soBl(r.shinL,-.6*b,0,0,w);soBl(r.shinR,-.6*b,0,0,w);
+      if(r.pelvis)r.pelvis.position.y-=.07*b*H*w;break}
+    case'sit':{if(r.pelvis){const py=(r.hipY||.93*H)-.6*H;r.pelvis.position.y+=(py-r.pelvis.position.y)*w;r.pelvis.position.z+=(.12*H-r.pelvis.position.z)*w}
+      soBl(r.pelvis,-.12,0,0,w);soBl(r.spine,.16,0,0,w);soBl(r.thighL,1.42,0,-.1,w);soBl(r.thighR,1.42,0,.1,w);soBl(r.shinL,-1.5,0,0,w);soBl(r.shinR,-1.5,0,0,w);soBl(r.footL,.1,0,0,w);soBl(r.footR,.1,0,0,w);
+      soBl(r.armL,.55,0,-.12,w);soBl(r.armR,.55,0,.12,w);soBl(r.foreL,.75,0,0,w);soBl(r.foreR,.75,0,0,w);break}}}
+function soAvTick(dt){for(const id in SO.peers){const p=SO.peers[id],e=p.emS;if(!e)continue;const a=avatars[id];if(!a||!a.rig||!a.init){p.emS=null;continue}
+  e.t+=dt;const D=SO_EM[e.id];if(!D.loop&&e.t>D.d+.4)e.end=true;const tw=e.end||p.dn>0||p.al===false?0:1;e.w+=(tw-e.w)*Math.min(1,dt*7);
+  if(e.end&&e.w<.02){p.emS=null;continue}if(a.obj&&a.obj.visible===false)continue;try{soAvPose(a.rig,e.id,e.t,clamp(e.w,0,1))}catch(er){soErr('avpose',er)}}}
+
+/* ---------- teammates: state from 'st', nameplates, squad panel ---------- */
+function soPeer(id){return SO.peers[id]||(SO.peers[id]={hp:100,dn:0,vs:'',em:'',emS:null,al:true,rv:0,rvT:0,t:0})}
+function soPeerSt(id,s){if(!id||!s||id===soMe())return;const p=soPeer(id);const hp=+s.soh;if(isFinite(hp))p.hp=clamp(hp,0,100);
+  const wasDn=p.dn,wasAl=p.al;const dn=+s.sod;p.dn=isFinite(dn)&&dn>0?dn:0;p.al=s.al!==false&&s.al!==0;p.vs=s.sov==='d'?'driving':s.sov==='r'?'riding':'';p.t=performance.now();
+  const em=typeof s.soe==='string'?s.soe.slice(0,24):'';if(em!==p.em){p.em=em;const eid=em.split('.')[0];if(em&&SO_EM[eid]){if(!p.emS||p.emS.id!==eid||p.emS.end)p.emS={id:eid,t:0,w:p.emS&&!p.emS.end?p.emS.w:0,end:false};else p.emS.t=0}else if(p.emS)p.emS.end=true}
+  const a=avatars[id];if(a&&a.s){a.s.knockdown=p.dn>0&&p.al?1:0}
+  if(wasDn<=0&&p.dn>0&&p.al)soOnPeerDown(id);
+  else if(wasDn>0&&p.dn<=0){for(const q of [...SO.pings.values()])if(q.from===id&&q.ty==='down')soDropPing(q.pid);
+    if(!p.al)soSys(`<b style="color:${soColor(id)}">${soEsc(soName(id))}</b> bled out`,'down');else if(SO.ann[id]!=='rv')soSys(`<b style="color:${soColor(id)}">${soEsc(soName(id))}</b> is back on their feet`,'rv');SO.ann[id]=''}}
+function soOnPeerDown(id){const a=avatars[id];const d=a&&P?Math.round(Math.hypot(a.x-P.x,a.z-P.z)):0;SO.ann[id]='dn';
+  soSys(`<b style="color:${soColor(id)}">${soEsc(soName(id))}</b> is down! Hold <b>E</b> next to them to revive`,'down');soToast(soName(id)+' is down · '+soDist(d),'bad');sfx('so_alarm',.7);
+  tip('so_revive','A teammate is down','Downed teammates bleed out in 45 s. Get next to them and <b>hold E</b> for 4 seconds to revive them. Their nameplate, the compass and the minimap show where they are.',false)}
+function soPeerGone(id){for(const p of [...SO.pings.values()])if(p.from===id)soDropPing(p.pid);delete SO.peers[id];
+  for(const t in SO.hrev){const h=SO.hrev[t];if(t===id||h.by===id)delete SO.hrev[t]}if(SO.rev&&SO.rev.id===id)SO.rev=null;
+  const el=SO.plates[id];if(el){try{el.remove()}catch(e){}delete SO.plates[id]}if(SO.down&&SO.down.rv&&SO.down.rv.by===id)SO.down.rv=null}
+
+/* ---------- downed (co-op) and revive ---------- */
+function soCompFor(){if(NET.role==='client'||!S||!P)return null;const day=S.dayLen?Math.floor(S.time/S.dayLen):0;if(SO.compDay===day)return null;
+  let best=null,bd=80;for(const n of soComps(soMe())){const d=dist2(n.x,n.z,P.x,P.z);if(d<bd){bd=d;best=n}}return best}
+function soCanDown(cause){if(!S||!P||!P.alive||SO.down)return false;if(cause==='drown'||cause==='starve'||cause==='rad'||cause==='cold'||cause==='poison')return false;
+  if(P.swim||P.y<-.8)return false;if(soCoop())return true;return !!soCompFor()}
+function soGoDown(cause,detail){const coop=soCoop(),comp=coop?null:soCompFor();const again=S.time-SO.lastUp<90;const T=coop?(again?SO_DOWN_T2:SO_DOWN_T):SO_COMP_T;
+  SO.down={t:T,T,cause:cause||'',detail:detail||'',by:SO.lastBy||'',t0:S.time,rv:null,give:0,hbT:.3,coop,comp:comp?{id:comp.id,t:0,ord:comp.sv.order,wa:comp.sv.waitAt,wT:0,said:false}:null};
+  P.hp=1;P.bleed=0;P.poison=0;P.regen=0;SO.eye=P.eye||1.62;soEmoteEnd('down');soRevCancel();if(SO.wheel&&SO.wheel.kind==='emote')soWheelClose(false);
+  // what a death would clean up, minus the death itself
+  try{if(P.vehicle&&typeof vhExitLocal==='function')vhExitLocal('dead')}catch(e){}
+  try{if(typeof HRSR!=='undefined'&&HRSR&&typeof hrsDismount==='function')hrsDismount('dead')}catch(e){}
+  try{if(typeof AS!=='undefined'&&AS&&AS.pax&&typeof asPaxExit==='function')asPaxExit('dead')}catch(e){}
+  try{if(typeof PK!=='undefined'&&PK){PK.act=null;PK.gr=null}}catch(e){}
+  try{const g=P.grabbed;if(g&&g.remote&&NET.role==='client')hostSend({k:'z_free',i:g.n,kick:0,dx:0,dz:0});P.grabbed=null}catch(e){}
+  try{if(typeof LP!=='undefined'&&LP&&LP.cur&&typeof lpClose==='function')lpClose('quiet')}catch(e){}
+  try{if(soPhoto()&&typeof phmExit==='function')phmExit('death')}catch(e){}
+  try{if(typeof tvS==='function')tvS();if(typeof tvEndAll==='function')tvEndAll(false)}catch(e){}
+  // a pistol if you carry one, otherwise nothing usable in your hands
+  SO.prevSel=P.sel;try{const ps=P.hot.findIndex(id=>soPistol(id));if(ps>=0&&ps!==P.sel){P.sel=ps;selChanged()}}catch(e){}
+  sfx('so_down',.9);try{flashDmg(.9)}catch(e){}P.camShake=Math.max(P.camShake||0,.6);
+  if(coop){SO.downPid=soPing('down',{x:P.x,y:P.y,z:P.z,lb:soName(soMe())+' is down',tk:'p',ti:soMe(),force:true,ttl:T+2});
+    tip('so_downed','You are down','You will bleed out in '+T+' s unless a teammate revives you (they hold <b>E</b> next to you). Crawl with <b>WASD</b>, shoot a pistol if you have one, <b>middle mouse</b> pings for help, <b>hold E</b> gives up.',true)}
+  else if(comp){const s=comp.sv;s.order='wait';s.waitAt={x:P.x,z:P.z};s.tgt=null;soCompSay(comp,'reviving',soMe());
+    tip('so_compdown','Your companion is coming','You are down. '+soEsc(s.pf&&s.pf.first||'Your companion')+' is coming to pick you up (once per day). Hold on.',true)}
+  soProg('downed',{cause})}
+function soDownEnd(D){if(SO.vmHidD){SO.vmHidD=false;try{vm.visible=true}catch(e){}}
+  if(D&&D.comp){try{const n=typeof suById==='function'?suById(D.comp.id):null;if(n&&n.sv&&n.sv.order==='wait'){n.sv.order=D.comp.ord==='wait'?'wait':D.comp.ord||'follow';n.sv.waitAt=D.comp.ord==='wait'?D.comp.wa:null}}catch(e){}}
+  for(const p of [...SO.pings.values()])if(p.from===soMe()&&p.ty==='down'){soDropPing(p.pid);if(NET.role)netSend({k:'so_unping',pid:p.pid})}SO.downPid=null}
+function soBleedOut(why){const D=SO.down;if(!D)return;SO.down=null;soDownEnd(D);
+  SO.force=true;try{P.hp=0;die(D.cause||'bleed',D.detail)}catch(e){soErr('bleed',e)}finally{SO.force=false}
+  try{const el=$('#dCause');if(el&&P&&!P.alive)el.textContent=why==='gaveup'?'You gave up':'Bled out'+(D.by?' · downed by '+D.by:'')}catch(e){}}
+function soStandUp(by,via){const D=SO.down;if(!D||!P||!P.alive)return;SO.down=null;soDownEnd(D);SO.lastUp=S.time;
+  P.hp=Math.max(+P.hp||0,via==='comp'?40:35);P.bleed=0;P.camShake=Math.max(P.camShake||0,.25);sfx('so_revive',.8);
+  try{if(SO.prevSel!==undefined&&SO.prevSel!==P.sel&&P.hot[SO.prevSel]){P.sel=SO.prevSel;selChanged()}}catch(e){}SO.prevSel=undefined;
+  const who=via==='comp'?String(by||'Your companion'):soName(by);soToast(who+' got you back on your feet','good');soSys(`<b>${soEsc(who)}</b> revived you`,'rv');soProg('revived',{by,via:via||'player'})}
+function soDownTick(dt){const D=SO.down;if(!D)return;if(!P||!P.alive){SO.down=null;soDownEnd(D);return}
+  const being=!!(D.rv&&D.rv.p>=0&&performance.now()-D.rv.at<650)||!!(D.comp&&D.comp.t>0);
+  if((D.coop||S.active)&&!being)D.t-=dt*(P.swim?4:1);
+  P.hp=1;P.bleed=0;P.regen=0;
+  if(keys.e&&S.active&&!anyOpen()){D.give+=dt;if(D.give>=1.6){soBleedOut('gaveup');return}}else D.give=0;
+  D.hbT-=dt;if(D.hbT<=0){const u=clamp(D.t/D.T,0,1);D.hbT=.5+.7*u;sfx('so_heart',.5+.4*(1-u))}
+  if(D.comp)soCompRevTick(D,dt);
+  if(SO.down&&D.t<=0)soBleedOut('bled')}
+function soCompRevTick(D,dt){const C=D.comp;let n=null;try{n=typeof suById==='function'?suById(C.id):null}catch(e){}
+  if(!n||!n.sv||n.dead||n.sv.downed){D.comp=null;return}const s=n.sv;C.wT-=dt;if(C.wT<=0){C.wT=.5;if(!(n.foe&&alive(n.foe))){s.order='wait';s.waitAt={x:P.x,z:P.z}}}
+  const d=dist2(n.x,n.z,P.x,P.z);if(d<2.4&&Math.abs((n.y||0)-P.y)<1.6){C.t+=dt;n.speed=0;try{n.yaw=Math.atan2(P.x-n.x,P.z-n.z);n.atkT=Math.max(n.atkT||0,.3)}catch(e){}
+    if(!C.said){C.said=true;soCompSay(n,'revive',soMe())}
+    if(C.t>=3.5){SO.compDay=S.dayLen?Math.floor(S.time/S.dayLen):0;soStandUp(s.pf&&s.pf.first||'Your companion','comp')}}else C.t=Math.max(0,C.t-dt*2)}
+// --- the reviver (any machine) ---
+function soDownedNear(maxD){if(!P||SO.down)return null;let best=null,bd=maxD;const fx=-Math.sin(P.yaw),fz=-Math.cos(P.yaw);
+  for(const id in avatars){const a=avatars[id],p=SO.peers[id];if(!a||!a.init||!p||!(p.dn>0)||p.al===false)continue;const dx=a.x-P.x,dz=a.z-P.z,d=Math.hypot(dx,dz);if(d>=bd||Math.abs(a.y-P.y)>1.6)continue;
+    if(d>1.1&&(dx*fx+dz*fz)/d<.25)continue;bd=d;best=a}return best}
+function soRevTick(dt){const rv=SO.rev;if(!rv)return;const a=avatars[rv.id],p=SO.peers[rv.id];
+  const ok=a&&a.init&&p&&p.dn>0&&p.al!==false&&keys.e&&P.alive&&!SO.down&&S.active&&dist2(a.x,a.z,P.x,P.z)<3.1&&Math.abs(a.y-P.y)<1.8;
+  if(!ok){soRevCancel();return}rv.t+=dt;rv.hb-=dt;if(rv.hb<=0){rv.hb=.2;if(NET.role==='host')soHostRvBeat(soMe(),rv.id);else if(NET.role==='client')hostSend({k:'so_rv',tgt:rv.id,on:1})}}
+function soRevCancel(){const rv=SO.rev;if(!rv)return;SO.rev=null;if(NET.role==='host'){const h=SO.hrev[rv.id];if(h&&h.by===soMe()){delete SO.hrev[rv.id];soRvProg(rv.id,soMe(),-1)}}else if(NET.role==='client')hostSend({k:'so_rv',tgt:rv.id,on:0})}
+// --- the host: authoritative timing and validation ---
+function soHostRvBeat(by,tgt){const now=soNow();let h=SO.hrev[tgt];if(h&&h.by!==by&&now-h.last<.8)return;if(!h||h.by!==by)h=SO.hrev[tgt]={by,t0:now,last:now,sT:0};h.last=now}
+function soHostRvStop(by,tgt){const h=SO.hrev[tgt];if(h&&h.by===by){delete SO.hrev[tgt];soRvProg(tgt,by,-1)}}
+function soHostRvTick(dt){const now=soNow();for(const tgt in SO.hrev){const h=SO.hrev[tgt];const rp=h.by===soMe()?P:remotes[h.by],tp=tgt===soMe()?P:remotes[tgt];
+    const down=tgt===soMe()?!!SO.down:!!(SO.peers[tgt]&&SO.peers[tgt].dn>0);const rdead=h.by===soMe()?!P.alive||!!SO.down:!!(SO.peers[h.by]&&(SO.peers[h.by].dn>0||SO.peers[h.by].al===false));
+    const ok=rp&&tp&&down&&!rdead&&now-h.last<.75&&dist2(rp.x,rp.z,tp.x,tp.z)<3.6;
+    if(!ok){delete SO.hrev[tgt];soRvProg(tgt,h.by,-1);continue}
+    const p=(now-h.t0)/SO_REV_T;if(p>=1){delete SO.hrev[tgt];netBroadcast({k:'so_rvok',tgt,by:h.by});soOnRevived(tgt,h.by);continue}
+    h.sT-=dt;if(h.sT<=0){h.sT=.15;soRvProg(tgt,h.by,p)}}}
+function soRvProg(tgt,by,p){netBroadcast({k:'so_rvp',tgt,by,p:+(+p).toFixed(2)});soRxRvp(tgt,by,p)}
+function soRxRvp(tgt,by,p){const now=performance.now();if(tgt===soMe()&&SO.down)SO.down.rv=p<0?null:{by,p,at:now};if(by===soMe()&&SO.rev&&SO.rev.id===tgt)SO.rev.hp=p<0?0:p;
+  if(tgt!==soMe()){const q=SO.peers[tgt];if(q){q.rv=p<0?0:p;q.rvT=now}}}
+function soOnRevived(tgt,by){SO.ann[tgt]='rv';
+  if(tgt===soMe()){soStandUp(by,'player');return}
+  const q=SO.peers[tgt];if(q){q.rv=0}
+  if(by===soMe()){SO.rev=null;soProg('revive',{who:tgt,name:soName(tgt)});soToast('You revived '+soName(tgt),'good');sfx('so_revive',.7);
+    soSys(`You revived <b style="color:${soColor(tgt)}">${soEsc(soName(tgt))}</b>`,'rv')}
+  else soSys(`<b style="color:${soColor(by)}">${soEsc(soName(by))}</b> revived <b style="color:${soColor(tgt)}">${soEsc(soName(tgt))}</b>`,'rv')}
+
+/* ---------- wrappers: death, damage, actions, movement, AI ---------- */
+{const _die=die;die=function(cause,detail){try{if(!SO.force&&P&&P.alive&&S){if(SO.down){SO.down.t-=8;if(SO.down.t<=0)soBleedOut('bled');return}if(soCanDown(cause)){soGoDown(cause,detail);return}}}catch(e){soErr('die',e)}
+  return _die.apply(this,arguments)}}
+{const _hurt=hurt;hurt=function(dmg,cause,fx,fz){try{if(SO.down&&P&&P.alive){if(dmg>0){const D=SO.down;D.t-=Math.min(10,.6+dmg*.3);try{flashDmg(Math.min(.8,.3+dmg/30))}catch(e){}if(dmg>1)sfx('hurt',.5);
+        if(fx!==undefined&&typeof showDir==='function')try{showDir(fx,fz)}catch(e){}if(D.t<=0)soBleedOut('bled')}return}
+    if(dmg>0&&SO.em)soEmoteEnd('hurt')}catch(e){soErr('hurt',e)}return _hurt.apply(this,arguments)}}
+{const _dd=dealDamage;dealDamage=function(t,dmg,src,wname){try{if(t===P&&src&&src!=='player')SO.lastBy=String(nameOf(src)||'')+(wname?' ('+wname+')':'')}catch(e){}return _dd.apply(this,arguments)}}
+if(typeof damageAny==='function'){const _da=damageAny;damageAny=function(t,dmg,src,opts){try{if(t===P&&src&&src!=='player'&&typeof src==='object')SO.lastBy=String(nameOf(src)||'')+(opts&&opts.wname&&opts.wname!==src.name?' ('+opts.wname+')':'')}catch(e){}return _da.apply(this,arguments)}}
+{const _om=onMsg;onMsg=function(m,conn){try{if(m&&m.k==='hurt'&&typeof m.by==='string')SO.lastBy=m.by.slice(0,40)+(m.w?' ('+String(m.w).slice(0,30)+')':'')}catch(e){}return _om.apply(this,arguments)}}
+{const _pr=primary;primary=function(){if(SO.down&&!soPistol(P&&P.hot[P.sel]))return;if(SO.em&&!SO.down)soEmoteEnd('attack');return _pr.apply(this,arguments)}}
+{const _se=secondary;secondary=function(){if(SO.down&&!soPistol(P&&P.hot[P.sel]))return;return _se.apply(this,arguments)}}
+{const _it=interact;interact=function(){if(SO.down)return;return _it.apply(this,arguments)}}
+{const _itg=interactTarget;interactTarget=function(){if(SO.down)return null;return _itg.apply(this,arguments)}}
+// human NPCs leave downed players alone; the infected cannot grab them (their hits still shorten the timer)
+{const _ho=hostile;hostile=function(n,t){try{if(t===P&&SO.down)return false;if(t&&t.t==='rplayer'){const q=SO.peers[t.id];if(q&&q.dn>0)return false}}catch(e){}return _ho.apply(this,arguments)}}
+if(typeof zmCanGrab==='function'){const _g=zmCanGrab;zmCanGrab=function(f){try{if(f===P&&SO.down)return false;if(f&&f.t==='rplayer'){const q=SO.peers[f.id];if(q&&q.dn>0)return false}}catch(e){}return _g.apply(this,arguments)}}
+// crawling / reviving / sitting: the move step sees filtered keys, the camera sits low
+{const _pm=pkMove;pkMove=function(dt){const D=SO.down,rv=SO.rev,E=SO.em,sit=E&&E.id==='sit',dance=E&&E.id==='dance';if(!D&&!rv&&!sit&&!dance)return _pm.apply(this,arguments);
+  const K=keys,sv=[K[' '],K.shift,K.c,K.f,K.w,K.a,K.s,K.d];
+  try{if(D){K[' ']=false;K.shift=false;K.f=false;K.c=true;const sp=Math.hypot(P.vx||0,P.vz||0);if(sp>1.15){P.vx*=1.15/sp;P.vz*=1.15/sp}}
+    if(rv||sit){K.w=K.a=K.s=K.d=false;K[' ']=false;K.shift=false;if(rv)K.c=true}
+    const r=_pm.apply(this,arguments);
+    if(D){const sp=Math.hypot(P.vx||0,P.vz||0);if(sp>1.15){P.vx*=1.15/sp;P.vz*=1.15/sp}SO.eye=lerp(SO.eye||1.62,.42,Math.min(1,dt*5));P.eye=SO.eye;const t=S.time;
+      P.camRoll=(P.camRoll||0)+.2+.03*Math.sin(t*.9);P.camPitchOff=(P.camPitchOff||0)+.02*Math.sin(t*1.3);P.camYOff=(P.camYOff||0)+.015*Math.sin(t*2.1)}
+    else if(sit){P.vx*=.5;P.vz*=.5;SO.eye=lerp(P.eye||1.62,.98,Math.min(1,dt*6));P.eye=SO.eye}
+    else if(dance){const t=E.t;P.camRoll=(P.camRoll||0)+.045*Math.sin(t*3.1);P.camYOff=(P.camYOff||0)+.035*Math.abs(Math.sin(t*6.2))}
+    return r}finally{K[' ']=sv[0];K.shift=sv[1];K.c=sv[2];K.f=sv[3];K.w=sv[4];K.a=sv[5];K.s=sv[6];K.d=sv[7]}}}
+// 'st' carries hp, downed time, vehicle state and the current emote
+{const _ns=netSend;netSend=function(m){if(m&&m.k==='st'&&P){try{m.soh=SO.down?0:Math.max(0,Math.round(+P.hp||0));m.sod=SO.down?Math.max(1,Math.ceil(SO.down.t)):0;m.sov=soVehState();m.soe=SO.em?SO.em.id+'.'+SO.em.seq:''}catch(e){}}
+  return _ns.apply(this,arguments)}}
+{const _ua=updateAvatar;updateAvatar=function(id,s){const r=_ua.apply(this,arguments);try{soPeerSt(id,s)}catch(e){soErr('st',e)}return r}}
+{const _aa=animateAvatars;animateAvatars=function(dt){const r=_aa.apply(this,arguments);try{soAvTick(+dt||0)}catch(e){soErr('avtick',e)}return r}}
+{const _rp=removePeer;removePeer=function(id){try{soPeerGone(id)}catch(e){}return _rp.apply(this,arguments)}}
+// revive = hold E next to a downed teammate (checked first, so it wins over doors / loot under them)
+INTERACT_EXT.unshift(a=>{if(SO.down||!P||!P.alive||!soCoop())return null;const t=soDownedNear(2.6);return t?{kind:'so_rev',e:t}:null});
+try{Object.defineProperty(PROMPTS,'so_rev',{get(){const t=soDownedNear(2.6);return 'Hold to revive '+(t?soName(t.id):'teammate')},set(v){},enumerable:true,configurable:true})}catch(e){PROMPTS.so_rev='Hold to revive teammate'}
+INTERACT_DO.so_rev=t=>{if(!t||!t.e)return;if(!SO.rev||SO.rev.id!==t.e.id)SO.rev={id:t.e.id,t:0,hb:0,hp:0}};
+INFO.so_rev={k:'Teammate',t:'Downed teammate',d:'Hold <b>E</b> for 4 s next to them to get them back up before they bleed out.',rows:[['Bleed-out','45 s (25 s if downed again soon)'],['Comes back with','35 HP']],g:'social'};
+
+/* ---------- compass / minimap / big map ---------- */
+if(typeof hxGatherMarkers==='function'){const _gm=hxGatherMarkers;hxGatherMarkers=function(){const r=_gm.apply(this,arguments);try{soCompassFix()}catch(e){}return r}}
+function soCompassFix(){if(typeof HX==='undefined'||!HX||!Array.isArray(HX.mk))return;for(const m of HX.mk){if(!m||m.ic!=='mate')continue;
+  for(const id in avatars){const a=avatars[id];if(!a||a.x!==m.x||a.z!==m.z)continue;const q=SO.peers[id];if(q&&q.dn>0){m.c='#ff4a3a';m.lab=soName(id)+' · DOWN';m.pri=0}else m.c=soColor(id);break}}}
+onHook('minimap',(m,s)=>{try{if(!P||!soCoop())return;const t=performance.now()/1000;for(const id in avatars){const a=avatars[id];if(!a||!a.init||a.alive===false)continue;if(Math.abs(a.x-P.x)>150||Math.abs(a.z-P.z)>150)continue;
+  const q=SO.peers[id],dn=!!(q&&q.dn>0);m.strokeStyle=dn?'#ff4a3a':soColor(id);m.lineWidth=dn?2:1.3;m.globalAlpha=dn?.55+.45*Math.sin(t*6):.85;m.beginPath();m.arc(a.x*s,a.z*s,dn?5.5+1.5*Math.sin(t*6):4.2,0,7);m.stroke()}m.globalAlpha=1}catch(e){}});
+onHook('bigmap',(g,s)=>{try{if(!soCoop())return;g.save();g.font='bold 12px Roboto Condensed,Arial';for(const id in avatars){const a=avatars[id];if(!a||!a.init)continue;const q=SO.peers[id]||{},dn=q.dn>0;
+  const x=a.x*s,y=a.z*s,c=dn?'#ff4a3a':soColor(id);g.fillStyle=c;g.strokeStyle='#000';g.lineWidth=1.5;g.beginPath();g.arc(x,y,5,0,7);g.fill();g.stroke();
+  const nm=soName(id)+(dn?' (down)':q.al===false?' (dead)':'');g.fillStyle='rgba(0,0,0,.65)';g.fillText(nm,x+8,y+5);g.fillStyle=c;g.fillText(nm,x+7,y+4)}g.restore()}catch(e){}});
+// big map: right-click (or middle-click) a spot = a 60 s "Go here" ping for the team; right-click on your own waypoint still clears it
+function soMapPos(e,c){const r=c.getBoundingClientRect();if(!(r.width>0)||!(r.height>0))return null;return{fx:(e.clientX-r.left)/r.width,fz:(e.clientY-r.top)/r.height,r}}
+function soMapPing(x,z){if(!S||!P||!isFinite(x)||!isFinite(z))return;x=clamp(x,4,WS-4);z=clamp(z,4,WS-4);const pid=soPing('wp',{x,z,y:groundH(x,z),lb:'Go here',ttl:60});
+  if(pid){soToast(NET.role&&soCoop()?'Pinged that spot for your team':'Marked that spot (60 s)','info');try{drawBigMap()}catch(e){}try{if(typeof uiMapAfter==='function')uiMapAfter()}catch(e){}}}
+document.addEventListener('contextmenu',e=>{const c=e.target;if(!c||c.id!=='bigmap'||!S||!P)return;try{const q=soMapPos(e,c);if(!q)return;
+  const w=typeof HUD!=='undefined'&&HUD&&typeof HUD.getWaypoint==='function'?HUD.getWaypoint('ui_user'):null;if(w&&Math.hypot((w.x/WS-q.fx)*q.r.width,(w.z/WS-q.fz)*q.r.height)<12)return;
+  e.preventDefault();e.stopPropagation();soMapPing(q.fx*WS,q.fz*WS)}catch(er){soErr('mapctx',er)}},true);
+function soMapCard(){const side=$('#uiMapSide');if(!side||!side.appendChild)return;let c=document.getElementById('soMapCard');
+  if(!c){c=document.createElement('div');c.id='soMapCard';c.className='uiCard';side.appendChild(c);
+    c.addEventListener('click',ev=>{const b=ev.target&&ev.target.closest?ev.target.closest('[data-som]'):null;if(!b)return;ev.stopPropagation();const m=SO.mapM[+b.dataset.som];if(!m)return;
+      if(soPing('mk',{x:m.x,z:m.z,y:groundH(m.x,m.z),lb:m.lb,ttl:120,force:true})){b.textContent='Shared';b.disabled=true;soSys('You shared a marker: <b>'+soEsc(m.lb)+'</b>','rv');try{drawBigMap()}catch(e){}}})}
+  let L=[];try{if(typeof EXP!=='undefined'&&EXP&&typeof EXP.markers==='function'){const r=EXP.markers();if(Array.isArray(r))L=r}}catch(e){}
+  SO.mapM=L.filter(m=>m&&isFinite(+m.x)&&isFinite(+m.z)).slice(0,8).map(m=>({x:+m.x,z:+m.z,lb:String(m.label||m.name||m.title||m.t||'Marker').slice(0,40)}));
+  c.innerHTML=`<div class="uiH">Team</div><div class="lab" style="margin:0 0 6px">Right-click the map: ${soCoop()?'ping that spot for your team':'a personal marker'} (60 s).</div>`+
+    SO.mapM.map((m,i)=>`<div class="uiWp"><i style="background:#4fd1ff"></i><span>${soEsc(m.lb)}</span><button class="btn sm gray" data-som="${i}" style="margin-left:auto">Share</button></div>`).join('')}
+if(typeof uiFoot==='function'){const _uf=uiFoot;uiFoot=function(){const r=_uf.apply(this,arguments);try{if(typeof UIM!=='undefined'&&UIM&&UIM.tab==='map'){const f=$('#uiFoot');if(f&&f.innerHTML.indexOf('Clear waypoint')>=0)f.innerHTML=f.innerHTML.replace('Clear waypoint','Ping that spot for your team (on your waypoint: clear it)')}}catch(e){}return r}}
+{const _om=openMap;openMap=function(){const r=_om.apply(this,arguments);try{soMapCard()}catch(e){soErr('mapcard',e)}return r}}
+
+/* ---------- chat polish: timestamps, player colours, system messages, a log while typing ---------- */
+{const _sc=showChat;showChat=function(name,txt){try{const id=soIdByName(name);SO.kfNext={kind:'chat',nm:String(name||'Friend').slice(0,24),tx:String(txt==null?'':txt).slice(0,140),c:id.slice(0,2)==='n:'?'#9fe08a':soColor(id)}}catch(e){}return _sc.apply(this,arguments)}}
+function soKfKind(t){t=String(t||'');if(/ joined the game| left the game|^Disconnected/.test(t))return'sys';if(/^<b style="color:#(e8c87a|ff9a7a)">/.test(t))return'npc';return'evt'}
+{const _kf=killfeed;killfeed=function(txt,noNet){const nx=SO.kfNext;SO.kfNext=null;if(!S)return _kf.apply(this,arguments);SO.kfHold=true;let r;try{r=_kf.apply(this,arguments)}finally{SO.kfHold=false}
+  try{const L=S.kfeed;const e=L&&L.length?L[L.length-1]:null;if(e&&e.txt===txt&&!e.so){e.so=1;e.ts=Date.now();e.id=++SO.kfId;e.kind=nx?nx.kind:soKfKind(txt);if(nx){e.nm=nx.nm;e.tx=nx.tx;e.c=nx.c}SO.log.push(e);if(SO.log.length>60)SO.log.shift();SO.kfDirty=1;if(SO.logOn)soLogRender()}}catch(e){}
+  try{renderKfeed()}catch(e){}return r}}
+function soKfHtml(k){const tm=k.ts?`<span class="soTm">${soClock(k.ts)}</span>`:'';
+  if(k.kind==='chat')return `<div class="soK soChat" style="--c:${k.c||'#9fe08a'}">${tm}<b>${soEsc(k.nm)}</b> ${soEsc(k.tx)}</div>`;
+  if(k.kind==='sys')return `<div class="soK soSys">${tm}${k.txt}</div>`;if(k.kind==='npc')return `<div class="soK soNpc">${tm}${k.txt}</div>`;return `<div class="soK">${tm}${k.txt}</div>`}
+renderKfeed=function(){if(!S||SO.kfHold)return;const now=performance.now();S.kfeed=S.kfeed.filter(k=>now-k.t<(k.kind==='chat'?14000:9000));
+  let key='';for(const k of S.kfeed)key+=(k.id||(k.id=++SO.kfId))+',';if(key===SO.kfKey&&!SO.kfDirty)return;SO.kfKey=key;SO.kfDirty=0;const el=$('#kfeed');if(el)el.innerHTML=S.kfeed.map(soKfHtml).join('')};
+function soSys(html,kind){if(!S)return;SO.kfNext={kind:'sys',ic:kind||''};killfeed(html,true)}
+function soLogRender(){const el=SO.el.log;if(!el)return;el.innerHTML=SO.log.length?SO.log.slice(-14).map(soKfHtml).join(''):'<div class="soK soSys">No messages yet. Type and press Enter.</div>'}
+function soLogShow(on){SO.logOn=!!on;try{if(SO.el.log)SO.el.log.classList.toggle('on',SO.logOn);document.body.classList.toggle('soChatOpen',SO.logOn);if(SO.logOn)soLogRender()}catch(e){}}
+try{const ch=$('#chat');if(ch&&ch.addEventListener){ch.addEventListener('focus',()=>soLogShow(true));ch.addEventListener('blur',()=>soLogShow(false))}}catch(e){}
+{const _oc=openChat;openChat=function(){const r=_oc.apply(this,arguments);try{soLogShow(true)}catch(e){}return r}}
+function soLogTick(){if(!SO.logOn)return;try{const ch=$('#chat');if(!ch||ch.classList.contains('hidden'))soLogShow(false)}catch(e){}}
+
+/* ---------- UI ---------- */
+const SO_CSS=`
+#soPings,#soPlates{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:2}
+.soP{position:absolute;left:0;top:0;display:flex;flex-direction:column;align-items:center;font:700 12px/1.15 'Roboto Condensed','Arial Narrow',Arial,sans-serif;color:var(--c);text-shadow:0 1px 2px #000,0 0 6px rgba(0,0,0,.75);white-space:nowrap;will-change:transform,opacity}
+.soP .ic{width:26px;height:26px;border-radius:50%;background:rgba(10,12,14,.6);border:2px solid var(--c);display:flex;align-items:center;justify-content:center;box-shadow:0 0 10px rgba(0,0,0,.55),0 0 8px var(--c) inset}
+.soP .ic svg{width:15px;height:15px}
+.soP .lb{margin-top:3px;color:#f4efe4}.soP .ds{font-size:11px;font-weight:400;color:#dcd5c6}
+.soP.new .ic{animation:soPop .55s cubic-bezier(.2,1.5,.4,1)}
+.soP.t_down .ic,.soP.t_help .ic{animation:soPulse 1s ease-in-out infinite}
+.soP.edge .lb{display:none}.soP.edge{opacity:.9}
+.soP.gone{filter:grayscale(.8);opacity:.6}
+@keyframes soPop{0%{transform:scale(2.4);opacity:0}60%{transform:scale(.9);opacity:1}100%{transform:scale(1)}}
+@keyframes soPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.18)}}
+.soPl{position:absolute;left:0;top:0;display:flex;flex-direction:column;align-items:center;font:700 13px/1.1 'Roboto Condensed','Arial Narrow',Arial,sans-serif;color:#efe8da;text-shadow:0 1px 2px #000,0 0 5px rgba(0,0,0,.85);white-space:nowrap;transform-origin:50% 100%;will-change:transform,opacity}
+.soPl .nm{color:var(--c);letter-spacing:.02em}.soPl .nm small{color:#cfc8ba;font-weight:400;margin-left:5px;font-size:11px}
+.soPl .nm svg{width:12px;height:12px;vertical-align:-1px;margin-left:4px;color:#9fe08a}
+.soPl .hb{width:66px;height:5px;margin-top:3px;background:rgba(0,0,0,.6);border:1px solid rgba(255,255,255,.2);border-radius:2px;overflow:hidden}
+.soPl .hb i{display:block;height:100%;width:100%;background:#9bd35a;transition:width .2s}
+.soPl .st{font-size:11px;letter-spacing:.1em;color:#ffc9a0;margin-bottom:2px}
+.soPl.dn .st{color:#ff5a46;font-size:13px;animation:soBlink 1s ease-in-out infinite}.soPl.dn .hb i{background:#ff4a3a}
+.soPl .rv{display:none;width:66px;height:4px;margin-top:2px;background:rgba(0,0,0,.6)}.soPl .rv i{display:block;height:100%;background:#9bd35a}
+.soPl.rvon .rv{display:block}.soPl.far .hb{display:none}.soPl.dead{filter:grayscale(1);opacity:.7}
+@keyframes soBlink{0%,100%{opacity:1}50%{opacity:.45}}
+#soSquad{position:absolute;right:16px;top:calc(50% - 40px);width:200px;font:13px 'Roboto Condensed','Arial Narrow',Arial,sans-serif;color:#efe8da;display:none;z-index:3;text-shadow:0 1px 2px rgba(0,0,0,.8)}
+#soSquad .hd{font:700 10.5px 'Roboto Condensed',Arial;letter-spacing:.24em;color:#e6dcc8;margin-bottom:5px;text-shadow:0 1px 3px #000,0 0 6px rgba(0,0,0,.6)}
+#soSquad .r{margin:0 0 7px;padding:4px 8px 5px;background:linear-gradient(90deg,rgba(14,15,16,.72),rgba(14,15,16,.35));border-left:3px solid var(--c)}
+#soSquad .r .a{display:flex;justify-content:space-between;gap:8px;font-weight:700}.soSqN{color:var(--c);overflow:hidden;text-overflow:ellipsis}
+#soSquad .r .a span{font-weight:400;font-size:11px;color:#bdb6a8;letter-spacing:.06em;white-space:nowrap}
+#soSquad .r .hp{height:4px;margin-top:4px;background:rgba(255,255,255,.12)}#soSquad .r .hp i{display:block;height:100%}
+#soSquad .r.dn{border-left-color:#ff4a3a;background:linear-gradient(90deg,rgba(90,12,8,.72),rgba(40,8,6,.3))}#soSquad .r.dn .a span{color:#ff8a7a;font-weight:700}
+#soSquad .r.dead{opacity:.55}
+#soDown{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .4s;z-index:4}
+#soDown.on{opacity:1}
+#soDown .vg{position:absolute;inset:0;background:radial-gradient(ellipse at 50% 50%,rgba(110,0,0,0) 40%,rgba(110,0,0,.34) 74%,rgba(50,0,0,.76) 100%);animation:soBeat 1.1s ease-in-out infinite}
+#soDown.calm .vg{animation:none}
+@keyframes soBeat{0%,100%{opacity:.78}12%{opacity:1}30%{opacity:.82}42%{opacity:.95}}
+#soDown .bx{position:absolute;left:50%;top:58%;transform:translateX(-50%);text-align:center;padding:16px 52px 22px;background:radial-gradient(ellipse at center,rgba(8,4,4,.64) 0,rgba(8,4,4,.48) 58%,rgba(8,4,4,0) 100%);font-family:'Roboto Condensed','Arial Narrow',Arial,sans-serif;color:#f2e6dc;text-shadow:0 2px 5px #000;min-width:340px}
+#soDown .t{font:700 36px/1 'Roboto Condensed',Arial;letter-spacing:.32em;color:#ff5a46;padding-left:.32em}
+#soDown .bar{width:300px;height:6px;margin:12px auto 7px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.18)}#soDown .bar i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#ff3a2a,#ffa03a)}
+#soDown .s{font-size:16px}#soDown .rv{font-size:16px;color:#9bd35a;margin-top:6px;min-height:19px;font-weight:700}
+#soDown .h{font-size:12.5px;color:#d8cfc2;margin-top:8px;opacity:.9}#soDown .h b{color:#fff}
+#soRev{position:absolute;left:50%;top:calc(50% + 96px);transform:translateX(-50%);min-width:200px;background:rgba(20,20,18,.8);padding:5px 12px 7px;font:700 13px 'Roboto Condensed',Arial;color:#e8e2d4;text-align:center;display:none;z-index:4}
+#soRev.on{display:block}#soRev .b{height:5px;margin-top:5px;background:rgba(255,255,255,.14)}#soRev .b i{display:block;height:100%;width:0;background:#9bd35a}
+#soWheel{position:absolute;left:50%;top:50%;width:0;height:0;display:none;z-index:9;font-family:'Roboto Condensed','Arial Narrow',Arial,sans-serif}
+#soWheel.on{display:block}
+#soWheel .ring{position:absolute;left:-158px;top:-158px;width:316px;height:316px;border-radius:50%;background:radial-gradient(circle,rgba(12,13,14,.6) 0 25%,rgba(12,13,14,.76) 26% 100%);border:1px solid rgba(255,255,255,.12);box-shadow:0 12px 44px rgba(0,0,0,.55)}
+#soWheel .wedge{position:absolute;left:-158px;top:-158px;width:316px;height:316px;border-radius:50%;opacity:0;transition:opacity .08s;-webkit-mask:radial-gradient(circle,transparent 0 26%,#000 26.5%);mask:radial-gradient(circle,transparent 0 26%,#000 26.5%)}
+#soWheel .o{position:absolute;left:0;top:0;display:flex;flex-direction:column;align-items:center;gap:3px;width:96px;font-weight:700;font-size:13px;color:#cfc8ba;text-shadow:0 1px 2px #000;transition:color .08s}
+#soWheel .o svg{width:27px;height:27px;color:var(--c,#d8d2c4)}#soWheel .o b{font-size:10px;color:#8a8478;font-weight:400}
+#soWheel .o.sel{color:#fff}#soWheel .o.sel svg{filter:drop-shadow(0 0 6px var(--c,#f2b84b))}
+#soWheel .ctr{position:absolute;left:-60px;top:-24px;width:120px;text-align:center;text-shadow:0 1px 3px #000}#soWheel .ctr .k{font-size:10.5px;letter-spacing:.3em;color:#f2b84b;padding-left:.3em}
+#soWheel .ctr .n{font-size:15px;font-weight:700;color:#fff;margin-top:3px}#soWheel .dot{position:absolute;left:-4px;top:-4px;width:8px;height:8px;border-radius:50%;background:#f2b84b;box-shadow:0 0 6px #f2b84b}
+#soLog{position:absolute;left:16px;bottom:calc(var(--mm,170px) + 88px);width:min(380px,calc(100vw - 32px));display:none;flex-direction:column;justify-content:flex-end;gap:2px;font-size:12.5px;background:rgba(12,13,14,.66);padding:6px 8px;border-left:2px solid rgba(255,255,255,.22);z-index:3}
+#soLog.on{display:flex}#soLog .soK{padding:1px 2px}
+body.soChatOpen #hud #kfeed{visibility:hidden}
+.soK .soTm{color:#8f897d;font-size:10.5px;font-weight:400;margin-right:6px;letter-spacing:.03em}
+.soK.soChat b{color:var(--c)}
+body #hud #kfeed div.soChat{border-left-color:var(--c)!important}
+body #hud #kfeed div.soSys,#soLog .soSys{border-left-color:rgba(242,184,75,.85)!important;color:#f0d9a2;font-style:italic}
+body #hud #kfeed div.soNpc{border-left-color:rgba(232,200,122,.75)!important}
+`;
+function soBuildUI(){if(SO.built)return;SO.built=true;try{const st=document.createElement('style');st.textContent=SO_CSS;document.head.appendChild(st);
+  const hud=$('#hud');if(!hud||!hud.appendChild)return;const mk=id=>{const d=document.createElement('div');d.id=id;hud.appendChild(d);return d};
+  SO.el.pings=mk('soPings');SO.el.plates=mk('soPlates');SO.el.squad=mk('soSquad');SO.el.down=mk('soDown');SO.el.rev=mk('soRev');SO.el.wheel=mk('soWheel');SO.el.log=mk('soLog');
+  SO.el.down.innerHTML='<div class="vg"></div><div class="bx"><div class="t">DOWNED</div><div class="bar"><i></i></div><div class="s"></div><div class="rv"></div><div class="h"></div></div>';
+  SO.el.rev.innerHTML='<span></span><div class="b"><i></i></div>'}catch(e){soErr('ui',e)}}
+soBuildUI();
+// world pings: projected every frame, clamped to the screen edge when off-screen or behind you
+function soPingsDom(){const box=SO.el.pings;if(!box||!camera)return;const W=innerWidth,H=innerHeight,v=SO.v3||(SO.v3=new V3()),now=soNow(),cp=camera.position;const hide=soPhoto();
+  for(const p of SO.pings.values()){if(soSelfPing(p))continue;const T=SO_PT[p.ty];let el=p.el;
+    if(!el){el=p.el=document.createElement('div');el.className='soP new t_'+p.ty;el.style.setProperty('--c',T.c);el.innerHTML=`<div class="ic">${soSvg(T.ic)}</div><div class="lb"></div><div class="ds"></div>`;box.appendChild(el);
+      p.lbE=el.children[1];p.dsE=el.children[2];setTimeout(()=>{try{el.classList.remove('new')}catch(e){}},650)}
+    if(hide){el.style.opacity=0;p.op=0;continue}
+    v.set(p.x,p.y+(p.ty==='down'?1.75:SO_HY[p.tk]||.6),p.z).project(camera);let x=(v.x+1)/2*W,y=(1-v.y)/2*H;const behind=v.z>1;if(behind){x=W-x;y=H-y}
+    const mX=46,mY=58;const edge=behind||x<mX||x>W-mX||y<mY||y>H-mY;
+    if(edge){let dx=x-W/2,dy=y-H/2;if(Math.abs(dx)<1&&Math.abs(dy)<1)dy=1;const k=Math.min((W/2-mX)/Math.max(1e-3,Math.abs(dx)),(H/2-mY)/Math.max(1e-3,Math.abs(dy)));if(behind||k<1){x=W/2+dx*k;y=H/2+dy*k}}
+    el.style.transform=`translate(${x.toFixed(1)}px,${y.toFixed(1)}px) translate(-50%,-13px)`;
+    if(edge!==p.edge){p.edge=edge;el.classList.toggle('edge',edge)}
+    const age=now-p.t0,left=p.ttl-age;const op=+clamp(Math.min(age/.15,left/1.2),0,1).toFixed(2);if(op!==p.op){p.op=op;el.style.opacity=op}
+    const k1=soPLabel(p,' · ')+(p.gone?' ✕':'');if(k1!==p.k1){p.k1=k1;p.lbE.textContent=k1;el.classList.toggle('gone',!!p.gone)}
+    const k2=soDist(Math.hypot(p.x-cp.x,p.z-cp.z));if(k2!==p.k2){p.k2=k2;p.dsE.textContent=k2}}}
+// teammate nameplates (replace the 3D name sprite while shown)
+function soPlatesTick(){const box=SO.el.plates;if(!box||!camera)return;const on=SO_CFG.plates&&soCoop()&&!soPhoto();const W=innerWidth,H=innerHeight,v=SO.v3||(SO.v3=new V3()),now=performance.now(),cp=camera.position;const seen=SO.pseen;for(const k in seen)seen[k]=0;
+  for(const id in avatars){const a=avatars[id];if(!a)continue;if(a.tag)a.tag.visible=!on;if(!on||!a.init||!a.obj||a.obj.visible===false)continue;const q=SO.peers[id]||soPeer(id);const dn=q.dn>0;
+    v.set(a.x,a.y+(dn?.85:q.emS&&q.emS.id==='sit'&&!q.emS.end?1.45:2.12),a.z).project(camera);if(!(v.z<1)||v.x<-1.06||v.x>1.06||v.y<-1.06||v.y>1.12)continue;
+    const d=Math.hypot(a.x-cp.x,a.z-cp.z);let el=SO.plates[id];
+    if(!el){el=document.createElement('div');el.className='soPl';el.innerHTML='<div class="st"></div><div class="nm"></div><div class="hb"><i></i></div><div class="rv"><i></i></div>';box.appendChild(el);SO.plates[id]=el;el._k='';el._o=-1;el._lt=0;el._occ=false;el._sh=true;el._c=''}
+    seen[id]=1;if(!el._sh){el._sh=true;el.style.display=''}
+    el.style.transform=`translate(${((v.x+1)/2*W).toFixed(1)}px,${((1-v.y)/2*H).toFixed(1)}px) translate(-50%,-100%) scale(${clamp(1.12-d/150,.62,1.08).toFixed(2)})`;
+    if(now-el._lt>350){el._lt=now;try{el._occ=d<45&&!los(cp.x,cp.y,cp.z,a.x,a.y+1.55,a.z)}catch(e){el._occ=false}}
+    const op=dn?1:+((el._occ?.42:1)*(d>260?.75:1)).toFixed(2);if(op!==el._o){el._o=op;el.style.opacity=op}
+    const far=d>90&&!dn,hp=Math.round(q.hp===undefined?100:q.hp),rv=q.rv>0&&now-q.rvT<700?q.rv:0;
+    const stt=dn?'DOWN '+Math.ceil(q.dn)+'s':q.al===false?'DEAD':q.vs==='driving'?'DRIVING':q.vs==='riding'?'RIDING':'';const c=soColor(id);
+    const k=soName(id)+'|'+c+'|'+hp+'|'+stt+'|'+(far?Math.round(d/10):-1)+'|'+(soSpeaking(id)?1:0)+'|'+Math.round(rv*20);
+    if(k!==el._k){el._k=k;if(c!==el._c){el._c=c;el.style.setProperty('--c',c)}el.className='soPl'+(dn?' dn':'')+(far?' far':'')+(q.al===false?' dead':'')+(rv?' rvon':'');
+      el.children[0].textContent=stt;el.children[1].innerHTML=soEsc(soName(id))+(far?`<small>${soDist(d)}</small>`:'')+(soSpeaking(id)?soSvg('so_spk'):'');
+      el.children[2].firstChild.style.width=(dn?0:hp)+'%';el.children[2].firstChild.style.background=hp>50?'#9bd35a':hp>25?'#e0b040':'#e0624d';el.children[3].firstChild.style.width=Math.round(rv*100)+'%'}}
+  for(const id in SO.plates){if(seen[id])continue;const el=SO.plates[id];if(!avatars[id]){try{el.remove()}catch(e){}delete SO.plates[id];continue}if(el._sh){el._sh=false;el.style.display='none'}}}
+// squad panel (4 Hz, rebuilt only when something shown changes)
+function soSquadTick(){const box=SO.el.squad;if(!box)return;const now=performance.now();if(now-SO.sqT<250)return;SO.sqT=now;
+  const rows=[];if(soCoop()&&!soPhoto())for(const id in avatars){const a=avatars[id];if(!a)continue;const q=SO.peers[id]||{};const hp=Math.round(q.hp===undefined?100:q.hp);const d=P&&a.init?Math.hypot(a.x-P.x,a.z-P.z):0;
+    const st=q.dn>0?'DOWN '+Math.ceil(q.dn)+'s':q.al===false?'DEAD':q.vs==='driving'?'DRIVING':q.vs==='riding'?'RIDING':soSpeaking(id)?'TALKING':soDist(d<1000?Math.round(d/5)*5:Math.round(d/100)*100);
+    rows.push([soName(id),soColor(id),q.dn>0?0:hp,st,q.dn>0?'dn':q.al===false?'dead':''])}
+  const key=JSON.stringify(rows);if(key===SO.sqKey)return;SO.sqKey=key;if(!rows.length){box.style.display='none';return}box.style.display='block';
+  box.innerHTML='<div class="hd">SQUAD</div>'+rows.map(r=>`<div class="r ${r[4]}" style="--c:${r[1]}"><div class="a"><span class="soSqN">${soEsc(r[0])}</span><span>${soEsc(r[3])}</span></div><div class="hp"><i style="width:${r[2]}%;background:${r[2]>50?'#9bd35a':r[2]>25?'#e0b040':'#e0624d'}"></i></div></div>`).join('')}
+// the downed overlay (vignette, timer, hints, who is reviving you)
+function soOptB(n){try{return typeof OPT!=='undefined'&&!!OPT&&typeof OPT.get==='function'&&!!OPT.get(n)}catch(e){return false}}
+function soDownHud(){const E=SO.el.down,D=SO.down;if(!E)return;const on=!!D&&!!P&&P.alive&&!soPhoto();if(on!==SO.dShown){SO.dShown=on;E.classList.toggle('on',on);if(on)E.classList.toggle('calm',soOptB('reduceFlashes'))}if(!on)return;
+  const u=clamp(D.t/D.T,0,1);const rv=D.rv&&D.rv.p>=0&&performance.now()-D.rv.at<650?D.rv:null;let cn=null;if(D.comp){try{cn=typeof suById==='function'?suById(D.comp.id):null}catch(e){}}
+  const s=rv||(D.comp&&D.comp.t>0)?'Hold on…':'Bleeding out · '+Math.max(0,Math.ceil(D.t))+' s';
+  const rvt=rv?soEsc(soName(rv.by))+' is reviving you · '+Math.round(rv.p*100)+'%':D.comp&&D.comp.t>0?soEsc(cn&&cn.sv&&cn.sv.pf?cn.sv.pf.first:'Your companion')+' is picking you up · '+Math.round(D.comp.t/3.5*100)+'%':
+    D.comp?soEsc(cn&&cn.sv&&cn.sv.pf?cn.sv.pf.first:'Your companion')+' is coming to help':'';
+  const h=D.coop?'<b>WASD</b> crawl · pistol only · <b>middle mouse</b> ping for help · <b>hold E</b> give up'+(D.give>0?' ('+Math.round(D.give/1.6*100)+'%)':''):'<b>WASD</b> crawl · <b>hold E</b> give up'+(D.give>0?' ('+Math.round(D.give/1.6*100)+'%)':'');
+  const k=s+'|'+rvt+'|'+h+'|'+Math.round(u*200);if(k===SO.dKey)return;SO.dKey=k;const bx=E.children[1];bx.children[1].firstChild.style.width=(u*100).toFixed(1)+'%';bx.children[2].textContent=s;bx.children[3].textContent=rvt;bx.children[4].innerHTML=h}
+function soRevHud(){const E=SO.el.rev,rv=SO.rev;if(!E)return;const on=!!rv;if(on!==SO.rShown){SO.rShown=on;E.classList.toggle('on',on)}if(!on)return;
+  const p=clamp(Math.max(rv.hp||0,rv.t/SO_REV_T),0,1);const k=rv.id+'|'+Math.round(p*100);if(k===SO.rKey)return;SO.rKey=k;E.firstChild.textContent='Reviving '+soName(rv.id)+'… '+Math.round(p*100)+'%';E.children[1].firstChild.style.width=(p*100).toFixed(1)+'%'}
+
+/* ---------- wheels: hold middle mouse = ping wheel, hold , = emote wheel ---------- */
+function soEmIcon(id){return soSvg('em_'+id)}
+function soWheelOpen(kind){if(SO.wheel||!SO.el.wheel)return;const L=kind==='ping'?SO_WHEEL_P:SO_EML;SO.wheel={kind,L,vx:0,vy:0,sel:-1};const E=SO.el.wheel;
+  E.className='on '+kind;E.innerHTML=`<div class="ring"></div><div class="wedge"></div>${L.map((id,i)=>{const a=i/L.length*Math.PI*2,x=Math.sin(a)*114,y=-Math.cos(a)*114;
+    const lab=kind==='ping'?SO_PT[id].n:SO_EM[id].n,ic=kind==='ping'?soSvg(SO_PT[id].ic):soEmIcon(id),c=kind==='ping'?SO_PT[id].c:'#e8dcc0';
+    return `<div class="o" style="transform:translate(${x.toFixed(1)}px,${y.toFixed(1)}px) translate(-50%,-50%);--c:${c}">${ic}<span>${lab}</span><b>${i+1}</b></div>`}).join('')}<div class="ctr"><div class="k">${kind==='ping'?'PING':'EMOTE'}</div><div class="n">Move · release</div></div><i class="dot"></i>`;
+  sfx('so_wheel',.5)}
+function soWheelRender(){const W=SO.wheel,E=SO.el.wheel;if(!W||!E)return;const os=E.querySelectorAll('.o');os.forEach((o,i)=>o.classList.toggle('sel',i===W.sel));
+  const wd=E.querySelector('.wedge'),n=E.querySelector('.ctr .n');const N=W.L.length,span=360/N;
+  if(W.sel>=0){const id=W.L[W.sel],c=W.kind==='ping'?SO_PT[id].c:'#f2b84b';wd.style.background=`conic-gradient(from ${(W.sel*span-span/2).toFixed(1)}deg,${c}55 0deg ${span.toFixed(1)}deg,transparent ${span.toFixed(1)}deg)`;wd.style.opacity=1;
+    n.textContent=W.kind==='ping'?SO_PT[id].n:SO_EM[id].n}else{wd.style.opacity=0;n.textContent='Move · release'}}
+function soWheelMove(dx,dy){const W=SO.wheel;if(!W)return;W.vx+=dx;W.vy+=dy;const L=Math.hypot(W.vx,W.vy);if(L>90){W.vx*=90/L;W.vy*=90/L}const N=W.L.length;
+  const sel=L>20?((Math.round(Math.atan2(W.vx,-W.vy)/(Math.PI*2)*N)%N)+N)%N:-1;if(sel!==W.sel){W.sel=sel;soWheelRender();if(sel>=0)sfx('so_wheel',.3)}
+  try{const d=SO.el.wheel.querySelector('.dot');if(d)d.style.transform=`translate(${(W.vx*.9).toFixed(1)}px,${(W.vy*.9).toFixed(1)}px)`}catch(e){}}
+function soWheelClose(commit){const W=SO.wheel;if(!W)return;SO.wheel=null;const E=SO.el.wheel;if(E){E.className='';E.innerHTML=''}if(!commit||W.sel<0)return;const id=W.L[W.sel];
+  if(W.kind==='ping')soWheelPing(id);else soEmote(id)}
+function soEmoteKey(){try{if(typeof OPT!=='undefined'&&OPT&&typeof OPT.key==='function'){const k=OPT.key('emote',',');if(typeof k==='string'&&k)return k.toLowerCase()}}catch(e){}return','}
+function soIsEmoteKey(e){const k=soEmoteKey();return (e.key||'').toLowerCase()===k||(k===','&&e.code==='Comma')}
+const SO_DOWN_OK=new Set(['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright','1','2','3','4','5','6','r','e','enter','escape','tab','i','m','l','u','k','g','y','v','f1','`','\\']);
+addEventListener('mousedown',e=>{
+  if(SO.wheel){if(e.button===0||e.button===2){e.preventDefault();e.stopImmediatePropagation();soWheelClose(e.button===0)}return}
+  if(e.button!==1)return;const t=e.target;
+  if(t&&t.id==='bigmap'&&S&&P){e.preventDefault();e.stopImmediatePropagation();try{const q=soMapPos(e,t);if(q)soMapPing(q.fx*WS,q.fz*WS)}catch(er){}return}
+  if(!soInputOK())return;e.preventDefault();e.stopImmediatePropagation();const M=SO.mmb;M.down=true;M.t0=performance.now()},true);
+addEventListener('mouseup',e=>{if(e.button!==1)return;const M=SO.mmb;if(!M.down)return;M.down=false;e.preventDefault();
+  if(SO.wheel&&SO.wheel.kind==='ping')soWheelClose(true);else if(soInputOK())soQuickPing()},true);
+addEventListener('auxclick',e=>{if(e.button===1&&S&&inGame())e.preventDefault()},true);
+addEventListener('mousemove',e=>{if(!SO.wheel)return;e.stopImmediatePropagation();soWheelMove(e.movementX||0,e.movementY||0)},true);
+addEventListener('wheel',e=>{if(SO.wheel){e.stopImmediatePropagation();e.preventDefault()}},{capture:true,passive:false});
+addEventListener('keydown',e=>{
+  if(SO.wheel){if(soTyping(e))return;if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();soWheelClose(false);return}
+    const n=+e.key;if(n>=1&&n<=SO.wheel.L.length){e.preventDefault();e.stopImmediatePropagation();SO.wheel.sel=n-1;soWheelClose(true);return}}
+  if(soIsEmoteKey(e)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){if(soTyping(e)||!S||!inGame())return;if(!soInputOK())return;e.preventDefault();e.stopImmediatePropagation();if(e.repeat||SO.ek.down)return;
+    if(SO.down){feedMsg('You cannot emote while downed');return}SO.ek.down=true;SO.ek.t0=performance.now();return}
+  // downed: only crawl, pistol, chat, menus, voice and "hold E to give up" reach the game
+  if(SO.down&&S&&inGame()&&S.active&&!anyOpen()&&!soTyping(e)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){const k=(e.key||'').toLowerCase();if(!SO_DOWN_OK.has(k)&&!/^f\d+$/.test(k)){e.stopImmediatePropagation();if(k===' ')e.preventDefault()}return}
+  // holding E to revive: swallow the key repeats (each would re-run interact() and its click)
+  if(SO.rev&&e.repeat&&(e.key||'').toLowerCase()==='e'){e.stopImmediatePropagation()}},true);
+addEventListener('keyup',e=>{if(!soIsEmoteKey(e)||!SO.ek.down)return;SO.ek.down=false;e.stopImmediatePropagation();
+  if(SO.wheel&&SO.wheel.kind==='emote')soWheelClose(true);else if(soInputOK()&&!SO.down)soEmote(SO.lastEm||'wave')},true);
+addEventListener('blur',()=>{SO.mmb.down=false;SO.ek.down=false;if(SO.wheel)soWheelClose(false)});
+// hold detection runs in the frame tick (timers are throttled in background tabs; frames are what the player sees)
+function soHoldTick(){const now=performance.now();if(SO.wheel)return;if(SO.mmb.down&&now-SO.mmb.t0>230){if(soInputOK())soWheelOpen('ping');else SO.mmb.down=false}
+  else if(SO.ek.down&&now-SO.ek.t0>200){if(soInputOK()&&!SO.down)soWheelOpen('emote');else SO.ek.down=false}}
+document.addEventListener('pointerlockchange',()=>{if(!document.pointerLockElement&&SO.wheel)soWheelClose(false)});
+
+/* ---------- network ---------- */
+try{RELAY.add('so_ping');RELAY.add('so_unping')}catch(e){}
+function soRxPing(m,from){if(!from||from===soMe()||!SO_PT[m.ty])return;const pid=String(m.pid||'');if(pid.slice(0,from.length+1)!==from+':'||pid.length>64)return;
+  const x=+m.x,y=+m.y,z=+m.z;if(!isFinite(x)||!isFinite(z)||x<-50||z<-50||x>WS+50||z>WS+50)return;
+  const now=performance.now(),R0=SO.rx[from]||(SO.rx[from]=[]);while(R0.length&&now-R0[0]>SO_PING_W*1000)R0.shift();if(R0.length>=(m.ty==='down'?99:SO_PING_N+2))return;R0.push(now);
+  const tk=['z','n','a','v','p',''].includes(m.tk)?m.tk:'';
+  soAddPing({pid,ty:m.ty,x,y:isFinite(y)?y:groundH(x,z),z,lb:String(m.lb||SO_PT[m.ty].n).slice(0,40),tk,ti:m.ti===undefined||m.ti===null?'':String(m.ti).slice(0,40),ttl:soPingTTL(m.ty,m)},from,false);
+  if(NET.role==='host')soCompReact(m.ty,x,z,from)}
+onHook('netMsg',(m,conn)=>{if(!m||typeof m.k!=='string'||m.k.charCodeAt(0)!==115||m.k.charCodeAt(1)!==111||m.k.charCodeAt(2)!==95||!S)return;const from=String(m.from||'');
+  try{switch(m.k){
+    case'so_ping':soRxPing(m,from);break;
+    case'so_unping':{const pid=String(m.pid||'');const p=SO.pings.get(pid);if(p&&p.from===from)soDropPing(pid);break}
+    case'so_rv':if(NET.role==='host'&&typeof m.tgt==='string'){if(m.on)soHostRvBeat(from,m.tgt);else soHostRvStop(from,m.tgt)}break;
+    case'so_rvp':if(NET.role==='client'&&soFromHost(m)&&typeof m.tgt==='string')soRxRvp(m.tgt,String(m.by||''),+m.p);break;
+    case'so_rvok':if(NET.role==='client'&&soFromHost(m)&&typeof m.tgt==='string')soOnRevived(m.tgt,String(m.by||''));break}}catch(e){soErr('net',e)}});
+
+/* ---------- ticks and hooks ---------- */
+onHook('anyTick',dt=>{if(!S||!P)return;try{soHoldTick();const now=performance.now();if(now-SO.colT>1000){SO.colT=now;soColUpd()}soDownTick(dt);if(NET.role==='host')soHostRvTick(dt);
+  SO.pT-=dt;if(SO.pT<=0){SO.pT=.1;soPingTick()}}catch(e){soErr('tick',e)}});
+onHook('playerTick',dt=>{try{if(SO.down){P.hp=1;P.bleed=0}soRevTick(dt);soEmoteTick(dt)}catch(e){soErr('ptick',e)}});
+onHook('render',dt=>{try{soFpTick(dt);
+  if(SO.down){if(!soPistol(P.hot[P.sel])){if(vm.visible){vm.visible=false;SO.vmHidD=true}}else if(SO.vmHidD){SO.vmHidD=false;vm.visible=true}
+    try{if(typeof FPB!=='undefined'&&FPB&&FPB.BD){if(FPB.BD.r&&FPB.BD.r.g)FPB.BD.r.g.visible=false;if(FPB.BD.sh&&FPB.BD.sh.g)FPB.BD.sh.g.visible=false}}catch(e){}}}catch(e){soErr('render',e)}});
+onHook('hud',()=>{if(!S||!P)return;try{soPingsDom();soPlatesTick();soSquadTick();soDownHud();soRevHud();soLogTick()}catch(e){soErr('hud',e)}});
+onHook('newGame',()=>{try{for(const pid of [...SO.pings.keys()])soDropPing(pid);SO.pings.clear();SO.peers={};SO.down=null;SO.rev=null;SO.hrev={};SO.em=null;SO.lastUp=-999;SO.compDay=-1;SO.lastBy='';SO.myT=[];SO.rx={};SO.ann={};
+  if(SO.wheel)soWheelClose(false);soFpHide();if(SO.vmHidD){SO.vmHidD=false;try{vm.visible=true}catch(e){}}for(const id in SO.plates){try{SO.plates[id].remove()}catch(e){}}SO.plates={};SO.sqKey='x';SO.log.length=0;SO.kfKey='';SO.colKey=''}catch(e){soErr('newGame',e)}});
+onHook('respawn',()=>{SO.down=null;SO.lastUp=-999});
+
+/* ---------- Field Guide, controls overview, pause screen ---------- */
+try{if(typeof GUIDE!=='undefined'&&Array.isArray(GUIDE)&&!GUIDE.some(g=>g&&g.id==='social'))GUIDE.push({id:'social',t:'Co-op: pings, emotes & revives',h:`<h2>Co-op: pings, emotes &amp; revives</h2><p class="lead">Talking is great; pointing is faster. Everything here works with friends online, and most of it works alone too.</p>
+<h3>Pings</h3><ul><li><b>Tap the middle mouse button</b> to ping what you aim at. Enemies are marked by name and the marker follows them (red); loot, containers, backpacks and bodies are yellow; cars, boats and horses get a vehicle marker; anything else is a "Go here" spot.</li><li><b>Hold the middle mouse button</b> for the ping wheel: <b>Go here · Danger · Loot here · Need help · Defend · Regroup</b>. Move the mouse toward an option and release (or press its number).</li><li>Pings show through walls with their distance, on the compass, the minimap and the big map, and fade after about 12 seconds. Tap your own ping again to remove it. At most 4 pings every 5 seconds.</li><li><b>Big map:</b> right-click (or middle-click) a spot to ping it for your team for a minute.</li><li><b>Playing alone</b>, pings are your own markers, and your survivor companions answer them: <b>Defend</b> makes them guard the spot, <b>Regroup</b> and <b>Need help</b> call them to you.</li></ul>
+<h3>Emotes</h3><p><b>Hold ,</b> (comma) for the emote wheel: Wave, Point, Thumbs up, Cheer, Follow me, Friendly, Dance and Sit. A quick tap repeats the last one. Teammates see them on your character. <b>Friendly</b> raises your hands and says "friendly" to nearby strangers; <b>Follow me</b> also calls your companions. Moving ends Dance and Sit.</p>
+<h3>Teammates</h3><p>Every player gets a colour, used for their nameplate, compass and map marker, pings and chat. Nameplates show health and status (down, driving, riding) and stay readable through walls at a distance. The squad panel on the right lists everyone with health, status and distance.</p>
+<h3>Downed and revive</h3><ul><li>Online, reaching 0 health from damage puts you <b>down</b> instead of killing you. You bleed out in <b>45 seconds</b> (25 if you go down again soon after a revive).</li><li>While down you can crawl, shoot a pistol if you carry one, and ping for help (a "down" marker goes out automatically). Hold <b>E</b> to give up.</li><li>A teammate <b>holds E for 4 seconds</b> next to you to revive you; you get up with 35 health. Hostile people ignore downed players, but the infected keep biting and every hit shortens the timer.</li><li>Starving, freezing, radiation, poison and drowning still kill outright. Bleeding out is a normal death: your backpack drops and you pick a respawn.</li><li>Alone, death works as always, unless a survivor companion is with you: once per day one can walk over and pick you up.</li></ul>
+<h3>Chat</h3><p><b>Enter</b> opens the chat. Messages carry a time stamp and the sender's colour; joins, leaves, downs and revives appear as system lines; the recent log shows while you type.</p>`})}catch(e){}
+try{if(typeof H2_GROUPS!=='undefined'&&Array.isArray(H2_GROUPS)&&!H2_GROUPS.some(g=>g[0]==='Co-op & social'))H2_GROUPS.push(['Co-op & social','story',[['~MMB','Ping what you aim at (enemy, loot, vehicle, place)'],['~MMB_(hold)','Ping wheel: go here, danger, loot, need help, defend, regroup'],
+  [',_(hold)','Emote wheel · tap , = last emote'],['E_(hold)','Revive a downed teammate (4 s) · while downed: give up'],['~RMB','Big map: ping that spot for your team']]])}catch(e){}
+try{const tb=document.querySelector('#pause table');if(tb&&tb.appendChild){const tr=document.createElement('tr');tr.innerHTML='<td>Middle mouse · , (hold)</td><td>Ping (hold: ping wheel) · emote wheel · hold E to revive a downed teammate</td>';(tb.tBodies&&tb.tBodies[0]||tb).appendChild(tr)}}catch(e){}
+
+/* ---------- public API ---------- */
+const SOCIAL={cfg:SO_CFG,state:SO,types:SO_PT,emotes:SO_EML.slice(),
+  ping:(ty,o)=>soPing(ty,Object.assign({force:true},o||{})),pingAim:()=>{const r=soAimPing();return r?soPing(r.ty,r):null},aimInfo:()=>soAimPing(),cancel:soCancelPing,
+  emote:soEmote,downed:()=>!!SO.down,down:()=>SO.down?{t:SO.down.t,T:SO.down.T,cause:SO.down.cause,coop:SO.down.coop}:null,
+  isDowned:id=>!id||id===soMe()?!!SO.down:!!(SO.peers[id]&&SO.peers[id].dn>0),peers:()=>{const o={};for(const id in SO.peers){const q=SO.peers[id];o[id]={name:soName(id),hp:q.hp,downed:q.dn,alive:q.al,status:q.vs,emote:q.emS?q.emS.id:''}}return o},
+  color:soColor,giveUp:()=>soBleedOut('gaveup'),setVoice(on){SO_CFG.voice=!!on;soSaveCfg()},setPlates(on){SO_CFG.plates=!!on;soSaveCfg()},
+  _dbg:{goDown:soGoDown,standUp:soStandUp,bleedOut:soBleedOut,wheelOpen:soWheelOpen,wheelMove:soWheelMove,wheelClose:soWheelClose,fpk:SO_FPK,hp:SO_HP,avPose:soAvPose,quickPing:soQuickPing,peerSt:soPeerSt,sys:soSys}};
+try{window.SOCIAL=SOCIAL}catch(e){}
+
 /* ================= RENDER ================= */
 const tmpC=new THREE.Color(),tmpC2=new THREE.Color();
 const SKY={dayTop:new THREE.Color('#4a82c4'),dayBot:new THREE.Color('#bcd2de'),setTop:new THREE.Color('#3b4f7a'),setBot:new THREE.Color('#e8a26a'),nightTop:new THREE.Color('#03050b'),nightBot:new THREE.Color('#080b12'),
